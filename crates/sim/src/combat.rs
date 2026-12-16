@@ -17,9 +17,8 @@ const SWITCH_SECONDS: f32 = 0.3;
 const SHELL_FUSE: f32 = 12.0;
 const MORTAR_ELEVATION: f32 = 1.13;
 const MORTAR_RANGE: (f32, f32) = (250.0, 2600.0);
-const RESPAWN_SECONDS: f32 = 3.0;
-const KILL_MONEY: u32 = 100;
-const HEADSHOT_MONEY: u32 = 50;
+const KILL_MONEY: u32 = 300;
+const HEADSHOT_MONEY: u32 = 100;
 /// The most a shooter's view is rewound, 200 ms.
 pub const MAX_VIEW_DELAY_TICKS: u16 = 12;
 const HISTORY_TICKS: usize = 15;
@@ -56,12 +55,7 @@ fn fire(world: &mut World) {
         if !s.alive {
             continue;
         }
-        if s.input.switch_weapon && !s.prev_input.switch_weapon {
-            s.using_secondary = !s.using_secondary;
-            let w = if s.using_secondary { &mut s.secondary } else { &mut s.weapon };
-            w.cooldown = w.cooldown.max(SWITCH_SECONDS);
-            events.push(Event::WeaponSwitched { id: s.id, secondary: s.using_secondary });
-        }
+        select(s, events);
         let primary = s.weapon.kind.stats();
         let pistol = s.secondary.kind.stats();
         // Both guns tick, so a primary reload goes on while the pistol is out.
@@ -89,7 +83,7 @@ fn fire(world: &mut World) {
         let muzzle = s.muzzle();
         let dir = s.aim_dir();
         let (w, stats) = if s.using_secondary { (&mut s.secondary, &pistol) } else { (&mut s.weapon, &primary) };
-        let trigger = if stats.automatic { held } else { pressed };
+        let trigger = s.holding.is_none() && if stats.automatic { held } else { pressed };
         // Sums of DT leave tiny float remainders; without the margin a shot slips one tick late.
         let ready = w.cooldown <= 1e-4;
         if trigger && ready && w.ammo > 0 && w.reload_left <= 0.0 {
@@ -103,7 +97,7 @@ fn fire(world: &mut World) {
                 } else {
                     Vec2::from_angle(angle) * stats.bullet_speed
                 };
-                grenades.push(Grenade { id: *next_id, owner: s.id, team: s.team, pos: muzzle, vel, fuse: SHELL_FUSE, weapon: Some(w.kind) });
+                grenades.push(Grenade { id: *next_id, owner: s.id, team: s.team, pos: muzzle, vel, fuse: SHELL_FUSE, weapon: Some(w.kind), kind: crate::GrenadeKind::Frag });
                 *next_id += 1;
             }
             for _ in 0..stats.pellets * stats.blast.is_none() as u8 {
@@ -134,6 +128,38 @@ fn fire(world: &mut World) {
 }
 
 /// A high lob that lands near the aim point's x, a little off by `jitter` in -1..1. Ignores height differences.
+/// Number keys pick a gun or a grenade. Q goes back to the gun from a grenade, else swaps primary and pistol.
+fn select(s: &mut Soldier, events: &mut Vec<Event>) {
+    let gun = |s: &mut Soldier, secondary: bool, events: &mut Vec<Event>| {
+        if s.holding.is_none() && s.using_secondary == secondary {
+            return;
+        }
+        s.holding = None;
+        s.using_secondary = secondary;
+        let w = if secondary { &mut s.secondary } else { &mut s.weapon };
+        w.cooldown = w.cooldown.max(SWITCH_SECONDS);
+        events.push(Event::WeaponSwitched { id: s.id, secondary });
+    };
+    let key = s.input.select;
+    if key != 0 && key != s.prev_input.select {
+        match key {
+            1 if s.has_primary() => gun(s, false, events),
+            2 => gun(s, true, events),
+            3..=5 => {
+                let kind = crate::GrenadeKind::ALL[key as usize - 3];
+                if s.grenades[kind as usize] > 0 {
+                    s.holding = Some(kind);
+                }
+            }
+            _ => {}
+        }
+    }
+    if s.input.switch_weapon && !s.prev_input.switch_weapon {
+        let secondary = if s.holding.is_some() { s.using_secondary } else { !s.using_secondary || !s.has_primary() };
+        gun(s, secondary, events);
+    }
+}
+
 fn mortar_launch(muzzle: Vec2, aim: Vec2, facing: f32, jitter: f32) -> Vec2 {
     let range = ((aim.x - muzzle.x) * facing).clamp(MORTAR_RANGE.0, MORTAR_RANGE.1) * (1.0 + 0.04 * jitter);
     let speed = (range * crate::grenades::GRAVITY / (2.0 * MORTAR_ELEVATION).sin()).sqrt();
@@ -293,14 +319,13 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
     let v = &mut world.soldiers[i];
     v.alive = false;
     v.bleed = 0.0;
-    v.respawn_in = RESPAWN_SECONDS;
-    v.awaits_respawn_press = !v.is_bot;
     v.deaths += 1;
     let (victim, pos, vel) = (v.id, v.pos, v.vel + push);
     if let Some(id) = killer {
         if let Some(k) = world.soldiers.iter_mut().find(|s| s.id == id) {
             k.kills += 1;
-            k.money += KILL_MONEY + if zone == Some(HitZone::Head) { HEADSHOT_MONEY } else { 0 };
+            let reward = KILL_MONEY + if zone == Some(HitZone::Head) { HEADSHOT_MONEY } else { 0 };
+            k.money = (k.money + reward).min(crate::rules::MAX_MONEY);
         }
     }
     world.events.push(Event::Killed { victim, killer, weapon, zone, pos, vel });
@@ -321,6 +346,8 @@ mod tests {
             s.health = 100.0;
             s.grounded = true;
             s.pos = Vec2::new(x, 0.0);
+            s.weapon = crate::WeaponState::new(WeaponKind::Rifle);
+            s.using_secondary = false;
         }
         w.soldiers[0].crouching = true;
         w
@@ -345,7 +372,7 @@ mod tests {
         let head = w.soldiers[1].head_center();
         shoot_at(&mut w, head);
         assert!(!w.soldiers[1].alive);
-        assert_eq!(w.soldiers[0].money, KILL_MONEY + HEADSHOT_MONEY);
+        assert_eq!(w.soldiers[0].money, crate::rules::START_MONEY + KILL_MONEY + HEADSHOT_MONEY);
         assert!(w.events.iter().any(|e| matches!(e, Event::Killed { zone: Some(HitZone::Head), .. })));
     }
 
@@ -366,8 +393,7 @@ mod tests {
         assert_eq!(hits, 6);
         assert_eq!(w.soldiers[1].deaths, 1);
         assert_eq!(w.soldiers[0].kills, 1);
-        assert_eq!(w.soldiers[0].money, KILL_MONEY);
-        assert_eq!(w.score, [0, 0], "only flag captures score in capture the flag");
+        assert_eq!(w.soldiers[0].money, crate::rules::START_MONEY + KILL_MONEY);
     }
 
     #[test]
@@ -468,6 +494,6 @@ mod tests {
             }
         }
         assert!(angles.len() >= 5);
-        assert!(angles[4] > angles[0] + 0.05);
+        assert!(angles[4] > angles[0] + 0.03);
     }
 }

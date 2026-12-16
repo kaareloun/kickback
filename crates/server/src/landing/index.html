@@ -18,7 +18,7 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body class="font-sans">
-<nav class="mx-auto flex max-w-6xl items-center justify-between px-4 py-6 sm:px-6">
+<nav class="mx-auto flex max-w-screen-2xl items-center justify-between px-4 py-5 sm:px-8">
   <a href="/" class="text-lg font-semibold tracking-tight">Kickback</a>
   <div class="flex items-center gap-6 text-sm">
     <a href="https://github.com/kaareloun/kickback" class="text-subtle transition-colors hover:text-text">Source</a>
@@ -27,68 +27,84 @@
 </nav>
 
 <main>
-  <section class="mx-auto max-w-6xl px-4 pt-8 pb-16 sm:px-6 sm:pt-14">
-    <div class="grid grid-cols-1 gap-12 lg:grid-cols-12 lg:gap-16">
-      <div class="lg:col-span-7">
-        <h1 class="max-w-2xl text-5xl leading-tight font-bold tracking-tight text-balance sm:text-6xl">Fast 2D team fights on a map you can break.</h1>
-        <p class="mt-6 max-w-xl text-lg leading-relaxed text-pretty text-subtle">Kickback is a side-on shooter for two teams. Run, jet, roll and flip across a ruined town, carry the enemy flag home, and blow holes through walls and hills on the way.</p>
-        <p class="mt-6 font-mono text-xs text-muted">Linux, Windows and macOS · Free · Online, or offline with bots · Rust</p>
-        <div id="download" class="mt-10 max-w-xl rounded-2xl bg-surface p-6 shadow-window">
-          <a id="primary" href="https://github.com/kaareloun/kickback/releases/latest" class="block rounded-lg bg-rust px-5 py-3.5 text-center font-semibold transition-colors hover:bg-rust/85">Download</a>
-          <div class="mt-4 flex flex-wrap gap-x-6 gap-y-2 font-mono text-sm">
-            <a id="linux" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-linux-x86_64.tar.gz" class="text-subtle transition-colors hover:text-text">Linux</a>
-            <a id="windows" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-windows-x86_64.zip" class="text-subtle transition-colors hover:text-text">Windows</a>
-            <a id="macos" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-macos.zip" class="text-subtle transition-colors hover:text-text">macOS</a>
-          </div>
-          <p class="mt-4 text-sm leading-relaxed text-muted">Unzip and start it, then press Play online to join this server. The builds are not signed yet, so Windows and macOS ask you to confirm on the first start.</p>
-        </div>
-      </div>
-      <dl class="divide-y divide-overlay self-start lg:col-span-5 lg:pt-2">
-        <div class="py-4">
-          <dt class="font-mono text-xs text-muted">Mode</dt>
-          <dd class="mt-1">Capture the flag. Three captures win the round.</dd>
-        </div>
-        <div class="py-4">
-          <dt class="font-mono text-xs text-muted">Map</dt>
-          <dd class="mt-1">New every round. Bullets chip it, explosives tear it down.</dd>
-        </div>
-        <div class="py-4">
-          <dt class="font-mono text-xs text-muted">Weapons</dt>
-          <dd class="mt-1">Nine primaries and four sidearms, all free to pick.</dd>
-        </div>
-        <div class="py-4">
-          <dt class="font-mono text-xs text-muted">Movement</dt>
-          <dd class="mt-1">Jetpack, rolls and backflips. Speed is your armor.</dd>
-        </div>
-        <div class="py-4">
-          <dt class="font-mono text-xs text-muted">Bots</dt>
-          <dd class="mt-1">Fill the empty slots, so a match starts at once.</dd>
-        </div>
-      </dl>
+  <section class="px-2 sm:px-4">
+    <div class="relative mx-auto max-w-screen-2xl overflow-hidden rounded-2xl bg-base shadow-window">
+      <video id="reel" src="/reel.mp4" poster="/reel.jpg" width="1920" height="1080" autoplay muted loop playsinline preload="auto" aria-label="Kickback gameplay reel" class="block aspect-video w-full cursor-pointer"></video>
+      <button id="sound" type="button" class="absolute right-3 bottom-3 rounded-lg bg-base/70 px-4 py-2 font-mono text-sm backdrop-blur transition-colors hover:bg-rust sm:right-6 sm:bottom-6">Sound on</button>
     </div>
   </section>
 
-  <section class="mx-auto max-w-6xl px-4 sm:px-6">
-    <img src="/shot.jpg" alt="Two soldiers fight inside a ruined brick building at sunset" width="1600" height="900" class="w-full rounded-2xl shadow-window">
+  <section class="mx-auto mt-14 grid max-w-6xl grid-cols-1 gap-10 px-4 sm:mt-20 sm:px-6 lg:grid-cols-12 lg:gap-16">
+    <div class="lg:col-span-7">
+      <h1 class="max-w-2xl text-5xl leading-tight font-bold tracking-tight text-balance sm:text-6xl">Fast 2D team fights on a map you can break.</h1>
+      <p class="mt-6 max-w-xl text-lg leading-relaxed text-pretty text-subtle">Kickback is a side-on shooter for two teams. Buy a gun, run, jet and flip across a ruined town, then plant the bomb or defuse it, and blow holes through walls and hills on the way.</p>
+      <p class="mt-6 font-mono text-xs text-muted">Linux, Windows and macOS · Free · Online · Rust</p>
+    </div>
+    <div id="download" class="self-start rounded-2xl bg-surface p-6 shadow-window lg:col-span-5">
+      <a id="primary" href="https://github.com/kaareloun/kickback/releases/latest" class="block rounded-lg bg-rust px-5 py-3.5 text-center font-semibold transition-colors hover:bg-rust/85">Download</a>
+      <div class="mt-4 flex flex-wrap gap-x-6 gap-y-2 font-mono text-sm">
+        <a id="linux" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-linux-x86_64.tar.gz" class="text-subtle transition-colors hover:text-text">Linux</a>
+        <a id="windows" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-windows-x86_64.zip" class="text-subtle transition-colors hover:text-text">Windows</a>
+        <a id="macos" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-macos.zip" class="text-subtle transition-colors hover:text-text">macOS</a>
+      </div>
+      <p class="mt-4 text-sm leading-relaxed text-muted">Unzip and start it, then press Play to join this server. After the first start it shows in your app launcher. The builds are not signed yet, so Windows and macOS ask you to confirm on the first start.</p>
+    </div>
   </section>
 
-  <section class="mx-auto mt-24 grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:px-6 lg:grid-cols-12 lg:gap-16">
+  <section class="mx-auto mt-24 grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:mt-32 sm:px-6 lg:grid-cols-12 lg:gap-16">
+    <video src="/loop-bomb.mp4" poster="/loop-bomb.jpg" width="1280" height="720" autoplay muted loop playsinline aria-label="A planted bomb blows up next to a concrete bunker" class="w-full rounded-2xl bg-surface shadow-window lg:col-span-7"></video>
     <div class="lg:col-span-5">
-      <h2 class="text-3xl font-bold tracking-tight">Break the map</h2>
+      <h2 class="text-3xl font-bold tracking-tight text-balance sm:text-4xl">Plant it or stop it</h2>
+      <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">Attackers carry the bomb to the enemy yard and plant it. Defenders get forty seconds to defuse it. Seven rounds win the match, and the teams swap sides at half time.</p>
+    </div>
+  </section>
+
+  <section class="mx-auto mt-24 grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:mt-32 sm:px-6 lg:grid-cols-12 lg:gap-16">
+    <video src="/loop-brawl.mp4" poster="/loop-brawl.jpg" width="1280" height="720" autoplay muted loop playsinline aria-label="Two teams trade rifle and rocket fire across a hill" class="w-full rounded-2xl bg-surface shadow-window lg:col-span-7 lg:order-last"></video>
+    <div class="lg:col-span-5">
+      <h2 class="text-3xl font-bold tracking-tight text-balance sm:text-4xl">Break the map</h2>
       <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">Rifle fire chips the earth and wears down bricks and crates. Rockets, grenades and mortar shells dig craters and knock whole blocks out of buildings, so no cover lasts the round.</p>
     </div>
-    <img src="/craters.jpg" alt="A grassy hill with fresh blast craters next to a concrete building" width="1600" height="900" loading="lazy" class="w-full rounded-2xl shadow-window lg:col-span-7">
   </section>
 
-  <section class="mx-auto mt-24 grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:px-6 lg:grid-cols-12 lg:gap-16">
-    <img src="/loadout.jpg" alt="The loadout screen with a list of primary and secondary weapons" width="1120" height="630" loading="lazy" class="w-full rounded-2xl shadow-window lg:order-first lg:col-span-7">
+  <section class="mx-auto mt-24 grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:mt-32 sm:px-6 lg:grid-cols-12 lg:gap-16">
+    <video src="/loop-smoke.mp4" poster="/loop-smoke.jpg" width="1280" height="720" autoplay muted loop playsinline aria-label="A smoke grenade blooms inside a ruined building, then a flashbang goes off" class="w-full rounded-2xl bg-surface shadow-window lg:col-span-7"></video>
     <div class="lg:col-span-5">
-      <h2 class="text-3xl font-bold tracking-tight">Pick your loadout</h2>
-      <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">When you die, pick your next gun and sidearm with the number keys, then deploy when you are ready. Kills earn money for headgear, camo and weapon finishes.</p>
+      <h2 class="text-3xl font-bold tracking-tight text-balance sm:text-4xl">Smoke and flash</h2>
+      <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">A smoke grenade walls off a doorway for fifteen seconds, and bots cannot see through it either. A flashbang blinds everyone who looks at it. Carry two of each and switch with the number keys.</p>
     </div>
   </section>
 
-  <section class="mx-auto mt-24 max-w-6xl px-4 sm:px-6">
+  <section class="mx-auto mt-24 grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:mt-32 sm:px-6 lg:grid-cols-12 lg:gap-16">
+    <img src="/buy.jpg" alt="The buy menu with primary weapons, sidearms and grenades and their prices" width="1280" height="720" loading="lazy" class="w-full rounded-2xl bg-surface shadow-window lg:col-span-7 lg:order-last">
+    <div class="lg:col-span-5">
+      <h2 class="text-3xl font-bold tracking-tight text-balance sm:text-4xl">Buy your round</h2>
+      <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">Every round starts with twenty seconds to shop. Kills, wins and a planted bomb pay, a loss pays less. Survive and you keep your gun. Die and you start the next round with a pistol.</p>
+    </div>
+  </section>
+
+  <section class="mx-auto mt-24 max-w-6xl px-4 sm:mt-32 sm:px-6">
+    <dl class="grid grid-cols-1 gap-x-16 gap-y-8 sm:grid-cols-2 lg:grid-cols-4">
+      <div>
+        <dt class="font-mono text-xs text-muted">Movement</dt>
+        <dd class="mt-2">Jetpack, rolls and backflips. Speed is your armor.</dd>
+      </div>
+      <div>
+        <dt class="font-mono text-xs text-muted">Map</dt>
+        <dd class="mt-2">New every round, built from ruins, hills and tunnels.</dd>
+      </div>
+      <div>
+        <dt class="font-mono text-xs text-muted">Bots</dt>
+        <dd class="mt-2">Play with you while you are alone, and leave when a second player joins.</dd>
+      </div>
+      <div>
+        <dt class="font-mono text-xs text-muted">Arsenal</dt>
+        <dd class="mt-2">Nine primaries, four sidearms, frags, flashbangs and smoke.</dd>
+      </div>
+    </dl>
+  </section>
+
+  <section class="mx-auto mt-24 max-w-6xl px-4 sm:mt-32 sm:px-6">
     <h2 class="text-3xl font-bold tracking-tight">Controls</h2>
     <dl class="mt-8 grid grid-cols-1 gap-x-16 sm:grid-cols-2">
       <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Move</dt><dd class="font-mono text-sm">A D</dd></div>
@@ -99,10 +115,12 @@
       <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Roll</dt><dd class="font-mono text-sm">S while running</dd></div>
       <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Backflip</dt><dd class="font-mono text-sm">W while backing off</dd></div>
       <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Prone</dt><dd class="font-mono text-sm">X</dd></div>
-      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Grenade, hold to throw farther</dt><dd class="font-mono text-sm">Space</dd></div>
-      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Switch gun</dt><dd class="font-mono text-sm">Q</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Gun, pistol, frag, flashbang, smoke</dt><dd class="font-mono text-sm">1 to 5</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Throw, hold to throw farther</dt><dd class="font-mono text-sm">Left mouse</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Last gun</dt><dd class="font-mono text-sm">Q</dd></div>
       <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Reload</dt><dd class="font-mono text-sm">R</dd></div>
-      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Loadout</dt><dd class="font-mono text-sm">B</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Plant or defuse the bomb</dt><dd class="font-mono text-sm">E</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Buy</dt><dd class="font-mono text-sm">B</dd></div>
     </dl>
   </section>
 </main>
@@ -122,6 +140,18 @@
     primary.textContent = "Download for " + link.textContent;
     primary.href = link.href;
   }
+  const reel = document.getElementById("reel");
+  const sound = document.getElementById("sound");
+  const toggle = () => {
+    reel.muted = !reel.muted;
+    if (!reel.muted) {
+      reel.currentTime = 0;
+      reel.play();
+    }
+    sound.textContent = reel.muted ? "Sound on" : "Sound off";
+  };
+  sound.addEventListener("click", toggle);
+  reel.addEventListener("click", toggle);
 </script>
 </body>
 </html>

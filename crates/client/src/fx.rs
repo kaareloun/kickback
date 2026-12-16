@@ -13,7 +13,11 @@ use bevy::{
         AlphaMode2d, ExtendedMaterial2d, Material2dKey, Material2dPipeline, Material2dPlugin, MaterialExtension2d,
     },
 };
-use kickback_sim::{DT, Event, Map, WeaponKind};
+use kickback_sim::{
+    BombState, DT, Event, GrenadeKind, Map, WeaponKind,
+    grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS},
+    rules,
+};
 
 const ROCKET_SMOKE_EVERY: f32 = 0.012;
 
@@ -253,6 +257,11 @@ fn spawn_from_events(
                 }
             }
             Event::GrenadeBounced { pos, speed } => bounce(&mut fx, pos, speed),
+            Event::Flashbang { pos } => {
+                let glow = |kind, scale, life| Glow { kind, pos, vel: Vec2::ZERO, dir: Vec2::X, scale, life, max_life: life };
+                fx.glows.push(glow(GlowKind::Light(1100.0), 1.0, 0.6));
+                fx.glows.push(glow(GlowKind::Ring, 320.0, 0.25));
+            }
             _ => {}
         }
     }
@@ -677,9 +686,16 @@ fn draw(
             continue;
         }
         let spin = fx.grenades.get(&gr.id).copied().unwrap_or(0.0);
-        solid.solid(pos, Vec2::new(8.0, 10.0), spin, Vec4::new(0.12, 0.14, 0.1, 1.0));
+        let body = match gr.kind {
+            GrenadeKind::Frag => Vec4::new(0.12, 0.14, 0.1, 1.0),
+            GrenadeKind::Flash => Vec4::new(0.55, 0.58, 0.6, 1.0),
+            GrenadeKind::Smoke => Vec4::new(0.3, 0.34, 0.3, 1.0),
+        };
+        solid.solid(pos, Vec2::new(8.0, 10.0), spin, body);
         solid.solid(pos + Vec2::from_angle(spin + 1.57) * 6.0, Vec2::new(2.0, 5.0), spin, Vec4::new(0.35, 0.33, 0.28, 1.0));
     }
+    bomb_and_site(&sim.0, now, &mut glow, &mut solid);
+    smoke_clouds(&sim.0.smokes, now, &mut solid);
     let mut scorch = Batch::default();
     for s in &fx.scorches {
         let fade = (1.0 - s.age / SCORCH_LIFE).min(1.0);
@@ -696,6 +712,58 @@ fn draw(
     }
     if let Some(mut mesh) = meshes.get_mut(&scorch_mesh.0) {
         scorch.write(&mut mesh);
+    }
+}
+
+/// A glowing strip on the ground marks the site. The bomb blinks faster as its fuse runs down.
+/// Many soft blobs on fixed offsets, so the cloud is solid in the middle and hides soldiers behind it.
+fn smoke_clouds(smokes: &[kickback_sim::Smoke], now: f32, solid: &mut Batch) {
+    for smoke in smokes {
+        let age = SMOKE_SECONDS - smoke.left;
+        let grow = (age / SMOKE_GROW_SECONDS).min(1.0);
+        let grow = 1.0 - (1.0 - grow).powi(3);
+        let fade = (smoke.left / 2.0).min(1.0);
+        let seed = smoke.pos.x.to_bits() ^ smoke.pos.y.to_bits();
+        for i in 0..34u32 {
+            let h = (seed ^ i.wrapping_mul(2654435761)).wrapping_mul(2246822519);
+            let angle = (h & 0xffff) as f32 / 65535.0 * TAU + now * 0.05;
+            let reach = ((h >> 16) & 0xff) as f32 / 255.0;
+            let offset = Vec2::from_angle(angle) * Vec2::new(1.25, 0.8) * reach * SMOKE_RADIUS * 0.75 * grow;
+            let bob = Vec2::new((now * 0.4 + i as f32).sin(), (now * 0.3 + i as f32 * 1.7).cos()) * 6.0;
+            let shade = 0.36 + ((h >> 24) & 0x3f) as f32 / 63.0 * 0.16 + (1.0 - reach) * 0.06;
+            let size = SMOKE_RADIUS * (0.45 + 0.4 * (1.0 - reach)) * grow;
+            let alpha = (0.95 - reach * 0.35) * fade;
+            solid.sprite(smoke.pos + offset + bob + Vec2::Y * 30.0 * grow, size * 2.0, Vec4::new(shade * 1.04, shade, shade * 0.95, alpha));
+        }
+    }
+}
+
+fn bomb_and_site(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Batch) {
+    let site = rules::site(world);
+    let amber = Vec4::new(2.4, 1.3, 0.35, 0.55);
+    let edge = Vec2::new(rules::SITE_RADIUS, 0.0);
+    glow.streak(site - edge + Vec2::Y * 2.0, site + edge + Vec2::Y * 2.0, 2.0, amber, amber);
+    for end in [site - edge, site + edge] {
+        glow.streak(end, end + Vec2::Y * 26.0, 2.0, amber, amber.with_w(0.0));
+    }
+    let bomb = &world.bomb;
+    let pos = match bomb.state {
+        BombState::Carried(id) => match world.soldier(id) {
+            Some(s) => s.pos + Vec2::new(-s.facing * 9.0, s.height() * 0.62),
+            None => return,
+        },
+        BombState::Exploded => return,
+        _ => bomb.pos + Vec2::Y * 5.0,
+    };
+    solid.solid(pos, Vec2::new(16.0, 10.0), 0.0, Vec4::new(0.13, 0.12, 0.1, 1.0));
+    solid.solid(pos + Vec2::Y * 5.5, Vec2::new(11.0, 2.5), 0.0, Vec4::new(0.42, 0.33, 0.18, 1.0));
+    let lit = match bomb.state {
+        BombState::Planted { fuse } => (now / (0.12 + 0.9 * fuse / rules::BOMB_SECONDS)).fract() < 0.35,
+        BombState::Defused => false,
+        _ => (now * 1.2).fract() < 0.5,
+    };
+    if lit {
+        glow.sprite(pos + Vec2::new(4.0, 2.0), 16.0, Vec4::new(7.0, 0.5, 0.2, 1.0));
     }
 }
 

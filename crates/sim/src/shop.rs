@@ -1,4 +1,4 @@
-use crate::{PlayerId, WeaponKind, World};
+use crate::{GRENADE_LIMIT, GrenadeKind, PlayerId, WeaponKind, WeaponState, World};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
@@ -41,24 +41,16 @@ pub enum BuyError {
     AlreadyOwned,
     NotOwned,
     UnknownItem,
+    NotBuyTime,
 }
 
-/// Weapons are free to pick. Money only buys looks.
-#[derive(Clone, Debug, PartialEq)]
+/// Looks a player owns. They stay across rounds and matches.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Loadout {
     /// Bought cosmetics. Style 0 of each slot is always owned.
     pub cosmetics: Vec<Cosmetic>,
     /// Equipped style per slot, indexed by `Slot as usize`.
     pub equipped: [u8; 3],
-    /// Weapons for the next spawn.
-    pub primary: WeaponKind,
-    pub secondary: WeaponKind,
-}
-
-impl Default for Loadout {
-    fn default() -> Self {
-        Loadout { cosmetics: Vec::new(), equipped: [0; 3], primary: WeaponKind::Rifle, secondary: WeaponKind::Pistol }
-    }
 }
 
 impl Loadout {
@@ -95,14 +87,46 @@ pub fn buy(world: &mut World, id: PlayerId, c: Cosmetic) -> Result<(), BuyError>
     Ok(())
 }
 
-/// Sets the primary or secondary, by the weapon's class. Takes effect on the next respawn.
-pub fn choose_weapon(world: &mut World, id: PlayerId, kind: WeaponKind) -> Result<(), BuyError> {
-    let l = &mut world.soldier_mut(id).ok_or(BuyError::NoPlayer)?.loadout;
-    if kind.is_secondary() {
-        l.secondary = kind;
-    } else {
-        l.primary = kind;
+/// Puts the weapon in hand at once, in place of the primary or the pistol. Only alive and in buy time.
+pub fn buy_weapon(world: &mut World, id: PlayerId, kind: WeaponKind) -> Result<(), BuyError> {
+    let buy_time = world.buy_left > 0.0;
+    let s = world.soldier_mut(id).ok_or(BuyError::NoPlayer)?;
+    if !s.alive || !buy_time {
+        return Err(BuyError::NotBuyTime);
     }
+    let owned = if kind.is_secondary() { s.secondary.kind } else { s.weapon.kind };
+    if owned == kind {
+        return Err(BuyError::AlreadyOwned);
+    }
+    if s.money < kind.price() {
+        return Err(BuyError::NotEnoughMoney);
+    }
+    s.money -= kind.price();
+    if kind.is_secondary() {
+        s.secondary = WeaponState::new(kind);
+        s.using_secondary = !s.has_primary();
+    } else {
+        s.weapon = WeaponState::new(kind);
+        s.using_secondary = false;
+    }
+    Ok(())
+}
+
+pub fn buy_grenade(world: &mut World, id: PlayerId, kind: GrenadeKind) -> Result<(), BuyError> {
+    let buy_time = world.buy_left > 0.0;
+    let s = world.soldier_mut(id).ok_or(BuyError::NoPlayer)?;
+    if !s.alive || !buy_time {
+        return Err(BuyError::NotBuyTime);
+    }
+    let count = &mut s.grenades[kind as usize];
+    if *count >= GRENADE_LIMIT {
+        return Err(BuyError::AlreadyOwned);
+    }
+    if s.money < kind.price() {
+        return Err(BuyError::NotEnoughMoney);
+    }
+    s.money -= kind.price();
+    *count += 1;
     Ok(())
 }
 
@@ -115,14 +139,12 @@ pub fn equip(world: &mut World, id: PlayerId, cosmetic: Cosmetic) -> Result<(), 
     Ok(())
 }
 
-/// Bots get weapons and looks by id so fights vary.
+/// Bots get looks by id so they differ.
 pub fn bot_loadout(id: PlayerId) -> Loadout {
-    let primary = WeaponKind::PRIMARIES[id as usize * 5 % WeaponKind::PRIMARIES.len()];
-    let secondary = WeaponKind::SECONDARIES[id as usize % WeaponKind::SECONDARIES.len()];
     let pick = |slot: Slot, salt: u32| ((id.wrapping_mul(7) + salt) as usize % slot.styles().len()) as u8;
     let equipped = [pick(Slot::Helmet, 1), pick(Slot::Camo, 3), pick(Slot::Finish, 5)];
     let cosmetics = Slot::ALL.iter().map(|&slot| Cosmetic { slot, style: equipped[slot as usize] }).filter(|c| c.style > 0).collect();
-    Loadout { cosmetics, equipped, primary, secondary }
+    Loadout { cosmetics, equipped }
 }
 
 #[cfg(test)]
@@ -153,11 +175,15 @@ mod tests {
     }
 
     #[test]
-    fn choosing_sets_primary_or_secondary_by_class() {
-        let (mut world, id) = player(0);
-        choose_weapon(&mut world, id, WeaponKind::Rocket).unwrap();
-        choose_weapon(&mut world, id, WeaponKind::Revolver).unwrap();
-        let l = &world.soldier(id).unwrap().loadout;
-        assert_eq!((l.primary, l.secondary), (WeaponKind::Rocket, WeaponKind::Revolver));
+    fn a_bought_weapon_is_in_hand_at_once_and_only_in_buy_time() {
+        let (mut world, id) = player(3000);
+        world.soldier_mut(id).unwrap().alive = true;
+        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Rifle), Ok(()));
+        let s = world.soldier(id).unwrap();
+        assert_eq!((s.held().kind, s.money), (WeaponKind::Rifle, 300));
+        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Rifle), Err(BuyError::AlreadyOwned));
+        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Smg), Err(BuyError::NotEnoughMoney));
+        world.buy_left = 0.0;
+        assert_eq!(buy_grenade(&mut world, id, GrenadeKind::Smoke), Err(BuyError::NotBuyTime));
     }
 }

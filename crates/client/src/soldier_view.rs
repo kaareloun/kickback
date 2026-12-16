@@ -369,8 +369,8 @@ fn animate(
         let on_gun = |v: Vec2| gun + gun_dir.rotate(v);
         let pull = (progress * PI).sin().powi(2);
         let off_hand = on_gun(fore).lerp(on_gun(mag) + vec2(-1.0, -7.0) * pull, rig.reload);
-        // Grenade: the free hand draws back behind the head while Space is held, then whips forward over the shoulder.
-        ease(&mut rig.windup, (s.input.grenade && s.grenades > 0 && !throws.contains(&s.id)) as u8 as f32, 10.0);
+        // Grenade: the free hand draws back behind the head while fire is held with a grenade out, then whips forward over the shoulder.
+        ease(&mut rig.windup, (s.input.fire && s.holding.is_some() && !throws.contains(&s.id)) as u8 as f32, 10.0);
         rig.throw = if throws.contains(&s.id) { 1.0 } else { (rig.throw - dt / THROW_SECONDS).max(0.0) };
         let swing = smooth(1.0 - rig.throw);
         let drawn_back = shoulder + vec2(-10.0, 9.0);

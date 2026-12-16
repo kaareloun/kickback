@@ -26,9 +26,15 @@ const LANDING: &[(&str, &str, &[u8])] = &[
     ("/style.css", "text/css", include_bytes!("landing/style.css")),
     ("/favicon.svg", "image/svg+xml", include_bytes!("landing/favicon.svg")),
     ("/og.jpg", "image/jpeg", include_bytes!("landing/og.jpg")),
-    ("/shot.jpg", "image/jpeg", include_bytes!("landing/shot.jpg")),
-    ("/craters.jpg", "image/jpeg", include_bytes!("landing/craters.jpg")),
-    ("/loadout.jpg", "image/jpeg", include_bytes!("landing/loadout.jpg")),
+    ("/reel.mp4", "video/mp4", include_bytes!("landing/reel.mp4")),
+    ("/reel.jpg", "image/jpeg", include_bytes!("landing/reel.jpg")),
+    ("/loop-bomb.mp4", "video/mp4", include_bytes!("landing/loop-bomb.mp4")),
+    ("/loop-bomb.jpg", "image/jpeg", include_bytes!("landing/loop-bomb.jpg")),
+    ("/loop-brawl.mp4", "video/mp4", include_bytes!("landing/loop-brawl.mp4")),
+    ("/loop-brawl.jpg", "image/jpeg", include_bytes!("landing/loop-brawl.jpg")),
+    ("/loop-smoke.mp4", "video/mp4", include_bytes!("landing/loop-smoke.mp4")),
+    ("/loop-smoke.jpg", "image/jpeg", include_bytes!("landing/loop-smoke.jpg")),
+    ("/buy.jpg", "image/jpeg", include_bytes!("landing/buy.jpg")),
     ("/geist-400.woff2", "font/woff2", include_bytes!("landing/geist-400.woff2")),
     ("/geist-600.woff2", "font/woff2", include_bytes!("landing/geist-600.woff2")),
     ("/geist-700.woff2", "font/woff2", include_bytes!("landing/geist-700.woff2")),
@@ -158,16 +164,41 @@ async fn is_websocket(stream: &TcpStream) -> bool {
 async fn serve_page(stream: &mut TcpStream) {
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).await.unwrap_or(0);
-    let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("/").to_string();
+    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+    let path = request.split_whitespace().nth(1).unwrap_or("/");
     let path = path.split('?').next().unwrap_or("/");
-    let (status, kind, body) = match LANDING.iter().find(|(p, ..)| *p == path) {
+    let (mut status, kind, mut body) = match LANDING.iter().find(|(p, ..)| *p == path) {
         Some(&(_, kind, body)) => ("200 OK", kind, body),
         None => ("404 Not Found", "text/plain", &b"not found"[..]),
     };
-    let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: max-age=300\r\nConnection: close\r\n\r\n", body.len());
+    // Safari plays a video only when the server answers byte range requests.
+    let mut range = String::new();
+    if let Some((start, end)) = byte_range(&request, body.len()) {
+        range = format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len());
+        status = "206 Partial Content";
+        body = &body[start..=end];
+    }
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{range}Accept-Ranges: bytes\r\nCache-Control: max-age=300\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(body).await;
     let _ = stream.shutdown().await;
+}
+
+/// The first range of a `Range: bytes=a-b` header, clamped to the body. Open ends are allowed.
+fn byte_range(request: &str, len: usize) -> Option<(usize, usize)> {
+    let line = request.lines().find(|l| l.to_ascii_lowercase().starts_with("range:"))?;
+    let spec = line.split_once("bytes=")?.1.split(',').next()?.trim();
+    let (a, b) = spec.split_once('-')?;
+    let (start, end) = match (a.parse::<usize>().ok(), b.parse::<usize>().ok()) {
+        (Some(a), Some(b)) => (a, b.min(len - 1)),
+        (Some(a), None) => (a, len - 1),
+        (None, Some(suffix)) => (len.saturating_sub(suffix), len - 1),
+        (None, None) => return None,
+    };
+    (start <= end && end < len).then_some((start, end))
 }
 
 async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64) {
@@ -349,8 +380,11 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
                 let _ = shop::buy(world, id, item.cosmetic);
             }
         }
-        (ClientMsg::ChooseWeapon { weapon }, Some(id)) => {
-            let _ = shop::choose_weapon(world, id, weapon);
+        (ClientMsg::BuyWeapon { weapon }, Some(id)) => {
+            let _ = shop::buy_weapon(world, id, weapon);
+        }
+        (ClientMsg::BuyGrenade { kind }, Some(id)) => {
+            let _ = shop::buy_grenade(world, id, kind);
         }
         (ClientMsg::Equip { slot, style }, Some(id)) => {
             if let Some(&slot) = shop::Slot::ALL.get(slot as usize) {
@@ -374,6 +408,17 @@ fn drop_client(world: &mut World, clients: &mut HashMap<u64, Client>, conn: u64)
 mod tests {
     use super::*;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+    #[test]
+    fn byte_ranges_follow_the_header() {
+        let ask = |range: &str| byte_range(&format!("GET /reel.mp4 HTTP/1.1\r\nRange: {range}\r\n\r\n"), 1000);
+        assert_eq!(ask("bytes=0-1"), Some((0, 1)));
+        assert_eq!(ask("bytes=900-"), Some((900, 999)));
+        assert_eq!(ask("bytes=-100"), Some((900, 999)));
+        assert_eq!(ask("bytes=500-5000"), Some((500, 999)));
+        assert_eq!(ask("bytes=1000-"), None);
+        assert_eq!(byte_range("GET / HTTP/1.1\r\n\r\n", 1000), None);
+    }
 
     type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

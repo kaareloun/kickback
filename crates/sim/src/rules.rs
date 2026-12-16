@@ -1,21 +1,42 @@
-use crate::{Bounds, DT, Event, Map, Team, World};
+use crate::{Bomb, BombState, Bounds, DT, Event, Map, Team, Vec2, WeaponKind, WeaponState, World};
 
-const RESPAWN_SECONDS: f32 = 3.0;
 const BOT_COUNT: usize = 5;
-const MIN_HUMANS_WITHOUT_BOTS: usize = 5;
-const FLAG_RETURN_SECONDS: f32 = 15.0;
-/// How close a soldier's feet must come to a flag to touch it.
-const FLAG_TOUCH: f32 = 40.0;
-pub const CAPTURES_TO_WIN: u32 = 3;
-pub const ROUND_OVER_SECONDS: f32 = 10.0;
+const MIN_HUMANS_WITHOUT_BOTS: usize = 2;
 const HEAL_PER_SECOND: f32 = 6.0;
 const HEAL_REACH: f32 = 45.0;
 const BOT_NAMES: [&str; 10] = ["Viper", "Hawk", "Ghost", "Rook", "Jinx", "Talon", "Echo", "Brick", "Dash", "Fang"];
 
 pub const MAX_PER_TEAM: usize = 16;
-pub const ROUND_SECONDS: f32 = 600.0;
+pub const FREEZE_SECONDS: f32 = 4.0;
+pub const BUY_SECONDS: f32 = 20.0;
+pub const ROUND_SECONDS: f32 = 105.0;
+pub const ROUND_OVER_SECONDS: f32 = 6.0;
+pub const ROUNDS_TO_WIN: u32 = 7;
+/// Teams swap attack and defense after this many rounds.
+pub const HALF_ROUNDS: u32 = 6;
+pub const PLANT_SECONDS: f32 = 3.0;
+pub const DEFUSE_SECONDS: f32 = 5.0;
+pub const BOMB_SECONDS: f32 = 40.0;
+/// How close to the site centre the bomb can be planted.
+pub const SITE_RADIUS: f32 = 110.0;
+/// How close a soldier must be to pick up or defuse the bomb.
+pub const BOMB_REACH: f32 = 40.0;
+const BOMB_BLAST_RADIUS: f32 = 600.0;
+const BOMB_BLAST_DAMAGE: f32 = 500.0;
+const BOMB_CRATER: f32 = 90.0;
+const BOMB_POWER: f32 = 5000.0;
 
-/// Match rules that run before anything moves: bot count, flags, rounds and respawns.
+pub const START_MONEY: u32 = 800;
+pub const MAX_MONEY: u32 = 16000;
+const WIN_MONEY: u32 = 3250;
+const LOSS_MONEY: u32 = 1400;
+const LOSS_STEP: u32 = 500;
+const MAX_LOSS_STEPS: u32 = 4;
+/// Paid to every attacker when the bomb went down, even in a lost round.
+const PLANTED_MONEY: u32 = 800;
+const PLANTER_MONEY: u32 = 300;
+
+/// Match rules that run before anything moves: bots, buy time, the bomb, round ends and spawns.
 pub fn update(world: &mut World) {
     fill_bots(world);
     if world.round_over_in > 0.0 {
@@ -24,12 +45,19 @@ pub fn update(world: &mut World) {
             new_round(world);
         }
     } else {
-        world.round_left -= DT;
-        flags(world);
+        world.buy_left = (world.buy_left - DT).max(0.0);
+        if world.freeze_left > 0.0 {
+            world.freeze_left = (world.freeze_left - DT).max(0.0);
+        } else {
+            if !matches!(world.bomb.state, BombState::Planted { .. }) {
+                world.round_left = (world.round_left - DT).max(0.0);
+            }
+            bomb(world);
+        }
         heal(world);
         end_round_if_decided(world);
     }
-    respawn(world);
+    spawn_new_joiners(world);
 }
 
 /// The future server asks this before it adds a human.
@@ -81,58 +109,95 @@ fn fill_bots(world: &mut World) {
             .unwrap();
         moved.team = bigger.other();
         moved.alive = false;
-        moved.respawn_in = 0.0;
+        moved.new_joiner = true;
     }
 }
 
-fn flags(world: &mut World) {
-    for flag in &mut world.flags {
-        let Some(id) = flag.carrier else {
-            if flag.return_in > 0.0 {
-                flag.return_in -= DT;
-                if flag.return_in <= 0.0 {
-                    flag.pos = flag.home;
-                    flag.return_in = 0.0;
-                    world.events.push(Event::FlagReturned { flag: flag.team });
+pub fn site(world: &World) -> Vec2 {
+    world.map.sites[world.attackers.other().index()]
+}
+
+fn bomb(world: &mut World) {
+    let site = site(world);
+    let World { soldiers, bomb, events, map, attackers, .. } = world;
+    let mut boom = false;
+    let reach = |s: &crate::Soldier, pos: Vec2| s.alive && s.grounded && s.input.use_key && s.pos.distance(pos) < BOMB_REACH;
+    match bomb.state {
+        BombState::Loose => {
+            if let Some(s) = soldiers.iter().find(|s| s.alive && s.team == *attackers && s.pos.distance(bomb.pos) < BOMB_REACH) {
+                bomb.state = BombState::Carried(s.id);
+                events.push(Event::BombTaken { by: s.id });
+            }
+        }
+        BombState::Carried(id) => match soldiers.iter_mut().find(|s| s.id == id && s.alive) {
+            Some(s) => {
+                bomb.pos = s.pos;
+                if s.input.use_key && s.input.move_x == 0 && s.grounded && s.pos.distance(site) < SITE_RADIUS {
+                    bomb.progress += DT / PLANT_SECONDS;
+                    if bomb.progress >= 1.0 {
+                        bomb.state = BombState::Planted { fuse: BOMB_SECONDS };
+                        bomb.progress = 0.0;
+                        s.money = (s.money + PLANTER_MONEY).min(MAX_MONEY);
+                        events.push(Event::BombPlanted { by: s.id, pos: s.pos });
+                    }
+                } else {
+                    bomb.progress = 0.0;
                 }
             }
-            continue;
-        };
-        match world.soldiers.iter().find(|s| s.id == id && s.alive) {
-            Some(s) => flag.pos = s.pos,
             None => {
-                let pos = world.soldiers.iter().find(|s| s.id == id).map_or(flag.pos, |s| s.pos);
-                flag.pos = pos;
-                flag.carrier = None;
-                flag.return_in = FLAG_RETURN_SECONDS;
-                world.events.push(Event::FlagDropped { flag: flag.team, pos });
+                bomb.pos = resting_point(map, bomb.pos);
+                bomb.state = BombState::Loose;
+                bomb.progress = 0.0;
+                events.push(Event::BombDropped { pos: bomb.pos });
             }
+        },
+        BombState::Planted { fuse } => {
+            if let Some(s) = soldiers.iter().find(|s| s.team != *attackers && reach(s, bomb.pos)) {
+                bomb.progress += DT / DEFUSE_SECONDS;
+                if bomb.progress >= 1.0 {
+                    bomb.state = BombState::Defused;
+                    events.push(Event::BombDefused { by: s.id });
+                    return;
+                }
+            } else {
+                bomb.progress = 0.0;
+            }
+            bomb.state = BombState::Planted { fuse: fuse - DT };
+            boom = fuse - DT <= 0.0;
+        }
+        BombState::Defused | BombState::Exploded => {}
+    }
+    if boom {
+        explode(world);
+    }
+}
+
+/// The ground under a point, so a dropped bomb does not hang in the air.
+pub(crate) fn resting_point(map: &Map, pos: Vec2) -> Vec2 {
+    map.raycast(pos + Vec2::Y * 4.0, pos - Vec2::Y * 4000.0).map_or(pos, |h| h.point)
+}
+
+/// Hurts everyone near, through walls. The planter gets the kills.
+fn explode(world: &mut World) {
+    let (pos, att) = (world.bomb.pos, world.attackers);
+    world.bomb.state = BombState::Exploded;
+    world.events.push(Event::BombExploded { pos });
+    let planter = world.soldiers.iter().find(|s| s.team == att).map(|s| s.id);
+    world.events.push(Event::Explosion { owner: planter.unwrap_or(0), pos });
+    for i in 0..world.soldiers.len() {
+        let s = &mut world.soldiers[i];
+        let center = s.pos + Vec2::new(0.0, s.height() * 0.5);
+        let near = 1.0 - center.distance(pos) / BOMB_BLAST_RADIUS;
+        if !s.alive || near <= 0.0 {
+            continue;
+        }
+        s.health -= BOMB_BLAST_DAMAGE * near;
+        if s.health <= 0.0 {
+            let killer = planter.filter(|_| s.team != att);
+            crate::combat::kill(world, i, killer, None, None, (center - pos).normalize_or(Vec2::Y) * 900.0 * near);
         }
     }
-    for s in world.soldiers.iter().filter(|s| s.alive) {
-        let (own, enemy) = (s.team.index(), s.team.other().index());
-        let touches = |pos: glam::Vec2| s.pos.distance(pos) < FLAG_TOUCH;
-        let flag = &mut world.flags[enemy];
-        if flag.carrier.is_none() && touches(flag.pos) {
-            flag.carrier = Some(s.id);
-            flag.return_in = 0.0;
-            world.events.push(Event::FlagTaken { flag: flag.team, by: s.id });
-        }
-        let home = &mut world.flags[own];
-        if home.return_in > 0.0 && touches(home.pos) {
-            home.pos = home.home;
-            home.return_in = 0.0;
-            world.events.push(Event::FlagReturned { flag: home.team });
-        }
-        let at_home = home.carrier.is_none() && home.return_in == 0.0;
-        if at_home && touches(home.home) && world.flags[enemy].carrier == Some(s.id) {
-            let flag = &mut world.flags[enemy];
-            flag.carrier = None;
-            flag.pos = flag.home;
-            world.score[own] += 1;
-            world.events.push(Event::FlagCaptured { flag: flag.team, by: s.id });
-        }
-    }
+    world.map.hit(&[crate::map::TerrainHit { pos, radius: BOMB_CRATER, power: BOMB_POWER }]);
 }
 
 fn heal(world: &mut World) {
@@ -145,55 +210,120 @@ fn heal(world: &mut World) {
 }
 
 fn end_round_if_decided(world: &mut World) {
-    let [red, blue] = world.score;
-    if red.max(blue) < CAPTURES_TO_WIN && world.round_left > 0.0 {
-        return;
-    }
-    let winner = match red.cmp(&blue) {
-        std::cmp::Ordering::Greater => Some(Team::Red),
-        std::cmp::Ordering::Less => Some(Team::Blue),
-        std::cmp::Ordering::Equal => None,
+    let (att, def) = (world.attackers, world.attackers.other());
+    let wiped = |team: Team| {
+        let mut members = world.soldiers.iter().filter(|s| s.team == team && !s.new_joiner).peekable();
+        members.peek().is_some() && members.all(|s| !s.alive)
     };
+    let winner = match world.bomb.state {
+        BombState::Exploded => att,
+        BombState::Defused => def,
+        _ if wiped(def) => att,
+        BombState::Planted { .. } => return,
+        _ if wiped(att) || world.round_left <= 0.0 => def,
+        _ => return,
+    };
+    let loser = winner.other();
+    let planted = matches!(world.bomb.state, BombState::Planted { .. } | BombState::Defused | BombState::Exploded);
+    let streak = world.loss_streak[loser.index()].min(MAX_LOSS_STEPS);
+    for s in &mut world.soldiers {
+        let pay = if s.team == winner {
+            WIN_MONEY
+        } else {
+            LOSS_MONEY + LOSS_STEP * streak + if s.team == att && planted { PLANTED_MONEY } else { 0 }
+        };
+        s.money = (s.money + pay).min(MAX_MONEY);
+    }
+    world.loss_streak[winner.index()] = 0;
+    world.loss_streak[loser.index()] += 1;
+    world.score[winner.index()] += 1;
     world.round_over_in = ROUND_OVER_SECONDS;
     world.events.push(Event::RoundOver { winner });
 }
 
-/// A fresh map sized for the current players. Everyone respawns at their base this tick and keeps their money.
+/// A fresh map. Survivors keep their weapons, the dead start with a pistol. A won match or the half resets the money.
 fn new_round(world: &mut World) {
+    let played = world.score[0] + world.score[1];
+    let match_over = world.score.iter().any(|&s| s >= ROUNDS_TO_WIN);
+    let half = played == HALF_ROUNDS;
+    if match_over {
+        world.score = [0, 0];
+        world.attackers = Team::Red;
+    } else if half {
+        world.attackers = world.attackers.other();
+    }
+    if match_over || half {
+        world.loss_streak = [0, 0];
+        for s in &mut world.soldiers {
+            s.money = START_MONEY;
+            s.alive = false;
+        }
+    }
     let seed = world.rng.u64(..);
     world.map = Map::generate(seed);
     world.bounds = Bounds { left: 0.0, right: world.map.width, target_left: 0.0, target_right: world.map.width };
-    world.flags = crate::home_flags(&world.map);
     world.bullets.clear();
     world.grenades.clear();
-    world.score = [0, 0];
+    world.freeze_left = FREEZE_SECONDS;
+    world.buy_left = BUY_SECONDS;
     world.round_left = ROUND_SECONDS;
     world.round_over_in = 0.0;
-    for s in &mut world.soldiers {
-        s.alive = false;
-        s.respawn_in = 0.0;
-        s.awaits_respawn_press = false;
+    for i in 0..world.soldiers.len() {
+        let s = &mut world.soldiers[i];
+        if s.alive {
+            s.weapon = WeaponState::new(s.weapon.kind);
+            s.secondary = WeaponState::new(s.secondary.kind);
+        } else {
+            s.strip();
+        }
+        spawn(world, i);
+    }
+    let attackers: Vec<_> = world.soldiers.iter().filter(|s| s.team == world.attackers).map(|s| s.id).collect();
+    let state = match world.rng.choice(attackers) {
+        Some(id) => BombState::Carried(id),
+        None => BombState::Loose,
+    };
+    let pos = resting_point(&world.map, world.map.spawn_point(world.attackers, &mut world.rng));
+    world.bomb = Bomb { pos, state, progress: 0.0 };
+}
+
+fn spawn_new_joiners(world: &mut World) {
+    let open = world.buy_left > 0.0 && world.round_over_in <= 0.0;
+    for i in 0..world.soldiers.len() {
+        if world.soldiers[i].new_joiner && open {
+            spawn(world, i);
+        }
     }
 }
 
-fn respawn(world: &mut World) {
-    for s in world.soldiers.iter_mut().filter(|s| !s.alive) {
-        s.respawn_in = (s.respawn_in - DT).max(0.0);
-        if s.respawn_in <= 0.0 && (!s.awaits_respawn_press || s.input.respawn) {
-            s.awaits_respawn_press = false;
-            s.pos = world.map.spawn_point(s.team, &mut world.rng);
-            s.vel = glam::Vec2::ZERO;
-            s.health = 100.0;
-            s.alive = true;
-            s.bleed = 0.0;
-            s.recoil = 0.0;
-            s.jet_fuel = 1.0;
-            s.weapon = crate::WeaponState::new(s.loadout.primary);
-            s.secondary = crate::WeaponState::new(s.loadout.secondary);
+fn spawn(world: &mut World, i: usize) {
+    let s = &mut world.soldiers[i];
+    s.new_joiner = false;
+    s.pos = world.map.spawn_point(s.team, &mut world.rng);
+    s.vel = Vec2::ZERO;
+    s.health = 100.0;
+    s.alive = true;
+    s.bleed = 0.0;
+    s.recoil = 0.0;
+    s.jet_fuel = 1.0;
+    s.using_secondary = !s.has_primary();
+    if s.is_bot {
+        bot_buys(s, &mut world.rng);
+    }
+    world.events.push(Event::Spawned { id: s.id, pos: s.pos });
+}
+
+/// Bots buy the best primary they can afford, with some luck in the pick. They throw no grenades.
+fn bot_buys(s: &mut crate::Soldier, rng: &mut fastrand::Rng) {
+    if !s.has_primary() {
+        let mut affordable: Vec<WeaponKind> = WeaponKind::PRIMARIES.into_iter().filter(|k| k.price() <= s.money).collect();
+        affordable.sort_by_key(|k| k.price());
+        let best = &affordable[affordable.len().saturating_sub(3)..];
+        if !best.is_empty() {
+            let kind = best[rng.usize(..best.len())];
+            s.money -= kind.price();
+            s.weapon = WeaponState::new(kind);
             s.using_secondary = false;
-            s.grenades = crate::GRENADES_PER_LIFE;
-            s.respawn_in = RESPAWN_SECONDS;
-            world.events.push(Event::Spawned { id: s.id, pos: s.pos });
         }
     }
 }
@@ -217,32 +347,82 @@ mod tests {
     }
 
     #[test]
-    fn six_humans_play_without_bots() {
+    fn two_humans_play_without_bots() {
         let mut world = World::new(1);
         world.add_player("h0", false);
         update(&mut world);
-        for i in 1..6 {
-            world.add_player(&format!("h{i}"), false);
-        }
+        world.add_player("h1", false);
         update(&mut world);
         assert_eq!(bots(&world), 0);
-        assert!(team_size(&world, Team::Red).abs_diff(team_size(&world, Team::Blue)) <= 1);
+        assert_eq!(team_size(&world, Team::Red), 1);
     }
 
+    /// A 1 v 1 after the freeze: the attacker carries the bomb.
+    fn duel() -> (World, crate::PlayerId, crate::PlayerId) {
+        let mut world = World::new(3);
+        let a = world.add_player("A", false);
+        let d = world.add_player("D", false);
+        world.round_over_in = DT;
+        update(&mut world);
+        world.freeze_left = 0.0;
+        for s in &mut world.soldiers {
+            s.grounded = true;
+        }
+        (world, a, d)
+    }
+
+    fn hold_e(world: &mut World, id: crate::PlayerId, seconds: f32) {
+        for _ in 0..(seconds / DT).ceil() as u32 + 1 {
+            world.soldier_mut(id).unwrap().input.use_key = true;
+            update(world);
+        }
+    }
 
     #[test]
-    fn carrying_the_enemy_flag_home_scores() {
-        let mut world = World::new(3);
-        let id = world.add_player("A", false);
+    fn a_planted_bomb_explodes_and_wins_the_round_for_the_attackers() {
+        let (mut world, a, d) = duel();
+        assert_eq!(world.bomb.state, BombState::Carried(a));
+        world.soldier_mut(a).unwrap().pos = site(&world);
+        world.soldier_mut(d).unwrap().pos = world.map.sites[Team::Red.index()];
+        hold_e(&mut world, a, PLANT_SECONDS);
+        assert!(matches!(world.bomb.state, BombState::Planted { .. }));
+        for _ in 0..(BOMB_SECONDS / DT) as u32 + 2 {
+            update(&mut world);
+        }
+        assert_eq!(world.bomb.state, BombState::Exploded);
+        assert_eq!(world.score, [1, 0]);
+        let paid = |id| world.soldier(id).unwrap().money;
+        assert_eq!(paid(a), START_MONEY + PLANTER_MONEY + WIN_MONEY);
+        assert_eq!(paid(d), START_MONEY + LOSS_MONEY);
+    }
+
+    #[test]
+    fn defusing_wins_for_the_defenders_and_planting_still_pays() {
+        let (mut world, a, d) = duel();
+        world.soldier_mut(a).unwrap().pos = site(&world);
+        hold_e(&mut world, a, PLANT_SECONDS);
+        world.soldier_mut(d).unwrap().pos = world.bomb.pos;
+        hold_e(&mut world, d, DEFUSE_SECONDS);
+        assert_eq!(world.bomb.state, BombState::Defused);
+        assert_eq!(world.score, [0, 1]);
+        assert_eq!(world.soldier(a).unwrap().money, START_MONEY + PLANTER_MONEY + LOSS_MONEY + PLANTED_MONEY);
+    }
+
+    #[test]
+    fn the_dead_wait_for_the_next_round_and_lose_their_primary() {
+        let (mut world, a, d) = duel();
+        world.soldier_mut(a).unwrap().weapon = WeaponState::new(WeaponKind::Rifle);
+        let i = world.soldiers.iter().position(|s| s.id == a).unwrap();
+        crate::combat::kill(&mut world, i, Some(d), None, None, Vec2::ZERO);
         update(&mut world);
-        let team = world.soldier(id).unwrap().team;
-        let enemy_flag = world.flags[team.other().index()].home;
-        world.soldier_mut(id).unwrap().pos = enemy_flag;
-        update(&mut world);
-        assert_eq!(world.flags[team.other().index()].carrier, Some(id));
-        world.soldier_mut(id).unwrap().pos = world.flags[team.index()].home;
-        update(&mut world);
-        assert_eq!(world.score[team.index()], 1);
-        assert_eq!(world.flags[team.other().index()].pos, enemy_flag);
+        assert!(!world.soldier(a).unwrap().alive);
+        assert_eq!(world.score, [0, 1], "the only attacker is dead and the bomb is not down");
+        assert!(matches!(world.bomb.state, BombState::Loose));
+        for _ in 0..(ROUND_OVER_SECONDS / DT) as u32 + 1 {
+            update(&mut world);
+        }
+        let s = world.soldier(a).unwrap();
+        assert!(s.alive && !s.has_primary());
+        assert_eq!(world.bomb.state, BombState::Carried(a));
     }
 }

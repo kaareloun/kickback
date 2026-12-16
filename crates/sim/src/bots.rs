@@ -1,7 +1,7 @@
 use glam::Vec2;
 
 use crate::map::Map;
-use crate::{Bounds, DT, Input, PlayerId, Soldier, WeaponKind, World};
+use crate::{BombState, Bounds, DT, Input, PlayerId, Soldier, WeaponKind, World, rules};
 
 const SCAN_TICKS: u64 = 12;
 const SIGHT_RANGE: f32 = 1500.0;
@@ -28,9 +28,37 @@ pub struct Brain {
     jet_for: f32,
 }
 
+/// Where a bot heads when it sees no enemy, and whether it holds E there.
+struct Objective {
+    goal: Vec2,
+    use_key: bool,
+}
+
+/// Attackers take the bomb to the site and guard it. Defenders hold their site and defuse.
+fn objective(world: &World, me: &Soldier) -> Objective {
+    let site = rules::site(world);
+    let bomb = &world.bomb;
+    let near = |p: Vec2, reach: f32| me.pos.distance(p) < reach;
+    match (me.team == world.attackers, bomb.state) {
+        (true, BombState::Carried(id)) if id == me.id => Objective { goal: site, use_key: near(site, rules::SITE_RADIUS * 0.6) },
+        (true, BombState::Loose) => Objective { goal: bomb.pos, use_key: false },
+        (false, BombState::Planted { .. }) => Objective { goal: bomb.pos, use_key: near(bomb.pos, rules::BOMB_REACH * 0.8) },
+        (true, BombState::Planted { .. }) => Objective { goal: bomb.pos, use_key: false },
+        (true, _) => Objective { goal: site, use_key: false },
+        // Defenders wait a little in front of the site, on the attackers' side.
+        (false, _) => Objective { goal: site + Vec2::new(toward_middle(world, site) * 250.0, 0.0), use_key: false },
+    }
+}
+
+fn toward_middle(world: &World, site: Vec2) -> f32 {
+    if site.x < world.map.width * 0.5 { 1.0 } else { -1.0 }
+}
+
 /// Sets the input of every bot for this tick.
 pub fn think(world: &mut World) {
-    let World { soldiers, map, rng, bounds, tick, bot_brains, .. } = world;
+    let objectives: Vec<Option<Objective>> =
+        world.soldiers.iter().map(|s| (s.alive && s.is_bot).then(|| objective(world, s))).collect();
+    let World { soldiers, map, smokes, rng, bounds, tick, bot_brains, .. } = world;
     bot_brains.retain(|id, _| soldiers.iter().any(|s| s.id == *id));
     for i in 0..soldiers.len() {
         if !soldiers[i].alive || !soldiers[i].is_bot {
@@ -38,9 +66,10 @@ pub fn think(world: &mut World) {
         }
         let brain = bot_brains.entry(soldiers[i].id).or_default();
         if (*tick + soldiers[i].id as u64 * 5).is_multiple_of(SCAN_TICKS) {
-            scan(soldiers, map, rng, i, brain);
+            scan(soldiers, map, smokes, rng, i, brain);
         }
-        let input = think_one(soldiers, map, rng, *bounds, i, brain);
+        let Some(objective) = &objectives[i] else { continue };
+        let input = think_one(soldiers, map, rng, *bounds, i, brain, objective);
         soldiers[i].input = input;
     }
 }
@@ -49,10 +78,11 @@ fn torso(s: &Soldier) -> Vec2 {
     s.pos + Vec2::new(0.0, s.height() * 0.55)
 }
 
-/// Picks the nearest enemy the bot can see. A new target means a new reaction delay and a fresh aim error.
-fn scan(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, i: usize, b: &mut Brain) {
+/// Picks the nearest enemy the bot can see. A flashed bot sees nobody, and nobody sees through smoke.
+fn scan(soldiers: &[Soldier], map: &Map, smokes: &[crate::Smoke], rng: &mut fastrand::Rng, i: usize, b: &mut Brain) {
     let me = &soldiers[i];
     let eye = me.shoulder();
+    let sees = |p: Vec2| me.flashed < 0.5 && map.line_of_sight(eye, p) && !crate::grenades::smoke_blocks(smokes, eye, p);
     let mut enemies: Vec<(f32, &Soldier)> = soldiers
         .iter()
         .filter(|s| s.alive && s.team != me.team)
@@ -61,9 +91,9 @@ fn scan(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, i: usize, b: &
         .collect();
     enemies.sort_by(|a, b| a.0.total_cmp(&b.0));
     let seen = enemies.iter().find_map(|(_, e)| {
-        if map.line_of_sight(eye, torso(e)) {
+        if sees(torso(e)) {
             Some((e.id, false))
-        } else if map.line_of_sight(eye, e.head_center()) {
+        } else if sees(e.head_center()) {
             Some((e.id, true))
         } else {
             None
@@ -90,7 +120,7 @@ fn scan(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, i: usize, b: &
     }
 }
 
-fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: Bounds, i: usize, b: &mut Brain) -> Input {
+fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: Bounds, i: usize, b: &mut Brain, objective: &Objective) -> Input {
     let me = &soldiers[i];
     let mut input = Input { aim: me.shoulder() + Vec2::new(me.facing * 200.0, 0.0), ..Default::default() };
     match b.target.and_then(|t| soldiers.iter().find(|s| s.id == t && s.alive)) {
@@ -99,8 +129,15 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
             b.target = None;
             b.crouch = false;
             b.burst = 0.0;
-            roam(me, bounds, b, &mut input);
+            roam(me, b, objective.goal, &mut input);
         }
+    }
+    // Planting and defusing win rounds, so they beat fighting. Both need the soldier to stand still.
+    if objective.use_key {
+        input.use_key = true;
+        input.move_x = 0;
+        input.jump = false;
+        input.crouch = false;
     }
 
     if me.pos.x < bounds.left + 40.0 {
@@ -112,10 +149,12 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
     if input.move_x != 0 {
         let knee = me.pos + Vec2::new(0.0, 14.0);
         if map.raycast(knee, knee + Vec2::new(input.move_x as f32 * 30.0, 0.0)).is_some() {
+            // A climb starts only on a full tank, then jets until the knee is over the edge.
             if me.grounded {
-                input.jump = true;
-            } else if me.vel.y < 80.0 {
+                input.jump = me.jet_fuel > 0.9;
+            } else if me.jet_fuel > 0.0 {
                 input.jet = true;
+                input.jump = me.vel.y > 0.0;
             }
         }
         if (me.pos.x - b.progress_x).abs() > 24.0 {
@@ -138,7 +177,7 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
         input.jet = true;
     }
 
-    let w = &me.weapon;
+    let w = me.held();
     let mag = w.kind.stats().mag;
     if w.reload_left <= 0.0 && w.ammo < mag && (w.ammo == 0 || (b.target.is_none() && w.ammo * 5 < mag * 2)) {
         input.reload = true;
@@ -152,7 +191,7 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
 }
 
 fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, input: &mut Input) {
-    let stats = me.weapon.kind.stats();
+    let stats = me.held().kind.stats();
     let shoulder = me.shoulder();
     let mut point = if b.aim_head { t.head_center() } else { torso(t) };
     let dist = point.distance(shoulder).max(50.0);
@@ -169,7 +208,7 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     input.aim = shoulder + Vec2::from_angle(angle) * dist;
 
     let max_error = if stats.automatic { 0.1 } else { 0.02 };
-    let ready = b.seen_for >= b.reaction && me.weapon.reload_left <= 0.0 && me.weapon.ammo > 0;
+    let ready = b.seen_for >= b.reaction && me.held().reload_left <= 0.0 && me.held().ammo > 0;
     if b.pause > 0.0 {
         b.pause -= DT;
     } else if ready && b.aim_error.abs() < max_error {
@@ -185,7 +224,7 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     }
     input.crouch = b.crouch && me.grounded;
 
-    let keep = match me.weapon.kind {
+    let keep = match me.held().kind {
         WeaponKind::Sniper | WeaponKind::Mortar => 900.0,
         WeaponKind::Dmr | WeaponKind::Rocket => 700.0,
         WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::GrenadeLauncher => 550.0,
@@ -216,8 +255,8 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     }
 }
 
-fn roam(me: &Soldier, bounds: Bounds, b: &mut Brain, input: &mut Input) {
-    let goal = b.last_known.unwrap_or(Vec2::new((bounds.left + bounds.right) * 0.5, me.pos.y));
+fn roam(me: &Soldier, b: &mut Brain, objective: Vec2, input: &mut Input) {
+    let goal = b.last_known.unwrap_or(objective);
     let dx = goal.x - me.pos.x;
     if dx.abs() < 60.0 {
         b.last_known = None;
@@ -278,11 +317,12 @@ mod tests {
     }
 
     #[test]
-    fn bot_without_enemy_walks_to_the_middle() {
+    fn attacker_bot_without_enemy_heads_for_the_site() {
         let mut world = World::new(3);
         let bot = world.add_player("bot", true);
         let start = world.bounds.left + 300.0;
         place(&mut world, bot, start);
+        world.bomb.state = BombState::Carried(bot);
         for _ in 0..120 {
             think(&mut world);
             crate::movement::step(&mut world);

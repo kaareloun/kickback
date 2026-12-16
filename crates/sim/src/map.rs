@@ -110,8 +110,8 @@ pub struct Map {
     pub heal_spots: Vec<Vec2>,
     /// Spawn building of each team, by `Team::index`: (min, max).
     pub bases: [(Vec2, Vec2); 2],
-    /// Flag home of each team, by `Team::index`.
-    pub flag_spots: [Vec2; 2],
+    /// Bomb site on each team's half, in front of its second building, by `Team::index`. Attackers plant at the defenders' one.
+    pub sites: [Vec2; 2],
     /// Floor heights inside each base, bottom to top. Same for both bases.
     pub base_floors: Vec<f32>,
     /// Every hit on the terrain so far, in order. Clients replay them on the generated map.
@@ -226,7 +226,7 @@ impl Map {
             covers: half.covers.iter().copied().chain(half.covers.iter().copied().map(flip_box)).collect(),
             heal_spots: half.heal_spots.iter().copied().chain(half.heal_spots.iter().copied().map(flip)).collect(),
             bases: [(Vec2::new(0.0, FLOOR), Vec2::new(BASE_W, floors[2] + STOREY)), flip_box((Vec2::new(0.0, FLOOR), Vec2::new(BASE_W, floors[2] + STOREY)))],
-            flag_spots: [Vec2::new(200.0, floors[1]), flip(Vec2::new(200.0, floors[1]))],
+            sites: [Vec2::new(second - 100.0, at(second - 100.0)), flip(Vec2::new(second - 100.0, at(second - 100.0)))],
             base_floors: floors,
             hits: Vec::new(),
             revision: 0,
@@ -261,7 +261,7 @@ impl Map {
             covers: Vec::new(),
             heal_spots: Vec::new(),
             bases: [(Vec2::ZERO, Vec2::ZERO); 2],
-            flag_spots: [Vec2::ZERO; 2],
+            sites: [Vec2::ZERO; 2],
             base_floors: vec![height],
             hits: Vec::new(),
             revision: 0,

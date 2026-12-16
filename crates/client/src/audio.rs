@@ -136,6 +136,8 @@ fn play_sounds(
                 }
             }
             Event::Killed { pos, .. } => play(Sfx::Death, pos, 0.8),
+            Event::Flashbang { pos } => play(Sfx::Shot(shot_sound(WeaponKind::Sniper)), pos, 1.0),
+            Event::SmokePopped { pos } => play(Sfx::Dirt, pos, 0.6),
             Event::Spawned { pos, .. } => play(Sfx::Respawn, pos, 0.5),
             Event::ReloadStarted { id } => {
                 if let Some(s) = world.soldier(id) {

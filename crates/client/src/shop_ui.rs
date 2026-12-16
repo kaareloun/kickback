@@ -5,7 +5,7 @@ use bevy::{
     window::{CursorOptions, PrimaryWindow},
 };
 use kickback_sim::{
-    PlayerId, Team, WeaponKind, World,
+    GRENADE_LIMIT, GrenadeKind, PlayerId, Soldier, Team, WeaponKind, World,
     net::ClientMsg,
     shop::{self, Cosmetic, Loadout, Slot},
     weapons::WeaponStats,
@@ -29,9 +29,8 @@ impl Plugin for ShopUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ShopOpen>()
             .init_resource::<Tab>()
-            .init_resource::<DeployPressed>()
             .add_systems(Startup, (setup, demo))
-            .add_systems(Update, (toggle, keys_pick, rebuild, hover, deploy_label).chain())
+            .add_systems(Update, (toggle, keys_pick, rebuild, hover, buy_clock).chain())
             .add_observer(on_click);
     }
 }
@@ -39,10 +38,6 @@ impl Plugin for ShopUiPlugin {
 /// While true, mouse clicks belong to the shop and must not fire.
 #[derive(Resource, Default)]
 pub struct ShopOpen(pub bool);
-
-/// The Deploy button was clicked. Stays set until the soldier is alive, so a fixed tick always sees it.
-#[derive(Resource, Default)]
-pub struct DeployPressed(pub bool);
 
 #[derive(Resource, Default, Clone, Copy, PartialEq)]
 enum Tab {
@@ -65,7 +60,8 @@ impl Tab {
 #[derive(Clone, Copy)]
 enum Action {
     Buy(Cosmetic),
-    Choose(WeaponKind),
+    BuyWeapon(WeaponKind),
+    BuyGrenade(GrenadeKind),
     Equip(Cosmetic),
 }
 
@@ -73,7 +69,6 @@ enum Action {
 enum Press {
     Tab(Tab),
     Act(Action),
-    Deploy,
 }
 
 /// What a click does, the background while hovered and the background otherwise.
@@ -84,14 +79,15 @@ struct ShopButton(Press, Color, Color);
 struct ShopRoot;
 
 #[derive(Component)]
-struct DeployLabel;
+struct BuyClock;
 
 /// Offline only. Online the server applies the action.
 fn act(world: &mut World, me: PlayerId, action: Action) {
     // The shop shows only valid actions, so an error here changes nothing worth showing.
     let _ = match action {
         Action::Buy(item) => shop::buy(world, me, item),
-        Action::Choose(kind) => shop::choose_weapon(world, me, kind),
+        Action::BuyWeapon(kind) => shop::buy_weapon(world, me, kind),
+        Action::BuyGrenade(kind) => shop::buy_grenade(world, me, kind),
         Action::Equip(cosmetic) => shop::equip(world, me, cosmetic),
     };
 }
@@ -102,7 +98,8 @@ fn client_msg(action: Action) -> ClientMsg {
             let index = shop::catalog().iter().position(|i| i.cosmetic == item).expect("shop shows only catalog items");
             ClientMsg::Buy { item: index as u16 }
         }
-        Action::Choose(weapon) => ClientMsg::ChooseWeapon { weapon },
+        Action::BuyWeapon(weapon) => ClientMsg::BuyWeapon { weapon },
+        Action::BuyGrenade(kind) => ClientMsg::BuyGrenade { kind },
         Action::Equip(cosmetic) => ClientMsg::Equip { slot: cosmetic.slot as u8, style: cosmetic.style },
     }
 }
@@ -112,17 +109,16 @@ fn demo(mut open: ResMut<ShopOpen>, mut tab: ResMut<Tab>, mut sim: ResMut<Sim>, 
     let Ok(value) = std::env::var("KICKBACK_SHOP_DEMO") else { return };
     open.0 = true;
     *tab = if value == "cosmetics" { Tab::Cosmetics } else { Tab::Weapons };
-    sim.0.soldier_mut(me.0).unwrap().money = 5000;
+    let s = sim.0.soldier_mut(me.0).unwrap();
+    s.money = 9000;
+    s.alive = true;
     let camo = Cosmetic { slot: Slot::Camo, style: 1 };
     act(&mut sim.0, me.0, Action::Buy(camo));
     act(&mut sim.0, me.0, Action::Equip(camo));
-    act(&mut sim.0, me.0, Action::Choose(WeaponKind::Rocket));
-    let s = sim.0.soldier_mut(me.0).unwrap();
-    s.money = 520;
-    // Stays dead until a press, so the screen stays open like after a death.
-    s.respawn_in = 0.0;
-    s.awaits_respawn_press = true;
-    s.alive = false;
+    act(&mut sim.0, me.0, Action::BuyWeapon(WeaponKind::Rifle));
+    act(&mut sim.0, me.0, Action::BuyGrenade(GrenadeKind::Frag));
+    act(&mut sim.0, me.0, Action::BuyGrenade(GrenadeKind::Smoke));
+    sim.0.soldier_mut(me.0).unwrap().money = 3150;
 }
 
 fn setup(mut commands: Commands) {
@@ -147,23 +143,13 @@ fn setup(mut commands: Commands) {
     ));
 }
 
-/// B opens and closes it. It also opens on the weapons tab when you die and closes when you respawn.
+/// B opens and closes it.
 fn toggle(
     keys: Res<ButtonInput<KeyCode>>,
-    sim: Res<Sim>,
-    me: Res<LocalPlayer>,
-    mut was_alive: Local<bool>,
-    mut tab: ResMut<Tab>,
     mut open: ResMut<ShopOpen>,
     mut root: Single<&mut Node, With<ShopRoot>>,
     cursor: Option<Single<&mut CursorOptions, With<PrimaryWindow>>>,
 ) {
-    let alive = sim.0.soldier(me.0).is_some_and(|s| s.alive);
-    if alive != *was_alive {
-        *was_alive = alive;
-        open.0 = !alive;
-        *tab = Tab::Weapons;
-    }
     if keys.just_pressed(KeyCode::KeyB) {
         open.0 = !open.0;
     } else if open.0 && keys.just_pressed(KeyCode::Escape) {
@@ -192,18 +178,16 @@ fn on_click(
     me: Res<LocalPlayer>,
     online: Option<Res<NetStatus>>,
     mut to_server: MessageWriter<ToServer>,
-    mut deploy: ResMut<DeployPressed>,
 ) {
     let Ok(button) = buttons.get(click.entity) else { return };
     click.propagate(false);
     match button.0 {
         Press::Tab(t) => *tab = t,
         Press::Act(action) => apply(&mut sim.0, me.0, action, online.is_some(), &mut to_server),
-        Press::Deploy => deploy.0 = true,
     }
 }
 
-/// Online the server decides, but snapshots do not carry the loadout, so the change is also made here.
+/// Online the server decides. The change is also made here so the menu answers at once.
 fn apply(world: &mut World, me: PlayerId, action: Action, online: bool, to_server: &mut MessageWriter<ToServer>) {
     if online {
         to_server.write(ToServer(client_msg(action)));
@@ -211,7 +195,7 @@ fn apply(world: &mut World, me: PlayerId, action: Action, online: bool, to_serve
     act(world, me, action);
 }
 
-/// Left and right arrows switch tabs. On the weapons tab 1 to 9 pick a primary, Shift with 1 to 4 a secondary.
+/// Left and right arrows switch tabs. On the weapons tab 1 to 9 buy a primary, Shift with 1 to 4 a pistol, Shift with 5 to 7 a grenade.
 fn keys_pick(
     keys: Res<ButtonInput<KeyCode>>,
     open: Res<ShopOpen>,
@@ -244,19 +228,52 @@ fn keys_pick(
         KeyCode::Digit9,
     ];
     let Some(n) = DIGITS.iter().position(|&k| keys.just_pressed(k)) else { return };
-    let kinds: &[WeaponKind] = if keys.pressed(KeyCode::ShiftLeft) { &WeaponKind::SECONDARIES } else { &WeaponKind::PRIMARIES };
-    if let Some(&kind) = kinds.get(n) {
-        apply(&mut sim.0, me.0, Action::Choose(kind), online.is_some(), &mut to_server);
+    let action = if keys.pressed(KeyCode::ShiftLeft) {
+        let sidearms = WeaponKind::SECONDARIES.len();
+        match WeaponKind::SECONDARIES.get(n) {
+            Some(&kind) => Some(Action::BuyWeapon(kind)),
+            None => GrenadeKind::ALL.get(n - sidearms).map(|&kind| Action::BuyGrenade(kind)),
+        }
+    } else {
+        WeaponKind::PRIMARIES.get(n).map(|&kind| Action::BuyWeapon(kind))
+    };
+    if let Some(action) = action {
+        apply(&mut sim.0, me.0, action, online.is_some(), &mut to_server);
     }
 }
 
-fn deploy_label(sim: Res<Sim>, me: Res<LocalPlayer>, mut deploy: ResMut<DeployPressed>, mut label: Query<&mut Text, With<DeployLabel>>) {
-    let Some(s) = sim.0.soldier(me.0) else { return };
-    if s.alive {
-        deploy.0 = false;
-    }
+fn buy_clock(sim: Res<Sim>, mut label: Query<&mut Text, With<BuyClock>>) {
+    let left = sim.0.buy_left.ceil() as u32;
     for mut text in &mut label {
-        text.set_if_neq(Text::new(if s.respawn_in > 0.0 { format!("DEPLOY IN {:.1}", s.respawn_in) } else { "DEPLOY    ENTER".to_string() }));
+        text.set_if_neq(Text::new(if left > 0 { format!("BUY TIME  {}:{:02}", left / 60, left % 60) } else { "BUY TIME IS OVER".to_string() }));
+    }
+}
+
+/// What the buy menu shows of a soldier. It is rebuilt when this changes.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    tab: Tab,
+    loadout: Loadout,
+    money: u32,
+    team: Team,
+    can_buy: bool,
+    primary: Option<WeaponKind>,
+    secondary: WeaponKind,
+    grenades: [u8; 3],
+}
+
+impl Shown {
+    fn of(tab: Tab, s: &Soldier, buy_time: bool) -> Shown {
+        Shown {
+            tab,
+            loadout: s.loadout.clone(),
+            money: s.money,
+            team: s.team,
+            can_buy: s.alive && buy_time,
+            primary: s.has_primary().then_some(s.weapon.kind),
+            secondary: s.secondary.kind,
+            grenades: s.grenades,
+        }
     }
 }
 
@@ -267,23 +284,23 @@ fn rebuild(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     root: Single<Entity, With<ShopRoot>>,
-    mut last: Local<Option<(Tab, Loadout, u32, bool, Team)>>,
+    mut last: Local<Option<Shown>>,
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
-    let key = (*tab, s.loadout.clone(), s.money, s.alive, s.team);
-    if !open.0 || last.as_ref() == Some(&key) {
+    let shown = Shown::of(*tab, s, sim.0.buy_left > 0.0);
+    if !open.0 || last.as_ref() == Some(&shown) {
         return;
     }
-    *last = Some(key);
-    let (tab, loadout, money) = (*tab, &s.loadout, s.money);
-    let accent = if s.team == Team::Red { RUST } else { SLATE };
+    *last = Some(shown.clone());
+    let (tab, money) = (shown.tab, shown.money);
+    let accent = if shown.team == Team::Red { RUST } else { SLATE };
 
     let panel = Node { width: percent(100), max_width: px(980), height: percent(100), flex_direction: FlexDirection::Column, ..default() };
     commands.entity(*root).despawn_children().with_children(|p| {
         p.spawn(panel).with_children(|p| {
             p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::FlexEnd, ..default() }).with_children(|p| {
                 p.spawn(Node { align_items: AlignItems::FlexEnd, column_gap: px(28), ..default() }).with_children(|p| {
-                    p.spawn((text("LOADOUT", 26.0, INK), LetterSpacing::Px(6.0), Node { margin: UiRect::right(px(16)), ..default() }));
+                    p.spawn((text("BUY", 26.0, INK), LetterSpacing::Px(6.0), Node { margin: UiRect::right(px(16)), ..default() }));
                     for t in Tab::ALL {
                         let active = t == tab;
                         p.spawn((
@@ -297,44 +314,32 @@ fn rebuild(
                     }
                     p.spawn((caps("< >  ARROWS", 10.0, DIM), Node { margin: UiRect::bottom(px(10)), ..default() }));
                 });
-                if tab == Tab::Cosmetics {
-                    p.spawn(text(format!("$ {money}"), 22.0, INK));
-                }
+                p.spawn(text(format!("$ {money}"), 22.0, INK));
             });
 
             p.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, padding: UiRect::vertical(px(20)), ..default() })
                 .with_children(|p| match tab {
-                    Tab::Weapons => weapons(p, loadout, accent),
-                    Tab::Cosmetics => cosmetics(p, loadout, money),
+                    Tab::Weapons => weapons(p, &shown, accent),
+                    Tab::Cosmetics => cosmetics(p, &shown.loadout, money),
                 });
 
             p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, ..default() }).with_children(|p| {
-                if s.alive {
-                    p.spawn(text(if tab == Tab::Weapons { "Your pick applies on your next spawn." } else { "" }, 14.0, DIM));
-                } else {
-                    p.spawn((
-                        ShopButton(Press::Deploy, accent, accent.with_alpha(0.75)),
-                        Hovered::default(),
-                        Node { width: px(240), justify_content: JustifyContent::Center, padding: UiRect::vertical(px(13)), ..default() },
-                        BackgroundColor(accent.with_alpha(0.75)),
-                    ))
-                    .with_child((DeployLabel, caps("DEPLOY", 14.0, INK)));
-                }
+                p.spawn((BuyClock, caps("", 12.0, DIM)));
                 p.spawn(caps("B  CLOSE", 12.0, DIM));
             });
         });
     });
 }
 
-fn weapons(p: &mut ChildSpawnerCommands, loadout: &Loadout, accent: Color) {
+fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
     let all = WeaponKind::PRIMARIES.iter().chain(&WeaponKind::SECONDARIES).map(|k| k.stats());
     let top = all.fold([0.0f32; 3], |m, st| {
         let v = bars(&st);
         [m[0].max(v[0]), m[1].max(v[1]), m[2].max(v[2])]
     });
     let sections = [
-        ("PRIMARY", "1 TO 9", &WeaponKind::PRIMARIES[..], loadout.primary),
-        ("SECONDARY", "SHIFT 1 TO 4", &WeaponKind::SECONDARIES[..], loadout.secondary),
+        ("PRIMARY", "1 TO 9", &WeaponKind::PRIMARIES[..], shown.primary),
+        ("SIDEARM", "SHIFT 1 TO 7", &WeaponKind::SECONDARIES[..], Some(shown.secondary)),
     ];
     p.spawn(Node { column_gap: px(40), ..default() }).with_children(|p| {
         for (title, keys, kinds, picked) in sections {
@@ -345,13 +350,23 @@ fn weapons(p: &mut ChildSpawnerCommands, loadout: &Loadout, accent: Color) {
                 ))
                 .with_children(|p| {
                     p.spawn((text(title, 13.0, INK), LetterSpacing::Px(3.0)));
-                    p.spawn((caps(keys, 10.0, DIM), Node { flex_grow: 1.0, ..default() }));
+                    p.spawn((caps(keys, 10.0, DIM), TextLayout::no_wrap(), Node { flex_grow: 1.0, ..default() }));
+                    p.spawn((Node { width: px(64), ..default() }, caps("PRICE", 10.0, DIM)));
                     for label in ["DMG", "RATE", "MAG"] {
                         p.spawn((Node { width: px(52), ..default() }, caps(label, 10.0, DIM)));
                     }
                 });
                 for (n, &kind) in kinds.iter().enumerate() {
-                    weapon_row(p, kind, n + 1, kind == picked, accent, top);
+                    let owned = Some(kind) == picked;
+                    let buy = (shown.can_buy && !owned && kind.price() <= shown.money).then_some(Action::BuyWeapon(kind));
+                    weapon_row(p, kind, n + 1, owned, buy, accent, top);
+                }
+                if title == "SIDEARM" {
+                    for (i, kind) in GrenadeKind::ALL.into_iter().enumerate() {
+                        let count = shown.grenades[i];
+                        let buy = (shown.can_buy && count < GRENADE_LIMIT && kind.price() <= shown.money).then_some(Action::BuyGrenade(kind));
+                        grenade_row(p, kind, kinds.len() + i + 1, count, buy);
+                    }
                 }
             });
         }
@@ -364,31 +379,46 @@ fn bars(stats: &WeaponStats) -> [f32; 3] {
     [damage, 60.0 / stats.fire_interval, stats.mag as f32]
 }
 
-fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, number: usize, picked: bool, accent: Color, top: [f32; 3]) {
+/// A row that can be bought is a button. An owned row is filled with the team colour. Others are dimmed.
+fn shop_row<'a>(p: &'a mut ChildSpawnerCommands, owned: bool, buy: Option<Action>, accent: Color) -> EntityCommands<'a> {
+    let base = if owned { accent.with_alpha(0.22) } else { Color::NONE };
+    let node = Node {
+        align_items: AlignItems::Center,
+        column_gap: px(14),
+        padding: UiRect::new(px(10), px(10), px(9), px(9)),
+        border: UiRect::left(px(2)),
+        ..default()
+    };
+    let mut row = p.spawn((node, BorderColor::all(if owned { accent } else { Color::NONE }), BackgroundColor(base)));
+    if let Some(action) = buy {
+        row.insert((ShopButton(Press::Act(action), INK.with_alpha(0.07), base), Hovered::default()));
+    }
+    row
+}
+
+fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, number: usize, owned: bool, buy: Option<Action>, accent: Color, top: [f32; 3]) {
     let stats = kind.stats();
-    let base = if picked { accent.with_alpha(0.22) } else { Color::NONE };
-    p.spawn((
-        ShopButton(Press::Act(Action::Choose(kind)), if picked { base } else { INK.with_alpha(0.07) }, base),
-        Hovered::default(),
-        Node {
-            align_items: AlignItems::Center,
-            column_gap: px(14),
-            padding: UiRect::new(px(10), px(10), px(9), px(9)),
-            border: UiRect::left(px(2)),
-            ..default()
-        },
-        BorderColor::all(if picked { accent } else { Color::NONE }),
-        BackgroundColor(base),
-    ))
-    .with_children(|p| {
+    let ink = if owned || buy.is_some() { INK } else { DIM };
+    shop_row(p, owned, buy, accent).with_children(|p| {
         p.spawn((Node { width: px(14), ..default() }, caps(number.to_string(), 11.0, DIM)));
-        p.spawn((Node { flex_grow: 1.0, ..default() }, text(stats.name, 16.0, if picked { INK } else { INK.with_alpha(0.8) })));
+        p.spawn((Node { flex_grow: 1.0, ..default() }, text(stats.name, 16.0, ink), TextLayout::no_wrap()));
+        p.spawn((Node { width: px(64), ..default() }, caps(if owned { "OWNED".to_string() } else { format!("$ {}", kind.price()) }, 11.0, ink)));
         for (value, max) in bars(&stats).into_iter().zip(top) {
             p.spawn((Node { width: px(52), height: px(3), ..default() }, BackgroundColor(FAINT))).with_child((
                 Node { width: percent((value / max).max(0.06) * 100.0), height: percent(100), ..default() },
-                BackgroundColor(if picked { accent } else { INK.with_alpha(0.75) }),
+                BackgroundColor(if owned { accent } else { ink.with_alpha(0.75) }),
             ));
         }
+    });
+}
+
+fn grenade_row(p: &mut ChildSpawnerCommands, kind: GrenadeKind, number: usize, count: u8, buy: Option<Action>) {
+    let ink = if buy.is_some() { INK } else { DIM };
+    shop_row(p, false, buy, INK).with_children(|p| {
+        p.spawn((Node { width: px(14), ..default() }, caps(number.to_string(), 11.0, DIM)));
+        p.spawn((Node { flex_grow: 1.0, ..default() }, text(kind.name(), 16.0, ink), TextLayout::no_wrap()));
+        p.spawn((Node { width: px(64), ..default() }, caps(format!("$ {}", kind.price()), 11.0, ink)));
+        p.spawn((Node { width: px(184), ..default() }, caps(format!("{count} / {GRENADE_LIMIT}"), 11.0, ink)));
     });
 }
 

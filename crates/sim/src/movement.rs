@@ -59,7 +59,11 @@ pub fn step(world: &mut World) {
 
 /// Moves one living soldier one tick. Clients use it to predict their own soldier.
 pub fn step_one(world: &mut World, id: PlayerId) {
+    let frozen = world.freeze_left > 0.0;
     if let Some(s) = world.soldiers.iter_mut().find(|s| s.id == id && s.alive) {
+        if frozen {
+            s.input = crate::frozen(s.input);
+        }
         move_soldier(&world.map, s, &mut world.events);
         // World::step does this for everyone after combat. Prediction needs it to see new presses.
         s.prev_input = s.input;
@@ -308,6 +312,7 @@ mod tests {
     #[test]
     fn step_one_moves_only_that_soldier_like_step() {
         let mut world = World::new(7);
+        world.freeze_left = 0.0;
         let x = open_x(&world.map);
         let pos = Vec2::new(x, world.map.ground_height(x) + 80.0);
         let a = spawn(&mut world, pos);

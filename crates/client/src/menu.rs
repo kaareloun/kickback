@@ -16,7 +16,6 @@ const INK: Color = Color::srgb(0.93, 0.92, 0.88);
 const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
 const FAINT: Color = Color::srgba(0.93, 0.92, 0.88, 0.16);
 const RUST: Color = Color::srgb(0.78, 0.34, 0.24);
-const SLATE: Color = Color::srgb(0.47, 0.58, 0.76);
 const MAX_NAME: usize = 16;
 const COLUMN: f32 = 460.0;
 
@@ -42,11 +41,10 @@ impl Plugin for MenuPlugin {
 #[derive(Resource)]
 pub struct MenuOpen(pub bool);
 
-/// Set when the player leaves the menu. `online: true` asks net_client to join the shared server.
+/// Set when the player leaves the menu. Asks net_client to join the shared server.
 #[derive(Resource, Clone)]
 pub struct JoinRequest {
     pub name: String,
-    pub online: bool,
 }
 
 /// One line shown under the buttons the next time the menu opens, e.g. why joining failed.
@@ -69,9 +67,7 @@ struct Caret;
 struct NoticeText;
 
 #[derive(Component, Clone, Copy)]
-struct MenuButton {
-    online: bool,
-}
+struct MenuButton;
 
 fn menu_open(open: Res<MenuOpen>) -> bool {
     open.0
@@ -142,8 +138,7 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, camera: Single<Entity, W
 
             p.spawn(Node { flex_direction: FlexDirection::Column, margin: UiRect::top(px(40)), ..default() })
                 .with_children(|p| {
-                    button(p, "01", "PLAY ONLINE", "ENTER", true);
-                    button(p, "02", "PRACTICE WITH BOTS", "", false);
+                    button(p, "PLAY", "ENTER");
                 });
             p.spawn((NoticeText, Node { margin: UiRect::top(px(16)), ..default() }, caps("", 11.0, RUST)));
 
@@ -162,12 +157,13 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, camera: Single<Entity, W
                     ("RMB", "JETPACK"),
                     ("S", "CROUCH"),
                     ("X", "PRONE"),
-                    ("SPACE", "GRENADE"),
-                    ("Q", "SWITCH GUN"),
+                    ("1 TO 5", "GUNS AND GRENADES"),
+                    ("Q", "LAST GUN"),
+                    ("E", "PLANT AND DEFUSE"),
                     ("R", "RELOAD"),
                     ("RUN + S", "ROLL"),
                     ("BACK + W", "BACKFLIP"),
-                    ("B", "SHOP"),
+                    ("B", "BUY"),
                     ("TAB", "SCORES"),
                     ("M", "MUSIC"),
                 ];
@@ -190,9 +186,9 @@ fn wordmark(p: &mut ChildSpawnerCommands) {
     });
 }
 
-fn button(p: &mut ChildSpawnerCommands, index: &str, label: &str, hint: &str, online: bool) {
+fn button(p: &mut ChildSpawnerCommands, label: &str, hint: &str) {
     p.spawn((
-        MenuButton { online },
+        MenuButton,
         Hovered::default(),
         Node {
             width: px(COLUMN),
@@ -206,7 +202,6 @@ fn button(p: &mut ChildSpawnerCommands, index: &str, label: &str, hint: &str, on
         BackgroundColor(Color::NONE),
     ))
     .with_children(|p| {
-        p.spawn(caps(index, 12.0, if online { RUST } else { SLATE }));
         p.spawn((Node { flex_grow: 1.0, ..default() }, text(label, 19.0, INK), LetterSpacing::Px(4.0)));
         p.spawn(caps(hint, 11.0, DIM));
     });
@@ -263,7 +258,7 @@ fn type_name(
                 name.0.pop();
             }
             Key::Enter => {
-                leave(&mut commands, &mut open, &name.0, &mut sim, me.0, true);
+                leave(&mut commands, &mut open, &name.0, &mut sim, me.0);
                 return;
             }
             _ => {
@@ -292,18 +287,19 @@ fn on_click(
     mut sim: ResMut<Sim>,
     me: Res<LocalPlayer>,
 ) {
-    let Ok(button) = buttons.get(click.entity) else { return };
-    leave(&mut commands, &mut open, &name.0, &mut sim, me.0, button.online);
+    if buttons.contains(click.entity) {
+        leave(&mut commands, &mut open, &name.0, &mut sim, me.0);
+    }
 }
 
-fn leave(commands: &mut Commands, open: &mut MenuOpen, name: &str, sim: &mut Sim, me: kickback_sim::PlayerId, online: bool) {
+fn leave(commands: &mut Commands, open: &mut MenuOpen, name: &str, sim: &mut Sim, me: kickback_sim::PlayerId) {
     let name = name.trim();
     let name = if name.is_empty() { "You" } else { name };
     if let Some(s) = sim.0.soldier_mut(me) {
         s.name = name.to_string();
     }
     save_name(name);
-    commands.insert_resource(JoinRequest { name: name.to_string(), online });
+    commands.insert_resource(JoinRequest { name: name.to_string() });
     open.0 = false;
 }
 

@@ -14,7 +14,7 @@ const SENT_INPUTS: usize = 3;
 const INPUT_HISTORY: usize = 128;
 
 /// `--connect ws://host:7777 [--name Kaarel]` (in the browser: `?connect=ws://host:7777&name=Kaarel`)
-/// plays on a server at once. Else the menu's Play online joins `transport::server_url()`.
+/// plays on a server at once. Else the menu's Play joins `transport::server_url()`.
 pub struct NetClientPlugin;
 
 /// Exists only when playing online.
@@ -65,7 +65,7 @@ fn connect(ecs: &mut bevy::ecs::world::World, url: &str, name: String) {
 #[cfg(feature = "menu")]
 fn join_from_menu(ecs: &mut bevy::ecs::world::World) {
     let request = ecs.resource::<crate::menu::JoinRequest>().clone();
-    if request.online && !ecs.contains_resource::<NetStatus>() {
+    if !ecs.contains_resource::<NetStatus>() {
         let url = transport::connect_args().map_or_else(transport::server_url, |(url, _)| url);
         connect(ecs, &url, request.name);
     }
@@ -157,8 +157,18 @@ fn net_tick(
 
     match snapshot {
         Some(snap) => {
+            // The replay below ends on this tick's input, so the prediction to compare must include it too.
+            if let Some(input) = input {
+                world.set_input(id, input);
+                movement::step_one(world, id);
+            }
             let predicted = world.soldier(id).map(|s| s.pos);
             net::apply_snapshot(world, &snap);
+            // The replay must see new key presses against the input before it, as the server did.
+            let acked = net.sent.iter().find(|(seq, _)| *seq == snap.last_input_tick_for_you).map(|(_, i)| *i);
+            if let (Some(acked), Some(s)) = (acked, world.soldier_mut(id)) {
+                s.prev_input = acked;
+            }
             for s in &mut world.soldiers {
                 if let Some(p) = net.players.iter().find(|p| p.id == s.id) {
                     s.name.clone_from(&p.name);

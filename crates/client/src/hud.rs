@@ -4,7 +4,7 @@ use bevy::{
     ui::{BackgroundGradient, ColorStop, Gradient, RadialGradient, RadialGradientShape, UiPosition},
     window::PrimaryWindow,
 };
-use kickback_sim::{Event, HitZone, Team};
+use kickback_sim::{BombState, Event, GRENADE_LIMIT, GrenadeKind, HitZone, Team, rules};
 
 use crate::{
     LocalPlayer, Sim, SimEvent,
@@ -34,7 +34,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Flash>()
             .add_systems(Startup, setup)
-            .add_systems(Update, ((read_events, (health, weapon, score, money, feed, crosshair, overlay)).chain(), hide_under_screens));
+            .add_systems(Update, ((read_events, (health, weapon, score, money, feed, crosshair, overlay, banner, objective)).chain(), hide_under_screens));
     }
 }
 
@@ -45,7 +45,7 @@ struct Flash {
     hit: f32,
     kill: f32,
     round: f32,
-    round_reason: &'static str,
+    round_winner: Option<Team>,
 }
 
 #[derive(Component)]
@@ -81,7 +81,7 @@ struct FeedPart(Color);
 #[derive(Component)]
 struct Crosshair;
 
-/// Grenade windup under the crosshair. It fills while Space is held.
+/// Grenade windup under the crosshair. It fills while fire is held with a grenade out.
 #[derive(Component)]
 struct WindupBar;
 /// Outward direction of one crosshair line.
@@ -94,6 +94,10 @@ struct Vignette;
 #[derive(Component)]
 struct DeathShade;
 #[derive(Component)]
+struct FlashWhite;
+#[derive(Component)]
+struct SlotsText;
+#[derive(Component)]
 struct RespawnText;
 #[derive(Component)]
 struct RespawnLabel;
@@ -103,6 +107,16 @@ struct RoundBanner;
 struct RoundText;
 #[derive(Component)]
 struct RoundReason;
+#[derive(Component)]
+struct ClockText;
+#[derive(Component)]
+struct BuyHint;
+#[derive(Component)]
+struct ObjectiveText;
+#[derive(Component)]
+struct ObjectiveBar;
+#[derive(Component)]
+struct ObjectiveFill;
 
 fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
     (Text::new(value), TextFont::from_font_size(size), TextColor(color), SHADOW)
@@ -134,6 +148,7 @@ fn full_screen() -> Node {
 fn setup(mut commands: Commands) {
     let root = commands.spawn((HudRoot, full_screen())).id();
     commands.spawn((ChildOf(root), Vignette, full_screen(), BackgroundGradient::default()));
+    commands.spawn((ChildOf(root), FlashWhite, full_screen(), BackgroundColor(Color::NONE)));
 
     commands
         .spawn((
@@ -146,12 +161,12 @@ fn setup(mut commands: Commands) {
                 row_gap: px(6),
                 ..full_screen()
             },
-            BackgroundColor(Color::srgba(0.02, 0.02, 0.03, 0.45)),
+            BackgroundColor(Color::srgba(0.02, 0.02, 0.03, 0.25)),
             Visibility::Hidden,
         ))
         .with_children(|p| {
-            p.spawn((RespawnLabel, caps("RESPAWN IN", 13.0, DIM)));
-            p.spawn((RespawnText, text("3.0", 40.0, INK)));
+            p.spawn((RespawnLabel, caps("", 13.0, DIM)));
+            p.spawn((RespawnText, text("", 40.0, INK)));
         });
 
     commands
@@ -195,6 +210,7 @@ fn setup(mut commands: Commands) {
             ..default()
         }))
         .with_children(|p| {
+            p.spawn((SlotsText, caps("", 11.0, DIM)));
             p.spawn((AmmoText, text("30", 36.0, INK))).with_child((
                 TextSpan::new(" / 30"),
                 TextFont::from_font_size(18.0),
@@ -230,6 +246,25 @@ fn setup(mut commands: Commands) {
         });
 
     commands
+        .spawn((ChildOf(root), Node { position_type: PositionType::Absolute, top: px(66), width: percent(100), justify_content: JustifyContent::Center, ..default() }))
+        .with_child((ClockText, caps("", 15.0, INK)));
+
+    commands
+        .spawn((ChildOf(root), Node {
+            position_type: PositionType::Absolute,
+            bottom: px(120),
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: px(8),
+            ..default()
+        }))
+        .with_children(|p| {
+            p.spawn((ObjectiveText, caps("", 13.0, INK)));
+            p.spawn((ObjectiveBar, bar(220.0, 4.0), Visibility::Hidden)).with_child((ObjectiveFill, fill(INK)));
+        });
+
+    commands
         .spawn((ChildOf(root), Node {
             position_type: PositionType::Absolute,
             left: px(36),
@@ -242,6 +277,8 @@ fn setup(mut commands: Commands) {
             p.spawn((MoneyText, text("$ 0", 22.0, INK)));
             p.spawn((MoneyPop, text("", 16.0, CASH), Node { position_type: PositionType::Relative, ..default() }));
         });
+
+    commands.spawn((ChildOf(root), BuyHint, Node { position_type: PositionType::Absolute, left: px(36), top: px(56), ..default() }, caps("", 11.0, CASH)));
 
     commands.spawn((
         ChildOf(root),
@@ -302,7 +339,6 @@ fn read_events(
     me: Res<LocalPlayer>,
     time: Res<Time>,
     feed: Single<Entity, With<Feed>>,
-    mut round_text: Single<(&mut Text, &mut TextColor), With<RoundText>>,
 ) {
     let dt = time.delta_secs();
     flash.hurt = (flash.hurt - dt).max(0.0);
@@ -315,14 +351,8 @@ fn read_events(
             Event::Hit { victim, .. } if victim == me.0 => flash.hurt = HURT_TIME,
             Event::Hit { attacker, .. } if attacker == me.0 => flash.hit = HIT_TIME,
             Event::RoundOver { winner } => {
-                flash.round = kickback_sim::rules::ROUND_OVER_SECONDS;
-                flash.round_reason = if sim.0.score.iter().any(|&s| s >= kickback_sim::rules::CAPTURES_TO_WIN) { "FLAGS CAPTURED" } else { "TIME UP" };
-                *round_text.0 = Text::new(match winner {
-                    Some(Team::Red) => "RED WINS THE ROUND",
-                    Some(Team::Blue) => "BLUE WINS THE ROUND",
-                    None => "ROUND DRAWN",
-                });
-                round_text.1.0 = winner.map_or(INK, team_color);
+                flash.round = rules::ROUND_OVER_SECONDS;
+                flash.round_winner = Some(winner);
             }
             Event::Killed { victim, killer, weapon, zone, .. } => {
                 if killer == Some(me.0) && victim != me.0 {
@@ -380,20 +410,33 @@ fn weapon(
     mut writer: TextUiWriter,
     ammo: Single<Entity, With<AmmoText>>,
     name: Single<Entity, With<WeaponText>>,
+    slots: Single<Entity, With<SlotsText>>,
     mut reload: Single<&mut Visibility, With<ReloadBar>>,
     mut reload_fill: Single<&mut Node, With<ReloadFill>>,
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
-    let stats = s.weapon.kind.stats();
-    let reloading = s.weapon.reload_left > 0.0;
-    writer.text(*ammo, 0).set_if_neq(format!("{}", s.weapon.ammo));
+    let owned = GrenadeKind::ALL.into_iter().zip(s.grenades).filter(|&(_, n)| n > 0);
+    let list: Vec<String> = owned.map(|(kind, n)| format!("{}  {} x{n}", kind as u8 + 3, short(kind))).collect();
+    writer.text(*slots, 0).set_if_neq(list.join("     "));
+    if let Some(kind) = s.holding {
+        writer.text(*ammo, 0).set_if_neq(format!("{}", s.grenades[kind as usize]));
+        writer.text(*ammo, 1).set_if_neq(format!(" / {GRENADE_LIMIT}"));
+        writer.color(*ammo, 0).set_if_neq(TextColor(INK));
+        writer.text(*name, 0).set_if_neq(kind.name().to_uppercase());
+        reload.set_if_neq(Visibility::Hidden);
+        return;
+    }
+    let held = s.held();
+    let stats = held.kind.stats();
+    let reloading = held.reload_left > 0.0;
+    writer.text(*ammo, 0).set_if_neq(format!("{}", held.ammo));
     writer.text(*ammo, 1).set_if_neq(format!(" / {}", stats.mag));
-    let empty = s.weapon.ammo == 0 || reloading;
+    let empty = held.ammo == 0 || reloading;
     writer.color(*ammo, 0).set_if_neq(TextColor(if empty { DIM } else { INK }));
     let label = if reloading { format!("{}   RELOADING", stats.name.to_uppercase()) } else { stats.name.to_uppercase() };
     writer.text(*name, 0).set_if_neq(label);
     reload.set_if_neq(if reloading { Visibility::Inherited } else { Visibility::Hidden });
-    reload_fill.width = percent(100.0 * (1.0 - s.weapon.reload_left / stats.reload));
+    reload_fill.width = percent(100.0 * (1.0 - held.reload_left / stats.reload));
 }
 
 fn score(sim: Res<Sim>, mut texts: Query<(&ScoreText, &mut Text)>) {
@@ -467,8 +510,6 @@ fn crosshair(
     mut cross: Single<(&mut Node, &mut Visibility), With<Crosshair>>,
     mut lines: Query<(&CrossLine, &mut Node), (Without<Crosshair>, Without<WindupBar>)>,
     mut windup: Single<&mut Node, (With<WindupBar>, Without<Crosshair>)>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut charge: Local<f32>,
     mut marks: Query<(&mut BackgroundColor, &mut Outline), With<HitMark>>,
     mut gap: Local<f32>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
@@ -503,19 +544,14 @@ fn crosshair(
     cross.0.top = px(screen.y);
 
     // Same spread rules as the sim's shot code, plus the recoil kick.
-    let mut spread = s.weapon.kind.stats().spread * (1.0 + s.vel.length() / 300.0);
+    let mut spread = s.held().kind.stats().spread * (1.0 + s.vel.length() / 300.0);
     if s.crouching {
         spread *= 0.5;
     }
     if !s.grounded {
         spread *= 3.0;
     }
-    *charge = if keys.pressed(KeyCode::Space) && s.grenades > 0 {
-        (*charge + time.delta_secs()).min(kickback_sim::grenades::WINDUP_SECONDS)
-    } else {
-        0.0
-    };
-    windup.width = px(40.0 * *charge / kickback_sim::grenades::WINDUP_SECONDS);
+    windup.width = px(40.0 * s.grenade_charge / kickback_sim::grenades::WINDUP_SECONDS);
     let target = (4.0 + spread * 500.0 + s.recoil * 40.0).min(60.0);
     *gap += (target - *gap) * (1.0 - (-20.0 * time.delta_secs()).exp());
     for (line, mut node) in &mut lines {
@@ -558,15 +594,10 @@ fn overlay(
     flash: Res<Flash>,
     mut vignette: Single<&mut BackgroundGradient, With<Vignette>>,
     mut shade: Single<&mut Visibility, With<DeathShade>>,
+    mut white: Single<&mut BackgroundColor, With<FlashWhite>>,
     mut respawn: Single<&mut Text, With<RespawnText>>,
-    mut banner: Single<&mut Visibility, (With<RoundBanner>, Without<DeathShade>)>,
-    mut reason: Single<&mut Text, (With<RoundReason>, Without<RespawnText>)>,
-    mut label: Single<&mut Text, (With<RespawnLabel>, Without<RespawnText>, Without<RoundReason>)>,
+    mut label: Single<&mut Text, (With<RespawnLabel>, Without<RespawnText>)>,
 ) {
-    if flash.round > 0.0 {
-        reason.set_if_neq(Text::new(format!("{}   NEW ROUND IN {:.0}", flash.round_reason, flash.round.ceil())));
-    }
-    banner.set_if_neq(if flash.round > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
     let Some(s) = sim.0.soldier(me.0) else { return };
     let hurt = flash.hurt / HURT_TIME;
     vignette.0 = vec![Gradient::Radial(RadialGradient::new(
@@ -574,8 +605,106 @@ fn overlay(
         RadialGradientShape::FarthestCorner,
         vec![ColorStop::percent(BLOOD.with_alpha(0.0), 60.0), ColorStop::percent(BLOOD.with_alpha(0.28 * hurt), 100.0)],
     ))];
+    white.0 = Color::WHITE.with_alpha((s.flashed / 1.5).min(1.0));
     shade.set_if_neq(if s.alive { Visibility::Hidden } else { Visibility::Inherited });
-    let ready = s.respawn_in <= 0.0;
-    respawn.set_if_neq(Text::new(if ready { "CLICK OR ENTER".to_string() } else { format!("{:.1}", s.respawn_in) }));
-    label.set_if_neq(Text::new(if ready { "RESPAWN READY" } else { "RESPAWN IN" }));
+    let (top, big) = if s.new_joiner { ("YOU JOIN", "NEXT ROUND") } else { ("YOU ARE DOWN", "BACK NEXT ROUND") };
+    label.set_if_neq(Text::new(top));
+    respawn.set_if_neq(Text::new(big));
+}
+
+fn short(kind: GrenadeKind) -> &'static str {
+    match kind {
+        GrenadeKind::Frag => "FRAG",
+        GrenadeKind::Flash => "FLASH",
+        GrenadeKind::Smoke => "SMOKE",
+    }
+}
+
+fn team_name(team: Team) -> &'static str {
+    match team {
+        Team::Red => "RED",
+        Team::Blue => "BLUE",
+    }
+}
+
+fn clock(seconds: f32) -> String {
+    let s = seconds.ceil() as u32;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Who won the round, why, and when the next one starts.
+fn banner(
+    sim: Res<Sim>,
+    flash: Res<Flash>,
+    mut shown: Single<&mut Visibility, With<RoundBanner>>,
+    mut title: Single<(&mut Text, &mut TextColor), With<RoundText>>,
+    mut reason: Single<&mut Text, (With<RoundReason>, Without<RoundText>)>,
+) {
+    let winner = flash.round_winner.filter(|_| flash.round > 0.0);
+    shown.set_if_neq(if winner.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+    let Some(winner) = winner else { return };
+    let w = &sim.0;
+    let match_won = w.score[winner.index()] >= rules::ROUNDS_TO_WIN;
+    title.0.set_if_neq(Text::new(format!("{} WINS THE {}", team_name(winner), if match_won { "MATCH" } else { "ROUND" })));
+    title.1.0 = team_color(winner);
+    let why = match w.bomb.state {
+        BombState::Exploded => "BOMB EXPLODED",
+        BombState::Defused => "BOMB DEFUSED",
+        _ if w.round_left <= 0.0 => "TIME RAN OUT",
+        _ => "TEAM WIPED OUT",
+    };
+    let next = if match_won { "NEW MATCH" } else { "NEXT ROUND" };
+    reason.set_if_neq(Text::new(format!("{why}   {next} IN {:.0}", flash.round.ceil())));
+}
+
+/// Round clock, buy time, and what the player should do about the bomb.
+#[allow(clippy::too_many_arguments)]
+fn objective(
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    mut clock_text: Single<(&mut Text, &mut TextColor), With<ClockText>>,
+    mut buy: Single<&mut Text, (With<BuyHint>, Without<ClockText>)>,
+    mut line: Single<&mut Text, (With<ObjectiveText>, Without<ClockText>, Without<BuyHint>)>,
+    mut bar: Single<&mut Visibility, With<ObjectiveBar>>,
+    mut bar_fill: Single<&mut Node, With<ObjectiveFill>>,
+) {
+    let w = &sim.0;
+    let (value, color) = match w.bomb.state {
+        BombState::Planted { fuse } => (format!("BOMB  {}", clock(fuse)), RUST),
+        _ if w.freeze_left > 0.0 => (clock(w.round_left), DIM),
+        _ => (clock(w.round_left), INK),
+    };
+    clock_text.0.set_if_neq(Text::new(value));
+    clock_text.1.0 = color;
+
+    let Some(s) = w.soldier(me.0).filter(|s| s.alive) else {
+        buy.set_if_neq(Text::new(""));
+        line.set_if_neq(Text::new(""));
+        bar.set_if_neq(Visibility::Hidden);
+        return;
+    };
+    buy.set_if_neq(Text::new(if w.buy_left > 0.0 { format!("B  BUY  {}", clock(w.buy_left)) } else { String::new() }));
+
+    let attack = s.team == w.attackers;
+    let site = rules::site(w);
+    let near_bomb = s.pos.distance(w.bomb.pos) < rules::BOMB_REACH;
+    let (value, working) = if w.freeze_left > 0.0 {
+        let goal = if attack { "ATTACK  PLANT THE BOMB ON THEIR SITE" } else { "DEFEND  KEEP THE BOMB OFF YOUR SITE" };
+        (format!("{goal}   GO IN {:.0}", w.freeze_left.ceil()), false)
+    } else {
+        match w.bomb.state {
+            BombState::Carried(id) if id == s.id => {
+                let on_site = s.pos.distance(site) < rules::SITE_RADIUS;
+                ((if on_site { "HOLD E TO PLANT" } else { "YOU HAVE THE BOMB  TAKE IT TO THEIR SITE" }).to_string(), true)
+            }
+            BombState::Loose if attack => ("THE BOMB IS DOWN  PICK IT UP".to_string(), false),
+            BombState::Planted { .. } if attack => ("BOMB PLANTED  GUARD IT".to_string(), false),
+            BombState::Planted { .. } => ((if near_bomb { "HOLD E TO DEFUSE" } else { "BOMB PLANTED  DEFUSE IT" }).to_string(), near_bomb),
+            _ => (String::new(), false),
+        }
+    };
+    line.set_if_neq(Text::new(value));
+    let busy = working && w.bomb.progress > 0.0;
+    bar.set_if_neq(if busy { Visibility::Inherited } else { Visibility::Hidden });
+    bar_fill.width = percent(w.bomb.progress * 100.0);
 }

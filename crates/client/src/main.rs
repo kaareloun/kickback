@@ -17,6 +17,7 @@ mod hud;
 #[cfg(feature = "lighting")]
 mod lighting;
 mod input;
+mod install;
 #[cfg(feature = "music")]
 mod music;
 mod net_client;
@@ -80,6 +81,7 @@ pub enum TickSet {
 }
 
 fn main() {
+    install::register();
     let mut app = App::new();
     let seed = shot::add_default_plugins(&mut app);
     let mut world = World::new(seed);

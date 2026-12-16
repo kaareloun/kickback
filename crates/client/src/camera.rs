@@ -189,7 +189,11 @@ fn follow(
     }
 
     let id = action.and_then(|a| a.target).unwrap_or(me.0);
-    if let Some(s) = sim.0.soldier(id).filter(|s| s.alive) {
+    // The dead watch a living teammate until the next round.
+    let watched = sim.0.soldier(id).and_then(|me| {
+        Some(me).filter(|s| s.alive).or_else(|| sim.0.soldiers.iter().find(|s| s.alive && s.team == me.team))
+    });
+    if let Some(s) = watched {
         let target = lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()) + *look;
         match focus.as_mut() {
             Some(f) => f.smooth_nudge(&target, FOLLOW_RATE, time.delta_secs()),

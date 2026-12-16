@@ -51,6 +51,8 @@ pub fn add_default_plugins(app: &mut App) -> u64 {
         app.add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Kickback".into(),
+                // The app id on Wayland and the class on X11. The launcher entry matches it.
+                name: Some("kickback".into()),
                 // Vsync queues up to 3 frames, which makes the mouse feel slow.
                 present_mode: bevy::window::PresentMode::AutoNoVsync,
                 ..default()

@@ -28,7 +28,6 @@ fn send_input(
     mut sim: ResMut<Sim>,
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
-    #[cfg(feature = "shop_ui")] deploy: Res<crate::shop_ui::DeployPressed>,
     #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
 ) {
     #[cfg(feature = "menu")]
@@ -46,10 +45,6 @@ fn send_input(
     {
         overlay |= board.0;
     }
-    #[cfg(feature = "shop_ui")]
-    let deploying = deploy.0;
-    #[cfg(not(feature = "shop_ui"))]
-    let deploying = false;
     let any = |codes: &[KeyCode]| keys.any_pressed(codes.iter().copied());
     let input = Input {
         move_x: keys.pressed(KeyCode::KeyD) as i8 - keys.pressed(KeyCode::KeyA) as i8,
@@ -60,8 +55,9 @@ fn send_input(
         reload: keys.pressed(KeyCode::KeyR),
         prone: keys.pressed(KeyCode::KeyX),
         switch_weapon: keys.pressed(KeyCode::KeyQ),
-        grenade: keys.pressed(KeyCode::Space),
-        respawn: deploying || keys.pressed(KeyCode::Enter) || (mouse.pressed(MouseButton::Left) && !overlay),
+        // The buy menu uses the number keys itself.
+        select: if overlay { 0 } else { [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].iter().position(|&k| keys.pressed(k)).map_or(0, |i| i as u8 + 1) },
+        use_key: keys.pressed(KeyCode::KeyE),
         aim: cursor.0,
     };
     sim.0.set_input(me.0, input);

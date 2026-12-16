@@ -30,12 +30,12 @@ pub struct Input {
     pub fire: bool,
     pub reload: bool,
     pub prone: bool,
-    /// Q: swaps between primary and pistol. Acts on the press.
+    /// Q: back to the last gun, or between primary and pistol. Acts on the press.
     pub switch_weapon: bool,
-    /// Space: hold to wind up a grenade, release to throw it.
-    pub grenade: bool,
-    /// Enter or a click while dead: come back once the respawn timer is done.
-    pub respawn: bool,
+    /// Number key held: 1 primary, 2 pistol, 3 frag, 4 flashbang, 5 smoke. 0 for none. Acts on the press.
+    pub select: u8,
+    /// E: hold to plant the bomb on the site, or to defuse it.
+    pub use_key: bool,
     /// World point the player aims at.
     pub aim: Vec2,
 }
@@ -87,7 +87,44 @@ pub const CROUCH_HEIGHT: f32 = 30.0;
 pub const BODY_RADIUS: f32 = 9.0;
 pub const HEAD_RADIUS: f32 = 7.0;
 pub const PRONE_HEIGHT: f32 = 14.0;
-pub const GRENADES_PER_LIFE: u8 = 2;
+/// Most grenades of each kind a soldier can carry.
+pub const GRENADE_LIMIT: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GrenadeKind {
+    Frag,
+    Flash,
+    Smoke,
+}
+
+impl GrenadeKind {
+    /// In enum order, so `kind as usize` indexes it.
+    pub const ALL: [GrenadeKind; 3] = [GrenadeKind::Frag, GrenadeKind::Flash, GrenadeKind::Smoke];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GrenadeKind::Frag => "Frag grenade",
+            GrenadeKind::Flash => "Flashbang",
+            GrenadeKind::Smoke => "Smoke grenade",
+        }
+    }
+
+    pub fn price(self) -> u32 {
+        match self {
+            GrenadeKind::Frag => 300,
+            GrenadeKind::Flash => 200,
+            GrenadeKind::Smoke => 300,
+        }
+    }
+}
+
+/// A cloud from a smoke grenade. Nobody sees through it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Smoke {
+    pub pos: Vec2,
+    /// Seconds until it is gone.
+    pub left: f32,
+}
 
 #[derive(Clone, Debug)]
 pub struct Soldier {
@@ -119,21 +156,25 @@ pub struct Soldier {
     pub recoil: f32,
     pub health: f32,
     pub alive: bool,
-    pub respawn_in: f32,
-    /// A killed player waits for their own respawn press. Bots and new rounds respawn at once.
-    pub awaits_respawn_press: bool,
+    /// Joined after the round began. Spawns while buy time lasts, else waits for the next round.
+    pub new_joiner: bool,
     /// The server has no input from this player for this tick. The soldier then waits instead of moving
     /// on an old input, so the client's prediction of its own soldier stays exact.
     pub input_missing: bool,
     pub jet_fuel: f32,
     pub weapon: WeaponState,
-    /// The pistol. `weapon` stays the primary.
+    /// The pistol. `weapon` stays the primary. A soldier without a primary has a pistol kind there too.
     pub secondary: WeaponState,
     /// True while the pistol is in hand.
     pub using_secondary: bool,
-    pub grenades: u8,
-    /// Seconds the grenade key has been held, up to `grenades::WINDUP_SECONDS`.
+    /// A grenade in hand in place of a gun. Fire winds it up, release throws it.
+    pub holding: Option<GrenadeKind>,
+    /// Grenades carried, indexed by `GrenadeKind as usize`.
+    pub grenades: [u8; 3],
+    /// Seconds fire has been held with a grenade in hand, up to `grenades::WINDUP_SECONDS`.
     pub grenade_charge: f32,
+    /// Seconds of blindness left from a flashbang.
+    pub flashed: f32,
     /// Seconds of bleeding left.
     pub bleed: f32,
     pub money: u32,
@@ -175,6 +216,17 @@ impl Soldier {
     pub fn held(&self) -> &WeaponState {
         if self.using_secondary { &self.secondary } else { &self.weapon }
     }
+    pub fn has_primary(&self) -> bool {
+        !self.weapon.kind.is_secondary()
+    }
+    /// Drops the primary and grenades, as after a death.
+    pub fn strip(&mut self) {
+        self.weapon = WeaponState::new(WeaponKind::Pistol);
+        self.secondary = WeaponState::new(WeaponKind::Pistol);
+        self.using_secondary = true;
+        self.holding = None;
+        self.grenades = [0; 3];
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -188,24 +240,27 @@ pub struct Grenade {
     pub fuse: f32,
     /// The launcher that fired it; `None` for a thrown hand grenade. Launched rounds burst on impact.
     pub weapon: Option<WeaponKind>,
+    /// Launched rounds are frags.
+    pub kind: GrenadeKind,
 }
 
-/// One capture flag. `flags[Team::index]` belongs to that team.
-#[derive(Clone, Debug)]
-pub struct Flag {
-    pub team: Team,
-    pub home: Vec2,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BombState {
+    Loose,
+    Carried(PlayerId),
+    /// Seconds left to the blast.
+    Planted { fuse: f32 },
+    Defused,
+    Exploded,
+}
+
+/// The attackers' bomb. One per round.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bomb {
     pub pos: Vec2,
-    pub carrier: Option<PlayerId>,
-    /// Seconds a dropped flag still lies before it goes home. 0 = at home or carried.
-    pub return_in: f32,
-}
-
-pub(crate) fn home_flags(map: &Map) -> [Flag; 2] {
-    [Team::Red, Team::Blue].map(|team| {
-        let home = map.flag_spots[team.index()];
-        Flag { team, home, pos: home, carrier: None, return_in: 0.0 }
-    })
+    pub state: BombState,
+    /// Plant or defuse progress, 0 to 1. Drops to 0 when the key is let go.
+    pub progress: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -241,11 +296,19 @@ pub enum Event {
     GrenadeThrown { id: PlayerId, pos: Vec2 },
     GrenadeBounced { pos: Vec2, speed: f32 },
     Explosion { owner: PlayerId, pos: Vec2 },
-    FlagTaken { flag: Team, by: PlayerId },
-    FlagDropped { flag: Team, pos: Vec2 },
-    FlagReturned { flag: Team },
-    FlagCaptured { flag: Team, by: PlayerId },
-    RoundOver { winner: Option<Team> },
+    Flashbang { pos: Vec2 },
+    SmokePopped { pos: Vec2 },
+    BombTaken { by: PlayerId },
+    BombDropped { pos: Vec2 },
+    BombPlanted { by: PlayerId, pos: Vec2 },
+    BombDefused { by: PlayerId },
+    BombExploded { pos: Vec2 },
+    RoundOver { winner: Team },
+}
+
+/// At the round start soldiers may only aim.
+pub fn frozen(input: Input) -> Input {
+    Input { aim: input.aim, ..Input::default() }
 }
 
 /// The playable part of the map. Always the whole map.
@@ -263,12 +326,21 @@ pub struct World {
     pub soldiers: Vec<Soldier>,
     pub bullets: Vec<Bullet>,
     pub grenades: Vec<Grenade>,
-    pub flags: [Flag; 2],
+    pub smokes: Vec<Smoke>,
+    pub bomb: Bomb,
     pub events: Vec<Event>,
     pub bounds: Bounds,
-    /// Flag captures this round per team, indexed by `Team::index`.
+    /// Rounds won this match per team, indexed by `Team::index`.
     pub score: [u32; 2],
-    /// Seconds left in the round.
+    /// The team that plants. The other one defends its site.
+    pub attackers: Team,
+    /// Rounds lost in a row per team. Each one adds to the loss money.
+    pub loss_streak: [u32; 2],
+    /// Seconds left of the round start, when nobody can move or shoot.
+    pub freeze_left: f32,
+    /// Seconds left to buy weapons. Counts from the round start.
+    pub buy_left: f32,
+    /// Seconds left in the round. Stops while the bomb is planted.
     pub round_left: f32,
     /// Seconds left of the pause after a round. 0 = the round runs.
     pub round_over_in: f32,
@@ -283,20 +355,26 @@ impl World {
     pub fn new(seed: u64) -> World {
         let map = Map::generate(seed);
         let bounds = Bounds { left: 0.0, right: map.width, target_left: 0.0, target_right: map.width };
-        let flags = home_flags(&map);
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let bomb_pos = rules::resting_point(&map, map.spawn_point(Team::Red, &mut rng));
         World {
             tick: 0,
             map,
             soldiers: Vec::new(),
             bullets: Vec::new(),
             grenades: Vec::new(),
-            flags,
+            smokes: Vec::new(),
+            bomb: Bomb { pos: bomb_pos, state: BombState::Loose, progress: 0.0 },
             events: Vec::new(),
             bounds,
             score: [0, 0],
+            attackers: Team::Red,
+            loss_streak: [0, 0],
+            freeze_left: rules::FREEZE_SECONDS,
+            buy_left: rules::BUY_SECONDS,
             round_left: rules::ROUND_SECONDS,
             round_over_in: 0.0,
-            rng: fastrand::Rng::with_seed(seed),
+            rng,
             next_id: 1,
             bot_brains: std::collections::HashMap::new(),
             history: std::collections::VecDeque::new(),
@@ -318,6 +396,7 @@ impl World {
         let reds = self.soldiers.iter().filter(|s| s.team == Team::Red).count();
         let team = if reds * 2 <= self.soldiers.len() { Team::Red } else { Team::Blue };
         let loadout = if is_bot { shop::bot_loadout(id) } else { shop::Loadout::default() };
+        let pistol = WeaponState::new(WeaponKind::Pistol);
         self.soldiers.push(Soldier {
             id,
             name: name.to_string(),
@@ -339,17 +418,18 @@ impl World {
             recoil: 0.0,
             health: 0.0,
             alive: false,
-            respawn_in: 0.0,
-            awaits_respawn_press: false,
+            new_joiner: true,
             input_missing: false,
             jet_fuel: 1.0,
-            weapon: WeaponState::new(loadout.primary),
-            secondary: WeaponState::new(loadout.secondary),
-            using_secondary: false,
-            grenades: 0,
+            weapon: pistol.clone(),
+            secondary: pistol,
+            using_secondary: true,
+            holding: None,
+            grenades: [0; 3],
             grenade_charge: 0.0,
+            flashed: 0.0,
             bleed: 0.0,
-            money: 0,
+            money: rules::START_MONEY,
             loadout,
             kills: 0,
             deaths: 0,
@@ -376,6 +456,11 @@ impl World {
         self.events.clear();
         rules::update(self);
         bots::think(self);
+        if self.freeze_left > 0.0 {
+            for s in &mut self.soldiers {
+                s.input = frozen(s.input);
+            }
+        }
         movement::step(self);
         combat::step(self);
         grenades::step(self);

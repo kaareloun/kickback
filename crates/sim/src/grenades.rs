@@ -1,8 +1,19 @@
 use glam::Vec2;
 
-use crate::{DT, Event, Grenade, HitZone, World, map::TerrainHit};
+use crate::{DT, Event, Grenade, GrenadeKind, HitZone, Smoke, World, map::TerrainHit};
 
 const FUSE_SECONDS: f32 = 2.5;
+const FLASH_FUSE_SECONDS: f32 = 1.6;
+const SMOKE_FUSE_SECONDS: f32 = 1.8;
+/// A flash this close and in view blinds for the full time.
+const FLASH_RANGE: f32 = 1100.0;
+const FLASH_SECONDS: f32 = 4.0;
+/// Looking away from the flash still blinds this share.
+const FLASH_FROM_BEHIND: f32 = 0.35;
+pub const SMOKE_SECONDS: f32 = 15.0;
+pub const SMOKE_RADIUS: f32 = 170.0;
+/// Seconds a new cloud takes to reach full size.
+pub const SMOKE_GROW_SECONDS: f32 = 1.2;
 const MIN_THROW_SPEED: f32 = 220.0;
 const MAX_THROW_SPEED: f32 = 950.0;
 pub const WINDUP_SECONDS: f32 = 1.0;
@@ -23,42 +34,90 @@ const BLAST_POWER: f32 = 1000.0;
 
 /// Throws, grenade flight and explosions.
 pub fn step(world: &mut World) {
+    for s in &mut world.soldiers {
+        s.flashed = (s.flashed - DT).max(0.0);
+    }
+    for smoke in &mut world.smokes {
+        smoke.left -= DT;
+    }
+    world.smokes.retain(|s| s.left > 0.0);
     throw(world);
     fly(world);
     let (done, live): (Vec<Grenade>, Vec<Grenade>) = std::mem::take(&mut world.grenades).into_iter().partition(|g| g.fuse <= 0.0);
     world.grenades = live;
     for g in &done {
-        explode(world, g);
+        match g.kind {
+            GrenadeKind::Frag => explode(world, g),
+            GrenadeKind::Flash => flash(world, g.pos),
+            GrenadeKind::Smoke => {
+                world.smokes.push(Smoke { pos: g.pos, left: SMOKE_SECONDS });
+                world.events.push(Event::SmokePopped { pos: g.pos });
+            }
+        }
+    }
+}
+
+/// True when a smoke cloud lies across the line from `a` to `b`.
+pub fn smoke_blocks(smokes: &[Smoke], a: Vec2, b: Vec2) -> bool {
+    smokes.iter().any(|s| {
+        let size = ((SMOKE_SECONDS - s.left) / SMOKE_GROW_SECONDS).min(1.0) * SMOKE_RADIUS;
+        let ab = b - a;
+        let t = ((s.pos - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        (a + ab * t).distance(s.pos) < size
+    })
+}
+
+/// Blinds everyone who sees it, teammates too. Looking away helps.
+fn flash(world: &mut World, pos: Vec2) {
+    world.events.push(Event::Flashbang { pos });
+    for s in world.soldiers.iter_mut().filter(|s| s.alive) {
+        let eye = s.head_center();
+        let near = 1.0 - eye.distance(pos) / FLASH_RANGE;
+        if near <= 0.0 || !world.map.line_of_sight(pos, eye) || smoke_blocks(&world.smokes, pos, eye) {
+            continue;
+        }
+        let facing = if s.aim_dir().dot(pos - eye) > 0.0 { 1.0 } else { FLASH_FROM_BEHIND };
+        s.flashed = s.flashed.max(FLASH_SECONDS * near.sqrt() * facing);
     }
 }
 
 fn throw(world: &mut World) {
     let World { soldiers, grenades, events, next_id, .. } = world;
     for s in soldiers.iter_mut() {
-        if !s.alive || s.grenades == 0 {
+        let Some(kind) = s.holding.filter(|_| s.alive) else {
             s.grenade_charge = 0.0;
             continue;
-        }
-        if s.input.grenade {
+        };
+        if s.input.fire {
             s.grenade_charge = (s.grenade_charge + DT).min(WINDUP_SECONDS);
             continue;
         }
-        if !s.prev_input.grenade {
+        if !s.prev_input.fire {
             continue;
         }
         let from = s.shoulder();
         let to_aim = s.input.aim - from;
         let speed = MIN_THROW_SPEED + (MAX_THROW_SPEED - MIN_THROW_SPEED) * s.grenade_charge / WINDUP_SECONDS;
         s.grenade_charge = 0.0;
-        s.grenades -= 1;
+        let count = &mut s.grenades[kind as usize];
+        *count -= 1;
+        if *count == 0 {
+            s.holding = None;
+        }
+        let fuse = match kind {
+            GrenadeKind::Frag => FUSE_SECONDS,
+            GrenadeKind::Flash => FLASH_FUSE_SECONDS,
+            GrenadeKind::Smoke => SMOKE_FUSE_SECONDS,
+        };
         grenades.push(Grenade {
             id: *next_id,
             owner: s.id,
             team: s.team,
             pos: from,
             vel: to_aim.normalize_or_zero() * speed + s.vel * INHERITED_VEL,
-            fuse: FUSE_SECONDS,
+            fuse,
             weapon: None,
+            kind,
         });
         *next_id += 1;
         events.push(Event::GrenadeThrown { id: s.id, pos: from });
@@ -159,7 +218,7 @@ mod tests {
         let team = w.soldier(thrower).unwrap().team;
         assert_eq!(w.soldier(mate).unwrap().team, team);
         assert_ne!(w.soldier(below).unwrap().team, team);
-        w.grenades.push(Grenade { id: 99, owner: thrower, team, pos: Vec2::new(1000.0, 1.0), vel: Vec2::ZERO, fuse: FUSE_SECONDS, weapon: None });
+        w.grenades.push(Grenade { id: 99, owner: thrower, team, pos: Vec2::new(1000.0, 1.0), vel: Vec2::ZERO, fuse: FUSE_SECONDS, weapon: None, kind: GrenadeKind::Frag });
 
         for _ in 0..(FUSE_SECONDS / DT) as usize - 2 {
             step(&mut w);
@@ -184,16 +243,36 @@ mod tests {
             let id = w.add_player("a", false);
             place(&mut w, id, 1000.0);
             let s = w.soldier_mut(id).unwrap();
-            s.grenades = 1;
+            s.grenades = [1, 0, 0];
+            s.holding = Some(GrenadeKind::Frag);
             s.input.aim = s.pos + Vec2::new(300.0, 100.0);
             for tick in 0..=hold {
                 let s = w.soldier_mut(id).unwrap();
                 s.prev_input = s.input;
-                s.input.grenade = tick < hold;
+                s.input.fire = tick < hold;
                 throw(&mut w);
             }
             speeds.push(w.grenades[0].vel.length());
         }
         assert!(speeds[1] > speeds[0] * 2.0, "{speeds:?}");
+    }
+
+    #[test]
+    fn a_flashbang_blinds_who_looks_at_it_and_smoke_hides_it() {
+        let mut w = World::new(1);
+        w.map = crate::Map::flat(w.map.width, 0.0);
+        let (a, b) = (w.add_player("a", false), w.add_player("b", false));
+        place(&mut w, a, 1000.0);
+        place(&mut w, b, 1400.0);
+        w.soldier_mut(a).unwrap().aim_angle = 0.0;
+        w.soldier_mut(b).unwrap().aim_angle = 0.0;
+        flash(&mut w, Vec2::new(1200.0, 30.0));
+        let (seen, behind) = (w.soldier(a).unwrap().flashed, w.soldier(b).unwrap().flashed);
+        assert!(seen > 2.5 && behind < seen * 0.5, "{seen} {behind}");
+
+        w.smokes.push(Smoke { pos: Vec2::new(1100.0, 30.0), left: SMOKE_SECONDS - SMOKE_GROW_SECONDS });
+        w.soldier_mut(a).unwrap().flashed = 0.0;
+        flash(&mut w, Vec2::new(1200.0, 30.0));
+        assert_eq!(w.soldier(a).unwrap().flashed, 0.0);
     }
 }
