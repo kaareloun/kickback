@@ -1,0 +1,407 @@
+use glam::Vec2;
+
+use crate::{BODY_RADIUS, CROUCH_HEIGHT, DT, Event, HEAD_RADIUS, Map, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, World};
+
+const GRAVITY: f32 = 1300.0;
+const MAX_FALL: f32 = 1100.0;
+const RUN_SPEED: f32 = 300.0;
+const CROUCH_SPEED: f32 = 120.0;
+const PRONE_SPEED: f32 = 70.0;
+// Speed eases toward its target. Each value is the time to close about 63% of the gap.
+const RUN_EASE: f32 = 0.07;
+const STOP_EASE: f32 = 0.045;
+/// Faster than running (after a roll or a fall onto a slope) bleeds off slowly.
+const OVERSPEED_EASE: f32 = 0.25;
+const AIR_EASE: f32 = 0.22;
+/// With no key held in the air the soldier keeps most of his momentum.
+const AIR_DRIFT_EASE: f32 = 1.5;
+const JUMP_SPEED: f32 = 480.0;
+/// Letting go of jump while rising keeps this much of the up speed, so a tap is a short hop.
+const JUMP_CUT: f32 = 0.6;
+/// A jump still works this long after running off a ledge.
+const COYOTE_SECONDS: f32 = 0.1;
+/// A jump pressed this long before landing fires on landing.
+const JUMP_BUFFER_SECONDS: f32 = 0.12;
+const JET_ACCEL: f32 = 2300.0;
+const JET_MAX_RISE: f32 = 320.0;
+/// Jetting from the ground starts at this up speed, so the feet leave the ground at once.
+const JET_TAKEOFF: f32 = 140.0;
+const JET_SECONDS: f32 = 1.4;
+const JET_REFILL_SECONDS: f32 = 2.5;
+const ROLL_SPEED: f32 = 390.0;
+const ROLL_EASE: f32 = 0.3;
+/// A roll needs at least this much speed along the move key.
+const ROLL_MIN_SPEED: f32 = 100.0;
+pub const ROLL_SECONDS: f32 = 0.4;
+/// Counted from the start of a roll.
+const ROLL_COOLDOWN: f32 = 0.8;
+const FLIP_SPEED: Vec2 = Vec2::new(230.0, 500.0);
+pub const FLIP_SECONDS: f32 = 0.55;
+/// Ground with a flatter normal than this is a wall you slide down.
+const WALKABLE: f32 = 0.55;
+/// How far a running soldier sticks down to the ground on a downhill or over a crest.
+const SNAP: f32 = 10.0;
+const MAX_SUBSTEP: f32 = 5.0;
+/// Ledges up to this high are walked up without a jump.
+const STEP_UP: f32 = 14.0;
+/// The ground probes sit this far left and right of the feet.
+const FOOT_SPREAD: f32 = 5.0;
+const LANDED_EVENT_SPEED: f32 = 250.0;
+/// Rising slower than this still lands on ground under the feet.
+const LAND_RISE_SPEED: f32 = 40.0;
+
+/// Moves every living soldier one tick: run, jump, jet, gravity and wall collision.
+pub fn step(world: &mut World) {
+    for s in world.soldiers.iter_mut().filter(|s| s.alive && !s.input_missing) {
+        move_soldier(&world.map, s, &mut world.events);
+    }
+}
+
+/// Moves one living soldier one tick. Clients use it to predict their own soldier.
+pub fn step_one(world: &mut World, id: PlayerId) {
+    if let Some(s) = world.soldiers.iter_mut().find(|s| s.id == id && s.alive) {
+        move_soldier(&world.map, s, &mut world.events);
+        // World::step does this for everyone after combat. Prediction needs it to see new presses.
+        s.prev_input = s.input;
+    }
+}
+
+fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
+    let input = s.input;
+    let to_aim = input.aim - s.shoulder();
+    if to_aim.length_squared() > 1.0 {
+        s.facing = if to_aim.x < 0.0 { -1.0 } else { 1.0 };
+        s.aim_angle = to_aim.to_angle() + s.recoil * s.facing;
+    }
+
+    s.roll_left = (s.roll_left - DT).max(0.0);
+    s.roll_cooldown = (s.roll_cooldown - DT).max(0.0);
+    s.flip_left = (s.flip_left - DT).max(0.0);
+
+    let was_grounded = s.grounded;
+    let move_x = input.move_x.signum() as f32;
+    if input.prone && !input.jump && !input.jet && s.grounded && s.roll_left == 0.0 {
+        s.prone = true;
+        s.crouching = false;
+    } else if s.prone && has_room(map, s.pos, CROUCH_HEIGHT) {
+        s.prone = false;
+        s.crouching = true;
+    }
+    let crouch_pressed = input.crouch && !s.prev_input.crouch;
+    if crouch_pressed && s.grounded && !s.prone && s.roll_cooldown == 0.0 && move_x != 0.0 && s.vel.x * move_x > ROLL_MIN_SPEED {
+        s.roll_left = ROLL_SECONDS;
+        s.roll_cooldown = ROLL_COOLDOWN;
+        s.vel = s.vel.normalize() * s.vel.length().max(ROLL_SPEED);
+        events.push(Event::Rolled { id: s.id });
+    }
+    if s.roll_left > 0.0 || (input.crouch && s.grounded && !s.prone) {
+        s.crouching = true;
+    } else if s.crouching {
+        s.crouching = !has_room(map, s.pos, STAND_HEIGHT);
+    }
+
+    let jump_pressed = input.jump && !s.prev_input.jump;
+    s.jump_buffer = if jump_pressed { JUMP_BUFFER_SECONDS } else { (s.jump_buffer - DT).max(0.0) };
+    s.coyote_left = if s.grounded { COYOTE_SECONDS } else { (s.coyote_left - DT).max(0.0) };
+    let rolling = s.roll_left > 0.0;
+
+    if s.grounded {
+        let n = s.ground_normal;
+        let tangent = Vec2::new(n.y, -n.x);
+        let along = s.vel.dot(tangent);
+        let speed = if s.prone { PRONE_SPEED } else if s.crouching && !rolling { CROUCH_SPEED } else { RUN_SPEED };
+        let (target, ease) = if rolling {
+            (along.signum() * RUN_SPEED, ROLL_EASE)
+        } else if move_x == 0.0 || along * move_x < 0.0 {
+            (move_x * speed, STOP_EASE)
+        } else if along.abs() > speed {
+            (move_x * speed, OVERSPEED_EASE)
+        } else {
+            (move_x * speed, RUN_EASE)
+        };
+        s.vel = tangent * approach(along, target, ease);
+    } else {
+        let (target, ease) = if move_x == 0.0 {
+            (0.0, AIR_DRIFT_EASE)
+        } else if s.vel.x * move_x < RUN_SPEED {
+            (move_x * RUN_SPEED, AIR_EASE)
+        } else {
+            (s.vel.x, AIR_EASE)
+        };
+        s.vel.x = approach(s.vel.x, target, ease);
+    }
+
+    let mut lifted = false;
+    let can_jump = !s.prone && (s.grounded || s.coyote_left > 0.0 || wedged(map, s));
+    if can_jump && s.grounded && jump_pressed && move_x == -s.facing && s.flip_left == 0.0 {
+        s.vel = Vec2::new(move_x * FLIP_SPEED.x, FLIP_SPEED.y);
+        s.flip_left = FLIP_SECONDS;
+        events.push(Event::Flipped { id: s.id });
+        lifted = true;
+    } else if can_jump && (s.jump_buffer > 0.0 || (input.jump && s.grounded)) {
+        s.vel.y = JUMP_SPEED;
+        events.push(Event::Jumped { id: s.id });
+        lifted = true;
+    } else if !input.jump && s.prev_input.jump && !input.jet && s.vel.y > 0.0 && s.vel.y <= JUMP_SPEED {
+        s.vel.y *= JUMP_CUT;
+    }
+    if lifted {
+        (s.jump_buffer, s.coyote_left) = (0.0, 0.0);
+    }
+
+    if input.jet && s.jet_fuel > 0.0 && !s.prone {
+        if s.grounded {
+            s.vel.y = s.vel.y.max(JET_TAKEOFF);
+        }
+        if s.vel.y < JET_MAX_RISE {
+            s.vel.y += JET_ACCEL * DT;
+        }
+        s.jet_fuel = (s.jet_fuel - DT / JET_SECONDS).max(0.0);
+        lifted = true;
+    }
+    if lifted || !s.grounded {
+        s.vel.y = (s.vel.y - GRAVITY * DT).max(-MAX_FALL);
+    }
+    let fall_speed = -s.vel.y;
+
+    let substeps = ((s.vel.length() * DT / MAX_SUBSTEP).ceil() as usize).max(2);
+    let sub_dt = DT / substeps as f32;
+    for _ in 0..substeps {
+        s.pos += s.vel * sub_dt;
+        let feet = s.pos + Vec2::new(0.0, BODY_RADIUS);
+        if let Some((push, n)) = map.push_out_circle(feet, BODY_RADIUS) {
+            // Walkable ground pushes straight up, so a soldier on a slope never creeps sideways.
+            if n.y > WALKABLE {
+                s.pos.y += push.length() / n.y;
+            } else {
+                s.pos += push;
+            }
+            remove_into(&mut s.vel, n);
+        }
+        if let Some((push, n)) = map.push_out_circle(s.head_center(), HEAD_RADIUS) {
+            s.pos += push;
+            remove_into(&mut s.vel, n);
+        }
+    }
+
+    let ground = if was_grounded && !lifted {
+        find_ground(map, s.pos, SNAP)
+    // Sliding into a slope or a wall leaves a small upward speed. Only a real jump or jet skips landing.
+    } else if s.vel.y <= LAND_RISE_SPEED {
+        find_ground(map, s.pos, 1.0)
+    } else {
+        None
+    };
+    match ground {
+        Some((y, n)) => {
+            s.pos.y = y;
+            remove_into(&mut s.vel, n);
+            s.grounded = true;
+            s.ground_normal = n;
+            s.jet_fuel = (s.jet_fuel + DT / JET_REFILL_SECONDS).min(1.0);
+            if !was_grounded && fall_speed > LANDED_EVENT_SPEED {
+                events.push(Event::Landed { id: s.id, speed: fall_speed });
+            }
+        }
+        None => {
+            s.grounded = false;
+            s.ground_normal = Vec2::Y;
+        }
+    }
+}
+
+/// Highest walkable ground under the feet, from `STEP_UP` above them to `max_drop` below. Returns its y and normal.
+/// Rays, not the feet circle: a wall beside the feet must not hide the floor under them.
+fn find_ground(map: &Map, pos: Vec2, max_drop: f32) -> Option<(f32, Vec2)> {
+    let mut best: Option<(f32, Vec2)> = None;
+    for dx in [-FOOT_SPREAD, 0.0, FOOT_SPREAD] {
+        let from = pos + Vec2::new(dx, STEP_UP);
+        let Some(hit) = map.raycast(from, from - Vec2::new(0.0, STEP_UP + max_drop)) else { continue };
+        if hit.normal.y > WALKABLE && best.is_none_or(|(y, _)| hit.point.y > y) {
+            best = Some((hit.point.y, hit.normal));
+        }
+    }
+    best
+}
+
+/// Resting on a corner or a steep slope that is not ground: still firm enough to jump off.
+fn wedged(map: &Map, s: &Soldier) -> bool {
+    s.vel.y <= 0.0 && map.push_out_circle(s.pos + Vec2::new(0.0, BODY_RADIUS - 1.0), BODY_RADIUS).is_some_and(|(_, n)| n.y > 0.2)
+}
+
+/// Moves `value` toward `target`, closing about 63% of the gap every `ease` seconds.
+fn approach(value: f32, target: f32, ease: f32) -> f32 {
+    target + (value - target) * (-DT / ease).exp()
+}
+
+/// The ray catches a ceiling the head circle is already past: the circle only collides from outside.
+fn has_room(map: &Map, pos: Vec2, height: f32) -> bool {
+    map.raycast(pos + Vec2::new(0.0, PRONE_HEIGHT * 0.5), pos + Vec2::new(0.0, height + 1.0)).is_none()
+        && map.push_out_circle(pos + Vec2::new(0.0, height - HEAD_RADIUS), HEAD_RADIUS).is_none()
+}
+
+fn remove_into(vel: &mut Vec2, normal: Vec2) {
+    let into = vel.dot(normal);
+    if into < 0.0 {
+        *vel -= normal * into;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Input;
+
+    fn spawn(world: &mut World, pos: Vec2) -> usize {
+        let id = world.add_player("test", false);
+        let s = world.soldier_mut(id).unwrap();
+        s.alive = true;
+        s.health = 100.0;
+        s.pos = pos;
+        s.input.aim = pos + Vec2::new(200.0, 40.0);
+        world.soldiers.len() - 1
+    }
+
+    fn run(world: &mut World, ticks: usize) {
+        for _ in 0..ticks {
+            step(world);
+        }
+    }
+
+    fn slope(map: &Map, i: usize) -> f32 {
+        (map.ground[i + 1] - map.ground[i]) / map.ground_step
+    }
+
+    /// True when nothing but the ground is below a point 400 units up, across the body width.
+    fn clear_above(map: &Map, x: f32) -> bool {
+        [-2.0 * BODY_RADIUS, 0.0, 2.0 * BODY_RADIUS].iter().all(|dx| {
+            let x = x + dx;
+            let g = map.ground_height(x);
+            map.raycast(Vec2::new(x, g + 400.0), Vec2::new(x, g - 5.0)).is_some_and(|h| h.point.y - g < 0.1)
+        })
+    }
+
+    /// An x on nearly flat ground with nothing overhead.
+    fn open_x(map: &Map) -> f32 {
+        (1..map.ground.len() - 2)
+            .find(|&i| (i - 1..=i + 1).all(|j| slope(map, j).abs() < 0.1) && clear_above(map, (i as f32 + 0.5) * map.ground_step))
+            .map(|i| (i as f32 + 0.5) * map.ground_step)
+            .unwrap()
+    }
+
+    #[test]
+    fn dropped_soldier_lands_and_stands_still() {
+        let mut world = World::new(7);
+        let x = open_x(&world.map);
+        let pos = Vec2::new(x, world.map.ground_height(x) + 400.0);
+        let i = spawn(&mut world, pos);
+        run(&mut world, 200);
+        let s = &world.soldiers[i];
+        assert!(s.grounded);
+        assert!((s.pos.y - world.map.ground_height(x)).abs() < 3.0);
+        assert!(world.events.iter().any(|e| matches!(e, Event::Landed { .. })));
+        let rest = s.pos;
+        run(&mut world, 120);
+        assert!(world.soldiers[i].pos.distance(rest) < 0.01);
+    }
+
+    #[test]
+    fn step_one_moves_only_that_soldier_like_step() {
+        let mut world = World::new(7);
+        let x = open_x(&world.map);
+        let pos = Vec2::new(x, world.map.ground_height(x) + 80.0);
+        let a = spawn(&mut world, pos);
+        let b = spawn(&mut world, pos);
+        world.soldiers[a].input.move_x = 1;
+        let mut both = World::new(7);
+        both.soldiers = world.soldiers.clone();
+        let id = world.soldiers[a].id;
+        for _ in 0..40 {
+            step_one(&mut world, id);
+            step(&mut both);
+        }
+        assert_eq!(world.soldiers[a].pos, both.soldiers[a].pos);
+        assert_eq!(world.soldiers[b].pos, pos);
+
+        // A tick without the player's input must not move the soldier, or the server runs ahead of the client's prediction.
+        both.soldiers[a].input_missing = true;
+        let held = both.soldiers[a].pos;
+        step(&mut both);
+        assert_eq!(both.soldiers[a].pos, held);
+    }
+
+    #[test]
+    fn jump_leaves_the_ground() {
+        let mut world = World::new(7);
+        let x = open_x(&world.map);
+        let pos = Vec2::new(x, world.map.ground_height(x) + 5.0);
+        let i = spawn(&mut world, pos);
+        run(&mut world, 30);
+        let start_y = world.soldiers[i].pos.y;
+        world.soldiers[i].input.jump = true;
+        run(&mut world, 12);
+        world.soldiers[i].input.jump = false;
+        assert!(!world.soldiers[i].grounded);
+        assert!(world.events.iter().any(|e| matches!(e, Event::Jumped { .. })));
+        run(&mut world, 15);
+        assert!(world.soldiers[i].pos.y > start_y + 40.0);
+        run(&mut world, 150);
+        assert!(world.soldiers[i].grounded);
+    }
+
+    #[test]
+    fn fast_fall_does_not_pass_through_a_platform() {
+        let mut world = World::new(7);
+        let walk = world.map.platforms.iter().find(|p| p.material == crate::map::Material::Metal && (p.points[1].x - p.points[0].x).abs() > 300.0);
+        let p = &walk.expect("the catwalk").points;
+        let (x, top) = ((p[0].x + p[1].x) * 0.5, p.iter().fold(f32::MIN, |m, q| m.max(q.y)));
+        let i = spawn(&mut world, Vec2::new(x, top + 600.0));
+        world.soldiers[i].vel.y = -3000.0;
+        run(&mut world, 120);
+        let s = &world.soldiers[i];
+        assert!(s.grounded);
+        assert!((s.pos.y - top).abs() < 1.0);
+    }
+
+    #[test]
+    fn crouch_while_running_rolls_and_jump_while_backing_off_flips() {
+        let mut world = World::new(7);
+        world.map = crate::Map::flat(2000.0, 0.0);
+        let i = spawn(&mut world, Vec2::new(1000.0, 2.0));
+        world.soldiers[i].input.move_x = -1;
+        run(&mut world, 40);
+        world.soldiers[i].input.crouch = true;
+        run(&mut world, 1);
+        assert!(world.events.iter().any(|e| matches!(e, Event::Rolled { .. })));
+        assert!(world.soldiers[i].roll_left > 0.0);
+
+        world.soldiers[i].input.crouch = false;
+        run(&mut world, 60);
+        world.soldiers[i].input.jump = true;
+        run(&mut world, 1);
+        assert!(world.events.iter().any(|e| matches!(e, Event::Flipped { .. })));
+        assert!(!world.events.iter().any(|e| matches!(e, Event::Jumped { .. })));
+    }
+
+    #[test]
+    fn standing_on_a_slope_does_not_drift() {
+        let mut world = World::new(7);
+        let mut ramp = crate::Map::flat(2000.0, 0.0);
+        for (i, h) in ramp.ground.iter_mut().enumerate() {
+            *h = i as f32 * 20.0 * 0.5;
+        }
+        ramp.build_segments();
+        world.map = ramp;
+        let x = 1000.0;
+        let pos = Vec2::new(x, world.map.ground_height(x) + 2.0);
+        let i = spawn(&mut world, pos);
+        world.soldiers[i].input = Input { aim: Vec2::new(x - 300.0, 200.0), ..Input::default() };
+        run(&mut world, 30);
+        let rest = world.soldiers[i].pos;
+        run(&mut world, 300);
+        let s = &world.soldiers[i];
+        assert!(s.grounded);
+        assert!(s.ground_normal.x.abs() > 0.05);
+        assert!(s.pos.distance(rest) < 0.01);
+    }
+}

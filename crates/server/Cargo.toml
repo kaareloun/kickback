@@ -1,0 +1,10 @@
+[package]
+name = "kickback-server"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+kickback-sim = { path = "../sim" }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "connect"] }

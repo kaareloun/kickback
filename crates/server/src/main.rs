@@ -1,0 +1,448 @@
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use kickback_sim::net::{self, ClientMsg, PlayerInfo, ServerMsg};
+use kickback_sim::{Input, PlayerId, TICK_HZ, World, combat, movement, rules, shop};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::time::{sleep_until, timeout};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+
+const MAX_MESSAGE_BYTES: usize = 4096;
+const OUT_QUEUE: usize = 64;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRE_RELEASE: Duration = Duration::from_millis(100);
+const STATUS_EVERY: Duration = Duration::from_secs(30);
+/// Inputs waiting for their tick. More than this adds lag, so the oldest are dropped.
+const LANDING_HTML: &str = include_str!("landing.html");
+const LANDING_SHOT: &[u8] = include_bytes!("shot.jpg");
+const MAX_QUEUED_INPUTS: usize = 6;
+/// More queued inputs than this means the client is ahead of the server clock.
+const CATCH_UP_QUEUE: usize = 2;
+const SNAPSHOT_INTERVAL: Duration = Duration::from_nanos(2_000_000_000 / TICK_HZ as u64);
+
+enum ToGame {
+    Open { conn: u64, addr: SocketAddr, out: mpsc::Sender<Message> },
+    Msg { conn: u64, msg: ClientMsg },
+    Close { conn: u64 },
+    Pong { conn: u64, sent_micros: u64 },
+}
+
+struct Client {
+    out: mpsc::Sender<Message>,
+    addr: SocketAddr,
+    player: Option<PlayerId>,
+    /// The newest input the game has applied. Snapshots ack it, so the client replays only later ones.
+    last_input_tick: Option<u32>,
+    /// One input per tick, in order, so no movement is lost when two messages arrive in one tick.
+    queued_inputs: VecDeque<(u32, Input)>,
+    last_input_at: Instant,
+    needs_list: bool,
+    /// Map seed and how many of its terrain hits this client has been sent.
+    hits_sent: (u64, usize),
+    /// Smoothed round trip time in seconds, from WebSocket pings.
+    rtt: Option<f32>,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    // Soroi Deploy sets PORT.
+    let port: u16 = ["KICKBACK_PORT", "PORT"].iter().find_map(|k| std::env::var(k).ok()?.parse().ok()).unwrap_or(7777);
+    let listener = TcpListener::bind(("0.0.0.0", port)).await.expect("bind the server port");
+    let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    println!("kickback-server listening on 0.0.0.0:{port}, seed {seed}");
+    serve(listener, seed).await;
+}
+
+async fn serve(listener: TcpListener, seed: u64) {
+    let (game_tx, game_rx) = mpsc::channel(4096);
+    tokio::spawn(game_loop(game_rx, seed));
+    let mut next_conn = 0;
+    loop {
+        match listener.accept().await {
+            Ok((stream, addr)) => {
+                next_conn += 1;
+                tokio::spawn(connection(stream, addr, next_conn, game_tx.clone()));
+            }
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, game: mpsc::Sender<ToGame>) {
+    let _ = stream.set_nodelay(true);
+    // The same port serves the landing page, so one domain carries both the page and the game.
+    if !matches!(timeout(IDLE_TIMEOUT, is_websocket(&stream)).await, Ok(true)) {
+        let _ = timeout(IDLE_TIMEOUT, serve_page(&mut stream)).await;
+        return;
+    }
+    let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE_BYTES)).max_frame_size(Some(MAX_MESSAGE_BYTES));
+    let Ok(Ok(ws)) = timeout(IDLE_TIMEOUT, tokio_tungstenite::accept_async_with_config(stream, Some(config))).await else {
+        return;
+    };
+    let (mut sink, mut stream) = ws.split();
+    let (out, mut out_rx) = mpsc::channel(OUT_QUEUE);
+    if game.send(ToGame::Open { conn, addr, out }).await.is_err() {
+        return;
+    }
+    let read = async {
+        loop {
+            match timeout(IDLE_TIMEOUT, stream.next()).await {
+                Ok(Some(Ok(Message::Binary(bytes)))) => {
+                    let Ok(msg) = net::decode_client(&bytes) else { return };
+                    if game.send(ToGame::Msg { conn, msg }).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Some(Ok(Message::Pong(bytes)))) => {
+                    if let Ok(sent) = <[u8; 8]>::try_from(&bytes[..])
+                        && game.send(ToGame::Pong { conn, sent_micros: u64::from_le_bytes(sent) }).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(Some(Ok(Message::Ping(_)))) => {}
+                _ => return,
+            }
+        }
+    };
+    // Ends when the game loop drops this client's sender, after the queued messages (a close frame too) are sent.
+    let write = async {
+        while let Some(msg) = out_rx.recv().await {
+            if sink.send(msg).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        _ = read => {}
+        _ = write => {}
+    }
+    let _ = game.send(ToGame::Close { conn }).await;
+}
+
+/// Peeks at the request head without reading it, so the WebSocket handshake still sees all of it.
+async fn is_websocket(stream: &TcpStream) -> bool {
+    let mut buf = [0u8; 4096];
+    loop {
+        let Ok(n) = stream.peek(&mut buf).await else { return false };
+        let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+        if head.contains("\r\n\r\n") || n == buf.len() || n == 0 {
+            return head.contains("upgrade: websocket");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn serve_page(stream: &mut TcpStream) {
+    let mut buf = [0u8; 4096];
+    let n = stream.read(&mut buf).await.unwrap_or(0);
+    let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("/").to_string();
+    let (status, kind, body): (&str, &str, &[u8]) = match path.as_str() {
+        "/" => ("200 OK", "text/html; charset=utf-8", LANDING_HTML.as_bytes()),
+        "/shot.jpg" => ("200 OK", "image/jpeg", LANDING_SHOT),
+        _ => ("404 Not Found", "text/plain", b"not found"),
+    };
+    let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: max-age=300\r\nConnection: close\r\n\r\n", body.len());
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64) {
+    let mut world = World::new(seed);
+    let mut clients: HashMap<u64, Client> = HashMap::new();
+    let mut last_list: Vec<PlayerInfo> = Vec::new();
+    let start = tokio::time::Instant::now();
+    let mut ticks: u64 = 0;
+    let epoch = Instant::now();
+    let (mut status_at, mut busy_sum, mut busy_max, mut busy_ticks) = (Instant::now(), 0u128, 0u128, 0u128);
+    loop {
+        ticks += 1;
+        sleep_until(start + Duration::from_nanos(ticks * 1_000_000_000 / TICK_HZ as u64)).await;
+        let now = Instant::now();
+
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ToGame::Open { conn, addr, out } => {
+                    let client = Client {
+                        out,
+                        addr,
+                        player: None,
+                        last_input_tick: None,
+                        queued_inputs: VecDeque::new(),
+                        last_input_at: now,
+                        needs_list: false,
+                        hits_sent: (0, 0),
+                        rtt: None,
+                    };
+                    clients.insert(conn, client);
+                }
+                ToGame::Msg { conn, msg } => {
+                    if let Some(client) = clients.get_mut(&conn)
+                        && !handle_msg(&mut world, client, msg, seed, now) {
+                            drop_client(&mut world, &mut clients, conn);
+                        }
+                }
+                ToGame::Close { conn } => drop_client(&mut world, &mut clients, conn),
+                ToGame::Pong { conn, sent_micros } => {
+                    if let Some(client) = clients.get_mut(&conn) {
+                        let sample = (epoch.elapsed().as_micros() as u64).saturating_sub(sent_micros) as f32 / 1e6;
+                        client.rtt = Some(client.rtt.map_or(sample, |rtt| rtt * 0.8 + sample * 0.2));
+                    }
+                }
+            }
+        }
+
+        for client in clients.values_mut() {
+            let Some(id) = client.player else { continue };
+            // A client running a little fast catches up one extra movement step per tick.
+            if client.queued_inputs.len() > CATCH_UP_QUEUE
+                && let Some((tick, input)) = client.queued_inputs.pop_front()
+            {
+                world.set_input(id, input);
+                movement::step_one(&mut world, id);
+                client.last_input_tick = Some(tick);
+            }
+            let next = client.queued_inputs.pop_front();
+            if let Some((tick, input)) = next {
+                world.set_input(id, input);
+                client.last_input_tick = Some(tick);
+            } else if now - client.last_input_at > FIRE_RELEASE
+                && let Some(s) = world.soldier_mut(id) {
+                    s.input.fire = false;
+                }
+            if let Some(s) = world.soldier_mut(id) {
+                s.input_missing = next.is_none();
+            }
+        }
+
+        if ticks.is_multiple_of(TICK_HZ as u64) {
+            let ping = Message::Ping((epoch.elapsed().as_micros() as u64).to_le_bytes().to_vec().into());
+            for client in clients.values() {
+                let _ = client.out.try_send(ping.clone());
+                // The input arrives one trip after the snapshot it reacts to left, so the view lags a full round trip.
+                if let (Some(id), Some(rtt)) = (client.player, client.rtt)
+                    && let Some(s) = world.soldier_mut(id)
+                {
+                    let delay = (rtt + 2.0 * SNAPSHOT_INTERVAL.as_secs_f32()) * TICK_HZ as f32;
+                    s.view_delay_ticks = (delay.round() as u16).min(combat::MAX_VIEW_DELAY_TICKS);
+                }
+            }
+        }
+
+        world.step();
+
+        let tick = world.tick as u32;
+        let list: Vec<PlayerInfo> = world
+            .soldiers
+            .iter()
+            .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, is_bot: s.is_bot })
+            .collect();
+        let list_changed = list != last_list;
+        let list_msg = net::encode_server(&ServerMsg::PlayerList(list.clone()));
+        last_list = list;
+        let events_msg = (!world.events.is_empty())
+            .then(|| net::encode_server(&ServerMsg::Events { tick, events: world.events.clone() }));
+        let mut slow = Vec::new();
+        for (conn, client) in clients.iter_mut() {
+            let Some(id) = client.player else { continue };
+            if let Some(events) = &events_msg {
+                let _ = client.out.try_send(Message::binary(events.clone()));
+            }
+            if tick.is_multiple_of(2) {
+                let from = if client.hits_sent.0 == world.map.seed { client.hits_sent.1 } else { 0 };
+                let snap = net::make_snapshot(&world, id, client.last_input_tick.unwrap_or(0), from);
+                let sent = snap.hits.len();
+                if client.out.try_send(Message::binary(net::encode_server(&ServerMsg::Snapshot(snap)))).is_ok() {
+                    client.hits_sent = (world.map.seed, from + sent);
+                }
+            }
+            if list_changed || client.needs_list {
+                client.needs_list = false;
+                if let Err(mpsc::error::TrySendError::Full(_)) = client.out.try_send(Message::binary(list_msg.clone())) {
+                    slow.push(*conn);
+                }
+            }
+        }
+        for conn in slow {
+            println!("dropping slow client {}", clients[&conn].addr);
+            drop_client(&mut world, &mut clients, conn);
+        }
+
+        let busy = now.elapsed().as_micros();
+        busy_sum += busy;
+        busy_max = busy_max.max(busy);
+        busy_ticks += 1;
+        if status_at.elapsed() >= STATUS_EVERY {
+            let bots = world.soldiers.iter().filter(|s| s.is_bot).count();
+            println!(
+                "status: {} players, {bots} bots, {} connections, tick avg {} us, max {busy_max} us",
+                world.soldiers.len() - bots,
+                clients.len(),
+                busy_sum / busy_ticks
+            );
+            (status_at, busy_sum, busy_max, busy_ticks) = (Instant::now(), 0, 0, 0);
+        }
+    }
+}
+
+/// Returns false when the client must be dropped.
+fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64, now: Instant) -> bool {
+    match (msg, client.player) {
+        (ClientMsg::Ping { t }, _) => {
+            let _ = client.out.try_send(Message::binary(net::encode_server(&ServerMsg::Pong { t })));
+        }
+        (ClientMsg::Join { name }, None) => {
+            if !rules::can_join(world) {
+                let reason = CloseFrame { code: CloseCode::Again, reason: "Server is full, try again soon".into() };
+                let _ = client.out.try_send(Message::Close(Some(reason)));
+                return false;
+            }
+            let name: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(net::MAX_NAME_CHARS).collect();
+            let name = if name.is_empty() { "Player".to_string() } else { name };
+            let id = world.add_player(&name, false);
+            println!("join: {id} {name:?} from {}", client.addr);
+            client.player = Some(id);
+            client.last_input_at = now;
+            client.needs_list = true;
+            let welcome = ServerMsg::Welcome { your_id: id, seed, tick: world.tick as u32 };
+            if client.out.try_send(Message::binary(net::encode_server(&welcome))).is_err() {
+                return false;
+            }
+        }
+        (ClientMsg::Inputs { first_tick, inputs }, Some(_)) => {
+            let newest = client.queued_inputs.back().map(|(tick, _)| *tick).or(client.last_input_tick);
+            for (tick, input) in (first_tick..).zip(inputs) {
+                if newest.is_none_or(|n| tick > n) {
+                    client.queued_inputs.push_back((tick, input));
+                    client.last_input_at = now;
+                }
+            }
+            while client.queued_inputs.len() > MAX_QUEUED_INPUTS {
+                client.queued_inputs.pop_front();
+            }
+        }
+        (ClientMsg::Buy { item }, Some(id)) => {
+            if let Some(item) = shop::catalog().get(item as usize) {
+                let _ = shop::buy(world, id, item.cosmetic);
+            }
+        }
+        (ClientMsg::ChooseWeapon { weapon }, Some(id)) => {
+            let _ = shop::choose_weapon(world, id, weapon);
+        }
+        (ClientMsg::Equip { slot, style }, Some(id)) => {
+            if let Some(&slot) = shop::Slot::ALL.get(slot as usize) {
+                let _ = shop::equip(world, id, shop::Cosmetic { slot, style });
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn drop_client(world: &mut World, clients: &mut HashMap<u64, Client>, conn: u64) {
+    let Some(client) = clients.remove(&conn) else { return };
+    if let Some(id) = client.player {
+        world.remove_player(id);
+        println!("leave: {id} from {}", client.addr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+    type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    async fn send(ws: &mut Ws, msg: ClientMsg) {
+        ws.send(Message::binary(net::encode_client(&msg))).await.unwrap();
+    }
+
+    async fn recv(ws: &mut Ws) -> ServerMsg {
+        loop {
+            let msg = timeout(Duration::from_secs(5), ws.next()).await.expect("server message in time").unwrap().unwrap();
+            if let Message::Binary(bytes) = msg {
+                return net::decode_server(&bytes).unwrap();
+            }
+        }
+    }
+
+    async fn join(addr: SocketAddr, name: &str) -> (Ws, PlayerId) {
+        let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        send(&mut ws, ClientMsg::Join { name: name.into() }).await;
+        let ServerMsg::Welcome { your_id, .. } = recv(&mut ws).await else { panic!("first message must be Welcome") };
+        (ws, your_id)
+    }
+
+    #[tokio::test]
+    async fn two_clients_join_and_see_each_other() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, 7));
+
+        let (mut a, a_id) = join(addr, "  Ann  ").await;
+        let (mut b, b_id) = join(addr, "").await;
+        assert_ne!(a_id, b_id);
+
+        let input = Input { move_x: 1, fire: true, aim: kickback_sim::Vec2::new(100.0, 0.0), ..Input::default() };
+        send(&mut a, ClientMsg::Inputs { first_tick: 1, inputs: vec![input; 3] }).await;
+        send(&mut b, ClientMsg::Ping { t: 42 }).await;
+
+        let mut names = Vec::new();
+        let mut a_sees_both = false;
+        while !a_sees_both || names.is_empty() {
+            match recv(&mut a).await {
+                ServerMsg::Snapshot(snap) => {
+                    let ids: Vec<_> = snap.soldiers.iter().map(|s| s.id).collect();
+                    a_sees_both = ids.contains(&a_id) && ids.contains(&b_id) && snap.last_input_tick_for_you == 3;
+                    if a_sees_both {
+                        assert!(snap.soldiers.iter().find(|s| s.id == a_id).unwrap().money.is_some());
+                        assert!(snap.soldiers.iter().find(|s| s.id == b_id).unwrap().money.is_none());
+                    }
+                }
+                ServerMsg::PlayerList(list) if list.iter().any(|p| p.id == b_id) => {
+                    names = list.into_iter().filter(|p| !p.is_bot).map(|p| p.name).collect();
+                }
+                _ => {}
+            }
+        }
+        names.sort();
+        assert_eq!(names, ["Ann", "Player"]);
+
+        loop {
+            if let ServerMsg::Pong { t } = recv(&mut b).await {
+                assert_eq!(t, 42);
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_packet_drops_the_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, 7));
+
+        let (mut ws, _) = join(addr, "Bad").await;
+        ws.send(Message::binary(vec![99, 1, 2])).await.unwrap();
+        let closed = timeout(Duration::from_secs(5), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Close(_) = msg {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok());
+    }
+}

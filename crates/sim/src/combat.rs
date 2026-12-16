@@ -1,0 +1,473 @@
+use glam::Vec2;
+
+use crate::{BODY_RADIUS, Bullet, DT, Event, Grenade, HEAD_RADIUS, HitZone, PlayerId, STAND_HEIGHT, Soldier, WeaponKind, World, map::TerrainHit};
+
+const MAX_RECOIL: f32 = 0.3;
+const RECOIL_RECOVERY: f32 = 3.0;
+const BULLET_GRAVITY: f32 = 350.0;
+/// A bullet chips a hole this big into earth.
+const BULLET_DENT: f32 = 4.0;
+/// Long enough for a bullet shot straight up to come back down.
+const BULLET_LIFE: f32 = 20.0;
+const BLEED_SECONDS: f32 = 3.0;
+const BLEED_DPS: f32 = 4.0;
+const BLEED_EVENT_TICKS: u64 = 9;
+const SWITCH_SECONDS: f32 = 0.3;
+/// Launched rounds burst on impact; this only ends ones that fly off the map.
+const SHELL_FUSE: f32 = 12.0;
+const MORTAR_ELEVATION: f32 = 1.13;
+const MORTAR_RANGE: (f32, f32) = (250.0, 2600.0);
+const RESPAWN_SECONDS: f32 = 3.0;
+const KILL_MONEY: u32 = 100;
+const HEADSHOT_MONEY: u32 = 50;
+/// The most a shooter's view is rewound, 200 ms.
+pub const MAX_VIEW_DELAY_TICKS: u16 = 12;
+const HISTORY_TICKS: usize = 15;
+
+/// What a hit test needs of a soldier at one tick.
+#[derive(Clone, Copy, Debug)]
+pub struct Pose {
+    pub id: PlayerId,
+    pub pos: Vec2,
+    pub height: f32,
+    pub alive: bool,
+}
+
+/// Firing, bullets, hits, bleeding and deaths.
+pub fn step(world: &mut World) {
+    record_history(world);
+    fire(world);
+    move_bullets(world);
+    bleed(world);
+}
+
+fn record_history(world: &mut World) {
+    let mut poses = if world.history.len() >= HISTORY_TICKS { world.history.pop_front().unwrap().1 } else { Vec::new() };
+    poses.clear();
+    poses.extend(world.soldiers.iter().map(|s| Pose { id: s.id, pos: s.pos, height: s.height(), alive: s.alive }));
+    world.history.push_back((world.tick, poses));
+}
+
+fn fire(world: &mut World) {
+    let World { soldiers, bullets, grenades, events, rng, next_id, .. } = world;
+    for s in soldiers.iter_mut() {
+        let held = s.input.fire;
+        let pressed = held && !s.prev_input.fire;
+        if !s.alive {
+            continue;
+        }
+        if s.input.switch_weapon && !s.prev_input.switch_weapon {
+            s.using_secondary = !s.using_secondary;
+            let w = if s.using_secondary { &mut s.secondary } else { &mut s.weapon };
+            w.cooldown = w.cooldown.max(SWITCH_SECONDS);
+            events.push(Event::WeaponSwitched { id: s.id, secondary: s.using_secondary });
+        }
+        let primary = s.weapon.kind.stats();
+        let pistol = s.secondary.kind.stats();
+        // Both guns tick, so a primary reload goes on while the pistol is out.
+        for (w, stats) in [(&mut s.weapon, &primary), (&mut s.secondary, &pistol)] {
+            if w.cooldown > 0.0 {
+                w.cooldown -= DT;
+            }
+            if w.reload_left > 0.0 {
+                w.reload_left -= DT;
+                if w.reload_left <= 0.0 {
+                    w.reload_left = 0.0;
+                    w.ammo = stats.mag;
+                }
+            }
+        }
+        let (spread_mult, kick_mult) = if !s.grounded {
+            (3.0, 1.5)
+        } else if s.prone {
+            (0.4, 0.4)
+        } else if s.crouching {
+            (0.65, 0.65)
+        } else {
+            (1.0, 1.0)
+        };
+        let muzzle = s.muzzle();
+        let dir = s.aim_dir();
+        let (w, stats) = if s.using_secondary { (&mut s.secondary, &pistol) } else { (&mut s.weapon, &primary) };
+        let trigger = if stats.automatic { held } else { pressed };
+        // Sums of DT leave tiny float remainders; without the margin a shot slips one tick late.
+        let ready = w.cooldown <= 1e-4;
+        if trigger && ready && w.ammo > 0 && w.reload_left <= 0.0 {
+            w.ammo -= 1;
+            w.cooldown += stats.fire_interval;
+            let spread = stats.spread * (1.0 + s.vel.length() / 300.0) * spread_mult;
+            if stats.blast.is_some() {
+                let angle = s.aim_angle + (rng.f32() * 2.0 - 1.0) * spread;
+                let vel = if w.kind == WeaponKind::Mortar {
+                    mortar_launch(muzzle, s.input.aim, s.facing, rng.f32() * 2.0 - 1.0)
+                } else {
+                    Vec2::from_angle(angle) * stats.bullet_speed
+                };
+                grenades.push(Grenade { id: *next_id, owner: s.id, team: s.team, pos: muzzle, vel, fuse: SHELL_FUSE, weapon: Some(w.kind) });
+                *next_id += 1;
+            }
+            for _ in 0..stats.pellets * stats.blast.is_none() as u8 {
+                let angle = s.aim_angle + (rng.f32() * 2.0 - 1.0) * spread;
+                bullets.push(Bullet {
+                    id: *next_id,
+                    owner: s.id,
+                    team: s.team,
+                    kind: w.kind,
+                    pos: muzzle,
+                    vel: Vec2::from_angle(angle) * stats.bullet_speed,
+                    damage: stats.damage,
+                    life: BULLET_LIFE,
+                    view_delay_ticks: s.view_delay_ticks,
+                });
+                *next_id += 1;
+            }
+            events.push(Event::Shot { shooter: s.id, muzzle, dir, weapon: w.kind });
+            s.recoil = (s.recoil + stats.kick * kick_mult * (0.7 + 0.6 * rng.f32())).min(MAX_RECOIL);
+        } else if ready {
+            s.recoil = (s.recoil - RECOIL_RECOVERY * DT).max(0.0);
+        }
+        if w.reload_left <= 0.0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
+            w.reload_left = stats.reload;
+            events.push(Event::ReloadStarted { id: s.id });
+        }
+    }
+}
+
+/// A high lob that lands near the aim point's x, a little off by `jitter` in -1..1. Ignores height differences.
+fn mortar_launch(muzzle: Vec2, aim: Vec2, facing: f32, jitter: f32) -> Vec2 {
+    let range = ((aim.x - muzzle.x) * facing).clamp(MORTAR_RANGE.0, MORTAR_RANGE.1) * (1.0 + 0.04 * jitter);
+    let speed = (range * crate::grenades::GRAVITY / (2.0 * MORTAR_ELEVATION).sin()).sqrt();
+    Vec2::new(MORTAR_ELEVATION.cos() * facing, MORTAR_ELEVATION.sin()) * speed
+}
+
+fn move_bullets(world: &mut World) {
+    let mut bullets = std::mem::take(&mut world.bullets);
+    bullets.retain_mut(|b| {
+        b.life -= DT;
+        let map = &world.map;
+        if b.life <= 0.0 || b.pos.y < map.ground_bottom || b.pos.x < -500.0 || b.pos.x > map.width + 500.0 {
+            return false;
+        }
+        let from = b.pos;
+        b.vel.y -= BULLET_GRAVITY * DT;
+        let to = from + b.vel * DT;
+        let wall = world.map.raycast(from, to);
+        let wall_t = wall.map_or(f32::MAX, |h| h.t);
+        // Enemies are tested where the shooter saw them, the terrain as it is now.
+        let past = (b.view_delay_ticks > 0)
+            .then(|| world.tick.checked_sub(b.view_delay_ticks as u64))
+            .flatten()
+            .and_then(|tick| world.history.iter().rev().find(|(t, _)| *t == tick))
+            .map(|(_, poses)| poses.as_slice());
+        if let Some((i, zone, t)) = first_soldier_hit(&world.soldiers, past, b, from, to, wall_t) {
+            hit(world, i, b, zone, from + (to - from) * t);
+            return false;
+        }
+        if let Some(h) = wall {
+            world.events.push(Event::Impact { pos: h.point, normal: h.normal, weapon: b.kind });
+            world.map.hit(&[TerrainHit { pos: h.point, radius: BULLET_DENT, power: b.damage }]);
+            let dir = b.vel.normalize_or_zero();
+            // Shallow hits glance off and keep flying, weaker.
+            if dir.dot(h.normal) > -0.35 && world.rng.f32() < 0.6 {
+                b.vel = (b.vel - 2.0 * b.vel.dot(h.normal) * h.normal) * 0.55;
+                b.damage *= 0.5;
+                b.pos = h.point + h.normal * 0.5;
+                return true;
+            }
+            return false;
+        }
+        b.pos = to;
+        true
+    });
+    world.bullets = bullets;
+}
+
+fn first_soldier_hit(soldiers: &[Soldier], past: Option<&[Pose]>, b: &Bullet, from: Vec2, to: Vec2, mut best_t: f32) -> Option<(usize, HitZone, f32)> {
+    let lo = from.min(to) - Vec2::splat(STAND_HEIGHT);
+    let hi = from.max(to) + Vec2::splat(STAND_HEIGHT);
+    let mut best = None;
+    for (i, s) in soldiers.iter().enumerate() {
+        if !s.alive || s.team == b.team {
+            continue;
+        }
+        let (pos, height) = match past {
+            None => (s.pos, s.height()),
+            Some(poses) => match poses.iter().find(|p| p.id == s.id) {
+                Some(p) if p.alive => (p.pos, p.height),
+                _ => continue,
+            },
+        };
+        if pos.cmplt(lo).any() || pos.cmpgt(hi).any() {
+            continue;
+        }
+        for (zone, center, radius) in hit_circles(pos, height) {
+            if let Some(t) = ray_circle(from, to, center, radius)
+                && t < best_t
+            {
+                best_t = t;
+                best = Some((i, zone, t));
+            }
+        }
+    }
+    best
+}
+
+fn chest(s: &Soldier) -> Vec2 {
+    s.head_center() - Vec2::new(0.0, HEAD_RADIUS + BODY_RADIUS - 2.0)
+}
+
+fn hit_circles(pos: Vec2, height: f32) -> [(HitZone, Vec2, f32); 4] {
+    let head = pos + Vec2::new(0.0, height - HEAD_RADIUS);
+    let chest = head - Vec2::new(0.0, HEAD_RADIUS + BODY_RADIUS - 2.0);
+    let legs = pos + Vec2::new(0.0, 10.0);
+    [
+        (HitZone::Head, head, HEAD_RADIUS),
+        (HitZone::Torso, chest, BODY_RADIUS),
+        (HitZone::Torso, chest.lerp(legs, 0.5), BODY_RADIUS),
+        (HitZone::Legs, legs, BODY_RADIUS),
+    ]
+}
+
+/// Where along `from..to` (0..1) the segment enters the circle.
+fn ray_circle(from: Vec2, to: Vec2, center: Vec2, radius: f32) -> Option<f32> {
+    let f = from - center;
+    let c = f.length_squared() - radius * radius;
+    if c <= 0.0 {
+        return Some(0.0);
+    }
+    let d = to - from;
+    let b = f.dot(d);
+    let a = d.length_squared();
+    let disc = b * b - a * c;
+    if b >= 0.0 || disc < 0.0 {
+        return None;
+    }
+    let t = (-b - disc.sqrt()) / a;
+    (t <= 1.0).then_some(t)
+}
+
+fn hit(world: &mut World, i: usize, b: &Bullet, zone: HitZone, pos: Vec2) {
+    let zone_mult = match zone {
+        HitZone::Head => 6.0,
+        HitZone::Torso => 1.0,
+        HitZone::Legs => 0.6,
+    };
+    let falloff = match b.kind {
+        WeaponKind::Smg | WeaponKind::Shotgun => {
+            let dist = (BULLET_LIFE - b.life) * b.kind.stats().bullet_speed;
+            (1.0 - (dist - 300.0).max(0.0) / 1500.0).max(0.5)
+        }
+        _ => 1.0,
+    };
+    let damage = b.damage * zone_mult * falloff;
+    let dir = b.vel.normalize_or_zero();
+    let s = &mut world.soldiers[i];
+    s.health -= damage;
+    s.bleed = BLEED_SECONDS;
+    s.last_attacker = Some(b.owner);
+    world.events.push(Event::Hit { victim: s.id, attacker: b.owner, pos, dir, zone, damage });
+    if s.health <= 0.0 {
+        kill(world, i, Some(b.owner), Some(b.kind), Some(zone), dir * (damage * 3.0).min(500.0));
+    }
+}
+
+fn bleed(world: &mut World) {
+    for i in 0..world.soldiers.len() {
+        let s = &mut world.soldiers[i];
+        if !s.alive || s.bleed <= 0.0 {
+            continue;
+        }
+        s.bleed -= DT;
+        s.health -= BLEED_DPS * DT;
+        if (world.tick + s.id as u64) % BLEED_EVENT_TICKS == 0 {
+            world.events.push(Event::Bleed { victim: s.id, pos: chest(s) });
+        }
+        if s.health <= 0.0 {
+            let killer = s.last_attacker;
+            kill(world, i, killer, None, None, Vec2::ZERO);
+        }
+    }
+}
+
+pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon: Option<WeaponKind>, zone: Option<HitZone>, push: Vec2) {
+    let v = &mut world.soldiers[i];
+    v.alive = false;
+    v.bleed = 0.0;
+    v.respawn_in = RESPAWN_SECONDS;
+    v.awaits_respawn_press = !v.is_bot;
+    v.deaths += 1;
+    let (victim, pos, vel) = (v.id, v.pos, v.vel + push);
+    if let Some(id) = killer {
+        if let Some(k) = world.soldiers.iter_mut().find(|s| s.id == id) {
+            k.kills += 1;
+            k.money += KILL_MONEY + if zone == Some(HitZone::Head) { HEADSHOT_MONEY } else { 0 };
+        }
+    }
+    world.events.push(Event::Killed { victim, killer, weapon, zone, pos, vel });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn duel() -> World {
+        let mut w = World::new(1);
+        w.map = crate::Map::flat(w.map.width, 0.0);
+        let red = w.add_player("red", false);
+        let blue = w.add_player("blue", false);
+        for (id, x) in [(red, 0.0), (blue, 300.0)] {
+            let s = w.soldier_mut(id).unwrap();
+            s.alive = true;
+            s.health = 100.0;
+            s.grounded = true;
+            s.pos = Vec2::new(x, 0.0);
+        }
+        w.soldiers[0].crouching = true;
+        w
+    }
+
+    fn shoot_at(w: &mut World, target: Vec2) {
+        let s = &mut w.soldiers[0];
+        s.recoil = 0.0;
+        s.weapon.cooldown = 0.0;
+        s.aim_angle = (target - s.shoulder()).to_angle();
+        s.input.fire = true;
+        step(w);
+        w.soldiers[0].input.fire = false;
+        for _ in 0..30 {
+            step(w);
+        }
+    }
+
+    #[test]
+    fn rifle_headshot_kills() {
+        let mut w = duel();
+        let head = w.soldiers[1].head_center();
+        shoot_at(&mut w, head);
+        assert!(!w.soldiers[1].alive);
+        assert_eq!(w.soldiers[0].money, KILL_MONEY + HEADSHOT_MONEY);
+        assert!(w.events.iter().any(|e| matches!(e, Event::Killed { zone: Some(HitZone::Head), .. })));
+    }
+
+    #[test]
+    fn rifle_torso_takes_six_hits_and_kill_pays() {
+        let mut w = duel();
+        let chest = chest(&w.soldiers[1]);
+        let mut hits = 0;
+        while w.soldiers[1].alive {
+            let s = &mut w.soldiers[0];
+            s.recoil = 0.0;
+            s.aim_angle = (chest - s.shoulder()).to_angle();
+            s.input.fire = true;
+            step(&mut w);
+            hits += w.events.drain(..).filter(|e| matches!(e, Event::Hit { zone: HitZone::Torso, .. })).count();
+            assert!(hits <= 6);
+        }
+        assert_eq!(hits, 6);
+        assert_eq!(w.soldiers[1].deaths, 1);
+        assert_eq!(w.soldiers[0].kills, 1);
+        assert_eq!(w.soldiers[0].money, KILL_MONEY);
+        assert_eq!(w.score, [0, 0], "only flag captures score in capture the flag");
+    }
+
+    #[test]
+    fn pistol_fires_while_primary_reloads() {
+        let mut w = duel();
+        let chest = chest(&w.soldiers[1]);
+        let tick = |w: &mut World, input: crate::Input| {
+            let s = &mut w.soldiers[0];
+            s.prev_input = s.input;
+            s.input = input;
+            s.aim_angle = (chest - s.shoulder()).to_angle();
+            step(w);
+        };
+        let fire = crate::Input { fire: true, ..Default::default() };
+        w.soldiers[0].weapon.ammo = 0;
+        tick(&mut w, Default::default());
+        assert!(w.soldiers[0].weapon.reload_left > 0.0);
+        tick(&mut w, crate::Input { switch_weapon: true, ..fire });
+        assert!(w.soldiers[0].using_secondary);
+        assert!(w.events.iter().any(|e| matches!(e, Event::WeaponSwitched { secondary: true, .. })));
+        assert!(!w.events.iter().any(|e| matches!(e, Event::Shot { .. })), "fired during the switch");
+        for _ in 0..20 {
+            tick(&mut w, Default::default());
+        }
+        tick(&mut w, fire);
+        for _ in 0..30 {
+            tick(&mut w, Default::default());
+        }
+        assert!(w.events.iter().any(|e| matches!(e, Event::Shot { weapon: WeaponKind::Pistol, .. })));
+        assert_eq!(w.soldiers[0].secondary.ammo, WeaponKind::Pistol.stats().mag - 1);
+        assert!(w.soldiers[1].health < 100.0);
+        for _ in 0..120 {
+            tick(&mut w, Default::default());
+        }
+        assert_eq!(w.soldiers[0].weapon.ammo, w.soldiers[0].weapon.kind.stats().mag);
+    }
+
+    #[test]
+    fn no_friendly_fire() {
+        let mut w = duel();
+        let mate = w.add_player("mate", false);
+        let s = w.soldier_mut(mate).unwrap();
+        s.alive = true;
+        s.health = 100.0;
+        s.pos = Vec2::new(150.0, 0.0);
+        let chest = chest(&w.soldiers[1]);
+        shoot_at(&mut w, chest);
+        assert_eq!(w.soldiers[2].health, 100.0);
+        assert!(w.soldiers[1].health < 100.0);
+    }
+
+    fn shot_at_moved_target(view_delay_ticks: u16) -> f32 {
+        let mut w = duel();
+        w.soldiers[1].pos.x = 100.0;
+        let seen = chest(&w.soldiers[1]);
+        w.soldiers[0].view_delay_ticks = view_delay_ticks;
+        let tick = |w: &mut World| {
+            step(w);
+            w.tick += 1;
+        };
+        for _ in 0..10 {
+            tick(&mut w);
+        }
+        w.soldiers[1].pos.x = -300.0;
+        for _ in 0..2 {
+            tick(&mut w);
+        }
+        let s = &mut w.soldiers[0];
+        s.aim_angle = (seen - s.shoulder()).to_angle();
+        s.input.fire = true;
+        tick(&mut w);
+        w.soldiers[0].input.fire = false;
+        for _ in 0..30 {
+            tick(&mut w);
+        }
+        w.soldiers[1].health
+    }
+
+    #[test]
+    fn delayed_shooter_hits_where_it_saw_the_target() {
+        assert!(shot_at_moved_target(6) < 100.0);
+        assert_eq!(shot_at_moved_target(0), 100.0);
+    }
+
+    #[test]
+    fn recoil_climbs() {
+        let mut w = duel();
+        w.soldiers[0].input.fire = true;
+        let mut angles = Vec::new();
+        for _ in 0..40 {
+            let s = &mut w.soldiers[0];
+            s.aim_angle = s.recoil * s.facing;
+            step(&mut w);
+            for e in w.events.drain(..) {
+                if let Event::Shot { dir, .. } = e {
+                    angles.push(dir.to_angle());
+                }
+            }
+        }
+        assert!(angles.len() >= 5);
+        assert!(angles[4] > angles[0] + 0.05);
+    }
+}

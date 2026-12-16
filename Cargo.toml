@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/sim", "crates/client", "crates/server"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+glam = "0.33"
+fastrand = "2"
+
+[profile.dev]
+opt-level = 3
+# Full debug info made every client binary 1.7 GB and the disk ran full.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+strip = "debuginfo"

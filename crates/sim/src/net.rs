@@ -1,0 +1,1240 @@
+//! Wire protocol between client and server: messages and their compact binary form.
+
+use std::f32::consts::TAU;
+
+use crate::{Bounds, map::TerrainHit, Bullet, Event, GRENADES_PER_LIFE, Grenade, HitZone, Input, PlayerId, Team, Vec2, WeaponKind, World};
+
+pub const MAX_SOLDIERS: usize = 64;
+pub const MAX_BULLETS: usize = 512;
+pub const MAX_GRENADES: usize = 128;
+pub const MAX_EVENTS: usize = 256;
+pub const MAX_HITS: usize = 256;
+pub const MAX_NAME_CHARS: usize = 16;
+pub const MAX_INPUTS: usize = 8;
+
+const POS_SCALE: f32 = 8.0;
+const VEL_SCALE: f32 = 4.0;
+const DAMAGE_SCALE: f32 = 8.0;
+const RECOIL_SCALE: f32 = 256.0;
+/// Durations go as whole ticks.
+const TIME_SCALE: f32 = 60.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClientMsg {
+    Join { name: String },
+    /// The newest inputs, oldest first. Several per packet so one lost packet loses no input.
+    Inputs { first_tick: u32, inputs: Vec<Input> },
+    Buy { item: u16 },
+    ChooseWeapon { weapon: WeaponKind },
+    Ping { t: u32 },
+    /// `slot` is the `shop::Slot` index, `style` the style number in that slot.
+    Equip { slot: u8, style: u8 },
+}
+
+#[derive(Clone, Debug)]
+pub enum ServerMsg {
+    Welcome { your_id: PlayerId, seed: u64, tick: u32 },
+    Snapshot(Snapshot),
+    Events { tick: u32, events: Vec<Event> },
+    PlayerList(Vec<PlayerInfo>),
+    Pong { t: u32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub tick: u32,
+    pub last_input_tick_for_you: u32,
+    /// A new round brings a new map. Clients rebuild theirs when this changes.
+    pub map_seed: u64,
+    /// Terrain hits from this index on. The server sends each hit to each client once.
+    pub hits_from: u32,
+    pub hits: Vec<TerrainHit>,
+    pub bounds: Bounds,
+    pub score: [u32; 2],
+    pub soldiers: Vec<SoldierState>,
+    pub bullets: Vec<BulletState>,
+    pub grenades: Vec<GrenadeState>,
+    /// Indexed by `Team::index`.
+    pub flags: [FlagState; 2],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoldierState {
+    pub id: PlayerId,
+    pub team: Team,
+    pub pos: Vec2,
+    pub vel: Vec2,
+    pub aim_angle: f32,
+    pub facing: f32,
+    pub alive: bool,
+    pub grounded: bool,
+    pub crouching: bool,
+    pub prone: bool,
+    pub roll_left: f32,
+    pub flip_left: f32,
+    pub coyote_left: f32,
+    pub jump_buffer: f32,
+    pub jet: bool,
+    pub is_bot: bool,
+    pub health: f32,
+    pub jet_fuel: f32,
+    pub weapon: WeaponKind,
+    pub ammo: u16,
+    pub reload_left: f32,
+    pub using_secondary: bool,
+    pub secondary_ammo: u16,
+    pub secondary_reload_left: f32,
+    pub grenades: u8,
+    pub recoil: f32,
+    /// Only set for the soldier of the player who gets this snapshot.
+    pub money: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BulletState {
+    pub id: u32,
+    pub kind: WeaponKind,
+    pub pos: Vec2,
+    pub vel: Vec2,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrenadeState {
+    pub id: u32,
+    pub pos: Vec2,
+    pub vel: Vec2,
+    pub fuse: f32,
+    pub weapon: Option<WeaponKind>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlagState {
+    /// None while the flag is at home.
+    pub pos: Option<Vec2>,
+    pub carrier: Option<PlayerId>,
+    pub return_in: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerInfo {
+    pub id: PlayerId,
+    pub name: String,
+    pub team: Team,
+    pub kills: u32,
+    pub deaths: u32,
+    pub is_bot: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeError;
+
+type Res<T> = Result<T, DecodeError>;
+
+pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32, hits_from: usize) -> Snapshot {
+    Snapshot {
+        tick: world.tick as u32,
+        last_input_tick_for_you,
+        map_seed: world.map.seed,
+        hits_from: hits_from as u32,
+        hits: world.map.hits.iter().skip(hits_from).take(MAX_HITS).copied().collect(),
+        bounds: world.bounds,
+        score: world.score,
+        soldiers: world
+            .soldiers
+            .iter()
+            .map(|s| SoldierState {
+                id: s.id,
+                team: s.team,
+                pos: s.pos,
+                vel: s.vel,
+                aim_angle: s.aim_angle,
+                facing: s.facing,
+                alive: s.alive,
+                grounded: s.grounded,
+                crouching: s.crouching,
+                prone: s.prone,
+                roll_left: s.roll_left,
+                flip_left: s.flip_left,
+                coyote_left: s.coyote_left,
+                jump_buffer: s.jump_buffer,
+                jet: s.alive && s.input.jet && s.jet_fuel > 0.0,
+                is_bot: s.is_bot,
+                health: s.health,
+                jet_fuel: s.jet_fuel,
+                weapon: s.weapon.kind,
+                ammo: s.weapon.ammo,
+                reload_left: s.weapon.reload_left,
+                using_secondary: s.using_secondary,
+                secondary_ammo: s.secondary.ammo,
+                secondary_reload_left: s.secondary.reload_left,
+                grenades: s.grenades,
+                recoil: s.recoil,
+                money: (s.id == you).then_some(s.money),
+            })
+            .collect(),
+        bullets: world.bullets.iter().map(|b| BulletState { id: b.id, kind: b.kind, pos: b.pos, vel: b.vel }).collect(),
+        grenades: world.grenades.iter().map(|g| GrenadeState { id: g.id, pos: g.pos, vel: g.vel, fuse: g.fuse, weapon: g.weapon }).collect(),
+        flags: world.flags.each_ref().map(|f| FlagState {
+            pos: (f.pos != f.home).then_some(f.pos),
+            carrier: f.carrier,
+            return_in: f.return_in,
+        }),
+    }
+}
+
+/// Makes the client world match the snapshot. Soldiers missing from it are removed, new ones are created.
+pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
+    world.tick = snap.tick as u64;
+    if world.map.seed != snap.map_seed {
+        world.map = crate::Map::generate(snap.map_seed);
+    }
+    // Skips hits this client already has.
+    let have = (world.map.hits.len() as u32).saturating_sub(snap.hits_from) as usize;
+    if snap.hits_from as usize <= world.map.hits.len() {
+        world.map.hit(&snap.hits[have.min(snap.hits.len())..]);
+    }
+    world.bounds = snap.bounds;
+    world.score = snap.score;
+    let mut old = std::mem::take(&mut world.soldiers);
+    let mut soldiers = Vec::with_capacity(snap.soldiers.len());
+    for st in &snap.soldiers {
+        let mut s = match old.iter().position(|s| s.id == st.id) {
+            Some(i) => old.swap_remove(i),
+            None => {
+                // add_player builds a soldier with all defaults; world.soldiers is empty here.
+                world.add_player("", st.is_bot);
+                let mut s = world.soldiers.pop().expect("add_player pushes a soldier");
+                s.id = st.id;
+                s
+            }
+        };
+        s.team = st.team;
+        s.is_bot = st.is_bot;
+        s.pos = st.pos;
+        s.vel = st.vel;
+        s.aim_angle = st.aim_angle;
+        s.facing = st.facing;
+        s.alive = st.alive;
+        s.grounded = st.grounded;
+        s.crouching = st.crouching;
+        s.prone = st.prone;
+        s.roll_left = st.roll_left;
+        s.flip_left = st.flip_left;
+        s.coyote_left = st.coyote_left;
+        s.jump_buffer = st.jump_buffer;
+        s.input.jet = st.jet;
+        s.health = st.health;
+        s.jet_fuel = st.jet_fuel;
+        s.weapon.kind = st.weapon;
+        s.weapon.ammo = st.ammo;
+        s.weapon.reload_left = st.reload_left;
+        s.using_secondary = st.using_secondary;
+        s.secondary.ammo = st.secondary_ammo;
+        s.secondary.reload_left = st.secondary_reload_left;
+        s.grenades = st.grenades;
+        s.recoil = st.recoil;
+        if let Some(money) = st.money {
+            s.money = money;
+        }
+        soldiers.push(s);
+    }
+    world.soldiers = soldiers;
+
+    let old = std::mem::take(&mut world.bullets);
+    world.bullets = snap
+        .bullets
+        .iter()
+        .map(|b| match old.iter().find(|o| o.id == b.id) {
+            Some(o) => Bullet { pos: b.pos, vel: b.vel, kind: b.kind, ..o.clone() },
+            None => Bullet {
+                id: b.id,
+                owner: 0,
+                team: Team::Red,
+                kind: b.kind,
+                pos: b.pos,
+                vel: b.vel,
+                damage: b.kind.stats().damage,
+                life: 1.0,
+                view_delay_ticks: 0,
+            },
+        })
+        .collect();
+
+    let old = std::mem::take(&mut world.grenades);
+    world.grenades = snap
+        .grenades
+        .iter()
+        .map(|g| match old.iter().find(|o| o.id == g.id) {
+            Some(o) => Grenade { pos: g.pos, vel: g.vel, fuse: g.fuse, ..o.clone() },
+            None => Grenade { id: g.id, owner: 0, team: Team::Red, pos: g.pos, vel: g.vel, fuse: g.fuse, weapon: g.weapon },
+        })
+        .collect();
+
+    for (f, st) in world.flags.iter_mut().zip(&snap.flags) {
+        f.pos = st.pos.unwrap_or(f.home);
+        f.carrier = st.carrier;
+        f.return_in = st.return_in;
+    }
+}
+
+pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
+    let mut w = Writer(Vec::new());
+    match msg {
+        ClientMsg::Join { name } => {
+            w.u8(1);
+            w.name(name);
+        }
+        ClientMsg::Inputs { first_tick, inputs } => {
+            w.u8(2);
+            w.u32(*first_tick);
+            let n = w.len(inputs.len(), MAX_INPUTS);
+            for i in &inputs[..n] {
+                let mv = match i.move_x {
+                    0 => 0,
+                    x if x > 0 => 1,
+                    _ => 2,
+                };
+                let flags = mv
+                    | (i.jump as u8) << 2
+                    | (i.jet as u8) << 3
+                    | (i.crouch as u8) << 4
+                    | (i.fire as u8) << 5
+                    | (i.reload as u8) << 6;
+                w.u8(flags);
+                w.u8(i.prone as u8 | (i.switch_weapon as u8) << 1 | (i.grenade as u8) << 2 | (i.respawn as u8) << 3);
+                w.pos(i.aim);
+            }
+        }
+        ClientMsg::Buy { item } => {
+            w.u8(3);
+            w.u16(*item);
+        }
+        ClientMsg::ChooseWeapon { weapon } => {
+            w.u8(4);
+            w.weapon(*weapon);
+        }
+        ClientMsg::Ping { t } => {
+            w.u8(5);
+            w.u32(*t);
+        }
+        ClientMsg::Equip { slot, style } => {
+            w.u8(6);
+            w.u8(*slot);
+            w.u8(*style);
+        }
+    }
+    w.0
+}
+
+pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
+    let mut r = Reader { b: bytes, i: 0 };
+    let msg = match r.u8()? {
+        1 => ClientMsg::Join { name: r.name()? },
+        2 => {
+            let first_tick = r.u32()?;
+            let n = r.len(MAX_INPUTS)?;
+            let mut inputs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let flags = r.u8()?;
+                let move_x = match flags & 3 {
+                    0 => 0,
+                    1 => 1,
+                    2 => -1,
+                    _ => return Err(DecodeError),
+                };
+                if flags & 0x80 != 0 {
+                    return Err(DecodeError);
+                }
+                let more = r.u8()?;
+                if more & !15 != 0 {
+                    return Err(DecodeError);
+                }
+                inputs.push(Input {
+                    move_x,
+                    jump: flags & 1 << 2 != 0,
+                    jet: flags & 1 << 3 != 0,
+                    crouch: flags & 1 << 4 != 0,
+                    fire: flags & 1 << 5 != 0,
+                    reload: flags & 1 << 6 != 0,
+                    prone: more & 1 != 0,
+                    switch_weapon: more & 2 != 0,
+                    grenade: more & 4 != 0,
+                    respawn: more & 8 != 0,
+                    aim: r.pos()?,
+                });
+            }
+            ClientMsg::Inputs { first_tick, inputs }
+        }
+        3 => ClientMsg::Buy { item: r.u16()? },
+        4 => ClientMsg::ChooseWeapon { weapon: r.weapon()? },
+        5 => ClientMsg::Ping { t: r.u32()? },
+        6 => ClientMsg::Equip { slot: r.u8()?, style: r.u8()? },
+        _ => return Err(DecodeError),
+    };
+    r.end()?;
+    Ok(msg)
+}
+
+pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
+    let mut w = Writer(Vec::new());
+    match msg {
+        ServerMsg::Welcome { your_id, seed, tick } => {
+            w.u8(1);
+            w.var(*your_id);
+            w.0.extend_from_slice(&seed.to_le_bytes());
+            w.u32(*tick);
+        }
+        ServerMsg::Snapshot(snap) => {
+            w.u8(2);
+            write_snapshot(&mut w, snap);
+        }
+        ServerMsg::Events { tick, events } => {
+            w.u8(3);
+            w.u32(*tick);
+            let n = w.len(events.len(), MAX_EVENTS);
+            for e in &events[..n] {
+                write_event(&mut w, e);
+            }
+        }
+        ServerMsg::PlayerList(players) => {
+            w.u8(4);
+            let n = w.len(players.len(), MAX_SOLDIERS);
+            for p in &players[..n] {
+                w.var(p.id);
+                w.name(&p.name);
+                w.u8((p.team == Team::Blue) as u8 | (p.is_bot as u8) << 1);
+                w.var(p.kills);
+                w.var(p.deaths);
+            }
+        }
+        ServerMsg::Pong { t } => {
+            w.u8(5);
+            w.u32(*t);
+        }
+    }
+    w.0
+}
+
+pub fn decode_server(bytes: &[u8]) -> Res<ServerMsg> {
+    let mut r = Reader { b: bytes, i: 0 };
+    let msg = match r.u8()? {
+        1 => {
+            let your_id = r.var()?;
+            let seed = u64::from_le_bytes(r.take::<8>()?);
+            ServerMsg::Welcome { your_id, seed, tick: r.u32()? }
+        }
+        2 => ServerMsg::Snapshot(read_snapshot(&mut r)?),
+        3 => {
+            let tick = r.u32()?;
+            let n = r.len(MAX_EVENTS)?;
+            let mut events = Vec::with_capacity(n);
+            for _ in 0..n {
+                events.push(read_event(&mut r)?);
+            }
+            ServerMsg::Events { tick, events }
+        }
+        4 => {
+            let n = r.len(MAX_SOLDIERS)?;
+            let mut players = Vec::with_capacity(n);
+            for _ in 0..n {
+                let id = r.var()?;
+                let name = r.name()?;
+                let flags = r.u8()?;
+                if flags > 3 {
+                    return Err(DecodeError);
+                }
+                players.push(PlayerInfo {
+                    id,
+                    name,
+                    team: team(flags & 1 != 0),
+                    is_bot: flags & 2 != 0,
+                    kills: r.var()?,
+                    deaths: r.var()?,
+                });
+            }
+            ServerMsg::PlayerList(players)
+        }
+        5 => ServerMsg::Pong { t: r.u32()? },
+        _ => return Err(DecodeError),
+    };
+    r.end()?;
+    Ok(msg)
+}
+
+const ALIVE: u8 = 1;
+const GROUNDED: u8 = 1 << 1;
+const CROUCHING: u8 = 1 << 2;
+const JET: u8 = 1 << 3;
+const BOT: u8 = 1 << 4;
+const BLUE: u8 = 1 << 5;
+const FACING_LEFT: u8 = 1 << 6;
+const HAS_MONEY: u8 = 1 << 7;
+
+const PRONE: u8 = 1;
+const SECONDARY: u8 = 1 << 1;
+const ROLLING: u8 = 1 << 2;
+const FLIPPING: u8 = 1 << 3;
+const RELOADING: u8 = 1 << 4;
+const SECONDARY_RELOADING: u8 = 1 << 5;
+/// The top two bits hold the grenade count.
+const GRENADE_SHIFT: u8 = 6;
+const _: () = assert!(GRENADES_PER_LIFE < 4);
+
+const FLAG_AWAY: u8 = 1;
+const FLAG_CARRIED: u8 = 1 << 1;
+const FLAG_RETURNING: u8 = 1 << 2;
+
+fn ticks(secs: f32) -> u32 {
+    (secs * TIME_SCALE).round() as u32
+}
+
+fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
+    w.u32(snap.tick);
+    w.u32(snap.last_input_tick_for_you);
+    w.0.extend_from_slice(&snap.map_seed.to_le_bytes());
+    w.var(snap.hits_from);
+    let n = w.len(snap.hits.len(), MAX_HITS);
+    for h in &snap.hits[..n] {
+        w.pos(h.pos);
+        w.var((h.radius * POS_SCALE).round() as u32);
+        w.var(h.power as u32);
+    }
+    let b = snap.bounds;
+    for v in [b.left, b.right, b.target_left, b.target_right] {
+        w.i32((v * POS_SCALE).round() as i32);
+    }
+    w.var(snap.score[0]);
+    w.var(snap.score[1]);
+    let n = w.len(snap.soldiers.len(), MAX_SOLDIERS);
+    for s in &snap.soldiers[..n] {
+        w.var(s.id);
+        let flags = if s.alive { ALIVE } else { 0 }
+            | if s.grounded { GROUNDED } else { 0 }
+            | if s.crouching { CROUCHING } else { 0 }
+            | if s.jet { JET } else { 0 }
+            | if s.is_bot { BOT } else { 0 }
+            | if s.team == Team::Blue { BLUE } else { 0 }
+            | if s.facing < 0.0 { FACING_LEFT } else { 0 }
+            | if s.money.is_some() { HAS_MONEY } else { 0 };
+        w.u8(flags);
+        let (roll, flip, reload, secondary_reload) =
+            (ticks(s.roll_left), ticks(s.flip_left), ticks(s.reload_left), ticks(s.secondary_reload_left));
+        let more = if s.prone { PRONE } else { 0 }
+            | if s.using_secondary { SECONDARY } else { 0 }
+            | if roll > 0 { ROLLING } else { 0 }
+            | if flip > 0 { FLIPPING } else { 0 }
+            | if reload > 0 { RELOADING } else { 0 }
+            | if secondary_reload > 0 { SECONDARY_RELOADING } else { 0 }
+            | s.grenades << GRENADE_SHIFT;
+        w.u8(more);
+        w.u8((ticks(s.coyote_left).min(15) | ticks(s.jump_buffer).min(15) << 4) as u8);
+        w.pos(s.pos);
+        w.vel(s.vel);
+        w.angle(s.aim_angle);
+        w.u8((s.recoil * RECOIL_SCALE).round() as u8);
+        w.u8(s.health.round() as u8);
+        w.u8((s.jet_fuel * 255.0).round() as u8);
+        w.weapon(s.weapon);
+        w.var(s.ammo as u32);
+        w.var(s.secondary_ammo as u32);
+        for t in [roll, flip, reload, secondary_reload] {
+            if t > 0 {
+                w.var(t);
+            }
+        }
+        if let Some(m) = s.money {
+            w.var(m);
+        }
+    }
+    let n = w.len(snap.bullets.len(), MAX_BULLETS);
+    for b in &snap.bullets[..n] {
+        w.var(b.id);
+        w.weapon(b.kind);
+        w.pos(b.pos);
+        w.vel(b.vel);
+    }
+    let n = w.len(snap.grenades.len(), MAX_GRENADES);
+    for g in &snap.grenades[..n] {
+        w.var(g.id);
+        w.pos(g.pos);
+        w.vel(g.vel);
+        w.var(ticks(g.fuse));
+        w.u8(g.weapon.map_or(0, |k| k as u8 + 1));
+    }
+    for f in &snap.flags {
+        let return_in = ticks(f.return_in);
+        w.u8(
+            if f.pos.is_some() { FLAG_AWAY } else { 0 }
+                | if f.carrier.is_some() { FLAG_CARRIED } else { 0 }
+                | if return_in > 0 { FLAG_RETURNING } else { 0 },
+        );
+        if let Some(p) = f.pos {
+            w.pos(p);
+        }
+        if let Some(c) = f.carrier {
+            w.var(c);
+        }
+        if return_in > 0 {
+            w.var(return_in);
+        }
+    }
+}
+
+fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
+    let tick = r.u32()?;
+    let last_input_tick_for_you = r.u32()?;
+    let map_seed = u64::from_le_bytes(r.take::<8>()?);
+    let hits_from = r.var()?;
+    let n = r.len(MAX_HITS)?;
+    let mut hits = Vec::with_capacity(n);
+    for _ in 0..n {
+        hits.push(TerrainHit { pos: r.pos()?, radius: r.var()? as f32 / POS_SCALE, power: r.var()? as f32 });
+    }
+    let mut b = [0.0; 4];
+    for v in &mut b {
+        *v = r.i32()? as f32 / POS_SCALE;
+    }
+    let bounds = Bounds { left: b[0], right: b[1], target_left: b[2], target_right: b[3] };
+    let score = [r.var()?, r.var()?];
+    let n = r.len(MAX_SOLDIERS)?;
+    let mut soldiers = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = r.var()?;
+        let flags = r.u8()?;
+        let more = r.u8()?;
+        let jump = r.u8()?;
+        soldiers.push(SoldierState {
+            id,
+            coyote_left: (jump & 15) as f32 / TIME_SCALE,
+            jump_buffer: (jump >> 4) as f32 / TIME_SCALE,
+            team: team(flags & BLUE != 0),
+            alive: flags & ALIVE != 0,
+            grounded: flags & GROUNDED != 0,
+            crouching: flags & CROUCHING != 0,
+            prone: more & PRONE != 0,
+            jet: flags & JET != 0,
+            is_bot: flags & BOT != 0,
+            facing: if flags & FACING_LEFT != 0 { -1.0 } else { 1.0 },
+            using_secondary: more & SECONDARY != 0,
+            grenades: more >> GRENADE_SHIFT,
+            pos: r.pos()?,
+            vel: r.vel()?,
+            aim_angle: r.angle()?,
+            recoil: r.u8()? as f32 / RECOIL_SCALE,
+            health: r.u8()? as f32,
+            jet_fuel: r.u8()? as f32 / 255.0,
+            weapon: r.weapon()?,
+            ammo: r.ammo()?,
+            secondary_ammo: r.ammo()?,
+            roll_left: r.secs_if(more & ROLLING)?,
+            flip_left: r.secs_if(more & FLIPPING)?,
+            reload_left: r.secs_if(more & RELOADING)?,
+            secondary_reload_left: r.secs_if(more & SECONDARY_RELOADING)?,
+            money: if flags & HAS_MONEY != 0 { Some(r.var()?) } else { None },
+        });
+    }
+    let n = r.len(MAX_BULLETS)?;
+    let mut bullets = Vec::with_capacity(n);
+    for _ in 0..n {
+        bullets.push(BulletState { id: r.var()?, kind: r.weapon()?, pos: r.pos()?, vel: r.vel()? });
+    }
+    let n = r.len(MAX_GRENADES)?;
+    let mut grenades = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (id, pos, vel, fuse) = (r.var()?, r.pos()?, r.vel()?, r.secs()?);
+        let weapon = match r.u8()? {
+            0 => None,
+            k => Some(*WeaponKind::EVERY.get(k as usize - 1).ok_or(DecodeError)?),
+        };
+        grenades.push(GrenadeState { id, pos, vel, fuse, weapon });
+    }
+    let mut flag = || -> Res<FlagState> {
+        let bits = r.u8()?;
+        if bits > 7 {
+            return Err(DecodeError);
+        }
+        Ok(FlagState {
+            pos: if bits & FLAG_AWAY != 0 { Some(r.pos()?) } else { None },
+            carrier: if bits & FLAG_CARRIED != 0 { Some(r.var()?) } else { None },
+            return_in: r.secs_if(bits & FLAG_RETURNING)?,
+        })
+    };
+    let flags = [flag()?, flag()?];
+    Ok(Snapshot { tick, last_input_tick_for_you, map_seed, hits_from, hits, bounds, score, soldiers, bullets, grenades, flags })
+}
+
+fn write_event(w: &mut Writer, e: &Event) {
+    match e {
+        Event::Shot { shooter, muzzle, dir, weapon } => {
+            w.u8(0);
+            w.var(*shooter);
+            w.pos(*muzzle);
+            w.angle(dir.to_angle());
+            w.weapon(*weapon);
+        }
+        Event::Impact { pos, normal, weapon } => {
+            w.u8(1);
+            w.pos(*pos);
+            w.angle(normal.to_angle());
+            w.weapon(*weapon);
+        }
+        Event::Hit { victim, attacker, pos, dir, zone, damage } => {
+            w.u8(2);
+            w.var(*victim);
+            w.var(*attacker);
+            w.pos(*pos);
+            w.angle(dir.to_angle());
+            w.u8(*zone as u8);
+            w.u16((damage * DAMAGE_SCALE).round() as u16);
+        }
+        Event::Bleed { victim, pos } => {
+            w.u8(3);
+            w.var(*victim);
+            w.pos(*pos);
+        }
+        Event::Killed { victim, killer, weapon, zone, pos, vel } => {
+            w.u8(4);
+            w.var(*victim);
+            w.u8(killer.is_some() as u8 | (weapon.is_some() as u8) << 1 | (zone.is_some() as u8) << 2);
+            if let Some(k) = killer {
+                w.var(*k);
+            }
+            if let Some(k) = weapon {
+                w.weapon(*k);
+            }
+            if let Some(z) = zone {
+                w.u8(*z as u8);
+            }
+            w.pos(*pos);
+            w.vel(*vel);
+        }
+        Event::Spawned { id, pos } => {
+            w.u8(5);
+            w.var(*id);
+            w.pos(*pos);
+        }
+        Event::ReloadStarted { id } => {
+            w.u8(6);
+            w.var(*id);
+        }
+        Event::Jumped { id } => {
+            w.u8(7);
+            w.var(*id);
+        }
+        Event::Landed { id, speed } => {
+            w.u8(8);
+            w.var(*id);
+            w.u16(speed.round() as u16);
+        }
+        Event::Rolled { id } => {
+            w.u8(9);
+            w.var(*id);
+        }
+        Event::Flipped { id } => {
+            w.u8(10);
+            w.var(*id);
+        }
+        Event::WeaponSwitched { id, secondary } => {
+            w.u8(11);
+            w.var(*id);
+            w.u8(*secondary as u8);
+        }
+        Event::GrenadeThrown { id, pos } => {
+            w.u8(12);
+            w.var(*id);
+            w.pos(*pos);
+        }
+        Event::GrenadeBounced { pos, speed } => {
+            w.u8(13);
+            w.pos(*pos);
+            w.u16(speed.round() as u16);
+        }
+        Event::Explosion { owner, pos } => {
+            w.u8(14);
+            w.var(*owner);
+            w.pos(*pos);
+        }
+        Event::FlagTaken { flag, by } => {
+            w.u8(15);
+            w.u8(flag.index() as u8);
+            w.var(*by);
+        }
+        Event::FlagDropped { flag, pos } => {
+            w.u8(16);
+            w.u8(flag.index() as u8);
+            w.pos(*pos);
+        }
+        Event::FlagReturned { flag } => {
+            w.u8(17);
+            w.u8(flag.index() as u8);
+        }
+        Event::FlagCaptured { flag, by } => {
+            w.u8(18);
+            w.u8(flag.index() as u8);
+            w.var(*by);
+        }
+        Event::RoundOver { winner } => {
+            w.u8(19);
+            w.u8(winner.map_or(0, |t| t.index() as u8 + 1));
+        }
+    }
+}
+
+fn read_event(r: &mut Reader) -> Res<Event> {
+    Ok(match r.u8()? {
+        0 => Event::Shot { shooter: r.var()?, muzzle: r.pos()?, dir: r.dir()?, weapon: r.weapon()? },
+        1 => Event::Impact { pos: r.pos()?, normal: r.dir()?, weapon: r.weapon()? },
+        2 => Event::Hit {
+            victim: r.var()?,
+            attacker: r.var()?,
+            pos: r.pos()?,
+            dir: r.dir()?,
+            zone: r.zone()?,
+            damage: r.u16()? as f32 / DAMAGE_SCALE,
+        },
+        3 => Event::Bleed { victim: r.var()?, pos: r.pos()? },
+        4 => {
+            let victim = r.var()?;
+            let has = r.u8()?;
+            if has > 7 {
+                return Err(DecodeError);
+            }
+            Event::Killed {
+                victim,
+                killer: if has & 1 != 0 { Some(r.var()?) } else { None },
+                weapon: if has & 2 != 0 { Some(r.weapon()?) } else { None },
+                zone: if has & 4 != 0 { Some(r.zone()?) } else { None },
+                pos: r.pos()?,
+                vel: r.vel()?,
+            }
+        }
+        5 => Event::Spawned { id: r.var()?, pos: r.pos()? },
+        6 => Event::ReloadStarted { id: r.var()? },
+        7 => Event::Jumped { id: r.var()? },
+        8 => Event::Landed { id: r.var()?, speed: r.u16()? as f32 },
+        9 => Event::Rolled { id: r.var()? },
+        10 => Event::Flipped { id: r.var()? },
+        11 => Event::WeaponSwitched { id: r.var()?, secondary: r.u8()? != 0 },
+        12 => Event::GrenadeThrown { id: r.var()?, pos: r.pos()? },
+        13 => Event::GrenadeBounced { pos: r.pos()?, speed: r.u16()? as f32 },
+        14 => Event::Explosion { owner: r.var()?, pos: r.pos()? },
+        15 => Event::FlagTaken { flag: r.team()?, by: r.var()? },
+        16 => Event::FlagDropped { flag: r.team()?, pos: r.pos()? },
+        17 => Event::FlagReturned { flag: r.team()? },
+        18 => Event::FlagCaptured { flag: r.team()?, by: r.var()? },
+        19 => Event::RoundOver {
+            winner: match r.u8()? {
+                0 => None,
+                1 => Some(Team::Red),
+                2 => Some(Team::Blue),
+                _ => return Err(DecodeError),
+            },
+        },
+        _ => return Err(DecodeError),
+    })
+}
+
+fn team(blue: bool) -> Team {
+    if blue { Team::Blue } else { Team::Red }
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn var(&mut self, mut v: u32) {
+        while v >= 0x80 {
+            self.0.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+    /// Writes the length capped at `max`, so the decoder always accepts it. Returns the capped length.
+    fn len(&mut self, len: usize, max: usize) -> usize {
+        let n = len.min(max);
+        self.var(n as u32);
+        n
+    }
+    fn name(&mut self, name: &str) {
+        let end = name.char_indices().nth(MAX_NAME_CHARS).map_or(name.len(), |(i, _)| i);
+        self.len(end, MAX_NAME_CHARS * 4);
+        self.0.extend_from_slice(&name.as_bytes()[..end]);
+    }
+    fn pos(&mut self, p: Vec2) {
+        self.i32((p.x * POS_SCALE).round() as i32);
+        self.i32((p.y * POS_SCALE).round() as i32);
+    }
+    fn vel(&mut self, v: Vec2) {
+        self.0.extend_from_slice(&((v.x * VEL_SCALE).round() as i16).to_le_bytes());
+        self.0.extend_from_slice(&((v.y * VEL_SCALE).round() as i16).to_le_bytes());
+    }
+    fn angle(&mut self, a: f32) {
+        self.u16(((a.rem_euclid(TAU) / TAU * 65536.0).round() as u32 & 0xFFFF) as u16);
+    }
+    fn weapon(&mut self, k: WeaponKind) {
+        self.u8(k as u8);
+    }
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Res<[u8; N]> {
+        let end = self.i.checked_add(N).ok_or(DecodeError)?;
+        let bytes = self.b.get(self.i..end).ok_or(DecodeError)?;
+        self.i = end;
+        Ok(bytes.try_into().expect("slice has N bytes"))
+    }
+    fn u8(&mut self) -> Res<u8> {
+        Ok(self.take::<1>()?[0])
+    }
+    fn u16(&mut self) -> Res<u16> {
+        Ok(u16::from_le_bytes(self.take()?))
+    }
+    fn u32(&mut self) -> Res<u32> {
+        Ok(u32::from_le_bytes(self.take()?))
+    }
+    fn i32(&mut self) -> Res<i32> {
+        Ok(i32::from_le_bytes(self.take()?))
+    }
+    fn var(&mut self) -> Res<u32> {
+        let mut v = 0u32;
+        for i in 0..5 {
+            let b = self.u8()?;
+            if i == 4 && b > 0x0F {
+                return Err(DecodeError);
+            }
+            v |= ((b & 0x7F) as u32) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err(DecodeError)
+    }
+    fn len(&mut self, max: usize) -> Res<usize> {
+        let n = self.var()? as usize;
+        if n > max { Err(DecodeError) } else { Ok(n) }
+    }
+    fn name(&mut self) -> Res<String> {
+        let n = self.len(MAX_NAME_CHARS * 4)?;
+        let end = self.i.checked_add(n).ok_or(DecodeError)?;
+        let bytes = self.b.get(self.i..end).ok_or(DecodeError)?;
+        self.i = end;
+        let name = std::str::from_utf8(bytes).map_err(|_| DecodeError)?;
+        if name.chars().count() > MAX_NAME_CHARS {
+            return Err(DecodeError);
+        }
+        Ok(name.to_string())
+    }
+    fn pos(&mut self) -> Res<Vec2> {
+        Ok(Vec2::new(self.i32()? as f32 / POS_SCALE, self.i32()? as f32 / POS_SCALE))
+    }
+    fn vel(&mut self) -> Res<Vec2> {
+        let x = i16::from_le_bytes(self.take()?);
+        let y = i16::from_le_bytes(self.take()?);
+        Ok(Vec2::new(x as f32 / VEL_SCALE, y as f32 / VEL_SCALE))
+    }
+    fn angle(&mut self) -> Res<f32> {
+        Ok(self.u16()? as f32 / 65536.0 * TAU)
+    }
+    fn ammo(&mut self) -> Res<u16> {
+        u16::try_from(self.var()?).map_err(|_| DecodeError)
+    }
+    fn secs(&mut self) -> Res<f32> {
+        Ok(self.var()? as f32 / TIME_SCALE)
+    }
+    /// A duration written only when `bit` is set, else 0.
+    fn secs_if(&mut self, bit: u8) -> Res<f32> {
+        if bit != 0 { self.secs() } else { Ok(0.0) }
+    }
+    fn dir(&mut self) -> Res<Vec2> {
+        Ok(Vec2::from_angle(self.angle()?))
+    }
+    fn weapon(&mut self) -> Res<WeaponKind> {
+        WeaponKind::EVERY.get(self.u8()? as usize).copied().ok_or(DecodeError)
+    }
+    fn team(&mut self) -> Res<Team> {
+        match self.u8()? {
+            0 => Ok(Team::Red),
+            1 => Ok(Team::Blue),
+            _ => Err(DecodeError),
+        }
+    }
+    fn zone(&mut self) -> Res<HitZone> {
+        match self.u8()? {
+            0 => Ok(HitZone::Head),
+            1 => Ok(HitZone::Torso),
+            2 => Ok(HitZone::Legs),
+            _ => Err(DecodeError),
+        }
+    }
+    fn end(&self) -> Res<()> {
+        if self.i == self.b.len() { Ok(()) } else { Err(DecodeError) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn busy_world() -> World {
+        let mut w = World::new(7);
+        for i in 0..32 {
+            w.add_player(&format!("player{i}"), false);
+        }
+        for t in 0..240 {
+            for s in &mut w.soldiers {
+                let side = if s.id % 2 == 0 { 1.0 } else { -1.0 };
+                s.input = Input { move_x: side as i8, fire: true, jump: t % 50 == 0, aim: s.pos + Vec2::new(400.0 * side, 60.0), ..Input::default() };
+            }
+            w.step();
+        }
+        w
+    }
+
+    /// Quantizing is lossy, so a round trip must give the same bytes the second time.
+    fn server_round_trip(msg: &ServerMsg) -> ServerMsg {
+        let bytes = encode_server(msg);
+        let back = decode_server(&bytes).expect("decodes");
+        assert_eq!(encode_server(&back), bytes);
+        back
+    }
+
+    #[test]
+    fn client_messages_round_trip() {
+        let input = Input { move_x: -1, jump: true, crouch: true, fire: true, prone: true, grenade: true, aim: Vec2::new(1234.625, -80.5), ..Input::default() };
+        let msgs = [
+            ClientMsg::Join { name: "Kärt".into() },
+            ClientMsg::Inputs { first_tick: 9001, inputs: vec![Input::default(), input, Input { move_x: 1, jet: true, reload: true, ..input }] },
+            ClientMsg::Buy { item: 513 },
+            ClientMsg::ChooseWeapon { weapon: WeaponKind::Sniper },
+            ClientMsg::Ping { t: u32::MAX },
+            ClientMsg::Equip { slot: 1, style: 4 },
+        ];
+        for m in msgs {
+            assert_eq!(decode_client(&encode_client(&m)), Ok(m));
+        }
+        let long = ClientMsg::Join { name: "abcdefghijklmnopqrstuvwxyz".into() };
+        assert_eq!(decode_client(&encode_client(&long)), Ok(ClientMsg::Join { name: "abcdefghijklmnop".into() }));
+    }
+
+    #[test]
+    fn server_messages_round_trip() {
+        let w = busy_world();
+        let snap = make_snapshot(&w, 5, 1000, 0);
+        let ServerMsg::Snapshot(back) = server_round_trip(&ServerMsg::Snapshot(snap.clone())) else { panic!() };
+        assert_eq!(back.soldiers.len(), 32);
+        assert_eq!(back.bullets.len(), snap.bullets.len());
+        for (a, b) in snap.soldiers.iter().zip(&back.soldiers) {
+            assert_eq!((a.id, a.team, a.alive, a.weapon, a.ammo), (b.id, b.team, b.alive, b.weapon, b.ammo));
+            assert!(a.pos.distance(b.pos) < 0.1);
+            assert_eq!(b.money.is_some(), a.id == 5);
+        }
+
+        let events = vec![
+            Event::Shot { shooter: 3, muzzle: Vec2::new(10.0, 20.0), dir: Vec2::X, weapon: WeaponKind::Smg },
+            Event::Impact { pos: Vec2::ZERO, normal: Vec2::Y, weapon: WeaponKind::Rifle },
+            Event::Hit { victim: 1, attacker: 300, pos: Vec2::ONE, dir: Vec2::NEG_X, zone: HitZone::Legs, damage: 47.5 },
+            Event::Bleed { victim: 1, pos: Vec2::ONE },
+            Event::Killed { victim: 1, killer: Some(300), weapon: None, zone: Some(HitZone::Head), pos: Vec2::ONE, vel: Vec2::new(-400.0, 250.0) },
+            Event::Killed { victim: 2, killer: None, weapon: None, zone: None, pos: Vec2::ONE, vel: Vec2::ZERO },
+            Event::Spawned { id: 7, pos: Vec2::new(3000.0, 120.0) },
+            Event::ReloadStarted { id: 7 },
+            Event::Jumped { id: 7 },
+            Event::Landed { id: 7, speed: 612.0 },
+        ];
+        let ServerMsg::Events { tick, events: back } = server_round_trip(&ServerMsg::Events { tick: 77, events }) else { panic!() };
+        assert_eq!((tick, back.len()), (77, 10));
+        assert!(matches!(back[4], Event::Killed { killer: Some(300), weapon: None, zone: Some(HitZone::Head), .. }));
+
+        let players = vec![
+            PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, is_bot: false },
+            PlayerInfo { id: 70000, name: "Bot 2".into(), team: Team::Red, kills: 0, deaths: 999, is_bot: true },
+        ];
+        let ServerMsg::PlayerList(back) = server_round_trip(&ServerMsg::PlayerList(players.clone())) else { panic!() };
+        assert_eq!(back, players);
+
+        let ServerMsg::Welcome { your_id, seed, tick } = server_round_trip(&ServerMsg::Welcome { your_id: 42, seed: u64::MAX - 1, tick: 5 }) else { panic!() };
+        assert_eq!((your_id, seed, tick), (42, u64::MAX - 1, 5));
+        assert!(matches!(server_round_trip(&ServerMsg::Pong { t: 123 }), ServerMsg::Pong { t: 123 }));
+    }
+
+    #[test]
+    fn snapshot_of_32_soldiers_is_small() {
+        let w = busy_world();
+        let mut snap = make_snapshot(&w, 1, 0, w.map.hits.len());
+        let bullets = snap.bullets.len();
+        let with_bullets = encode_server(&ServerMsg::Snapshot(snap.clone())).len();
+        snap.bullets.clear();
+        let size = encode_server(&ServerMsg::Snapshot(snap)).len();
+        println!("32 soldiers: {size} bytes, with {bullets} bullets: {with_bullets} bytes");
+        assert!(size < 1024, "{size} bytes");
+    }
+
+    #[test]
+    fn craters_reach_the_client_once_and_dig_the_same_hole() {
+        let mut server = World::new(7);
+        let open = |q: &&Vec2| server.map.raycast(**q + Vec2::new(0.0, 300.0), **q - Vec2::new(0.0, 1.0)).is_some_and(|h| (h.point.y - q.y).abs() < 0.1);
+        let earth = server.map.platforms.iter().filter(|p| p.material == crate::map::Material::Earth);
+        let top = *earth.flat_map(|p| &p.points[2..]).filter(open).nth(3).unwrap();
+        server.map.hit(&[TerrainHit { pos: top + Vec2::new(0.3, 4.1), radius: 39.0, power: 1000.0 }]);
+        let mut client = World::new(7);
+        for from in [0, 0, 1] {
+            let ServerMsg::Snapshot(snap) = server_round_trip(&ServerMsg::Snapshot(make_snapshot(&server, 1, 0, from))) else { panic!() };
+            apply_snapshot(&mut client, &snap);
+        }
+        assert_eq!(client.map.hits.len(), 1);
+        assert_eq!(client.map.segments.len(), server.map.segments.len());
+        assert!(client.map.segments.iter().zip(&server.map.segments).all(|(a, b)| a.a == b.a && a.b == b.b));
+        assert!(client.map.ground_height(top.x) == server.map.ground_height(top.x));
+        assert!(server.map.raycast(top + Vec2::new(0.0, 50.0), top - Vec2::new(0.0, 80.0)).is_some_and(|h| h.point.y < top.y - 20.0));
+    }
+
+    #[test]
+    fn apply_snapshot_matches_server_world() {
+        let server = busy_world();
+        let you = server.soldiers[3].id;
+        let mut client = World::new(7);
+        client.add_player("stale", false);
+        client.soldier_mut(1).unwrap().pos = Vec2::new(-500.0, 0.0);
+        let gone = client.add_player("gone", false);
+        client.soldier_mut(gone).unwrap().id = 9999;
+
+        let bytes = encode_server(&ServerMsg::Snapshot(make_snapshot(&server, you, 0, 0)));
+        let Ok(ServerMsg::Snapshot(snap)) = decode_server(&bytes) else { panic!() };
+        apply_snapshot(&mut client, &snap);
+
+        assert_eq!(client.tick, server.tick);
+        assert_eq!(client.soldiers.len(), 32);
+        assert!(client.soldier(9999).is_none());
+        for (s, c) in server.soldiers.iter().zip(&client.soldiers) {
+            assert_eq!((s.id, s.team, s.alive, s.weapon.kind), (c.id, c.team, c.alive, c.weapon.kind));
+            assert!(s.pos.distance(c.pos) < 0.1, "{} vs {}", s.pos, c.pos);
+            assert!((s.health - c.health).abs() <= 0.5);
+        }
+        assert_eq!(client.soldier(you).unwrap().money, server.soldier(you).unwrap().money);
+        let ids = |w: &World| w.bullets.iter().map(|b| b.id).collect::<Vec<_>>();
+        assert_eq!(ids(&client), ids(&server));
+    }
+
+    /// Server cost of a full 32-bot game. Run in release with `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn full_game_tick_cost() {
+        use std::time::{Duration, Instant};
+        let mut w = World::new(7);
+        for i in 0..32 {
+            w.add_player(&format!("bot{i}"), true);
+        }
+        let ticks = 60 * crate::TICK_HZ;
+        let names = ["rules", "bots", "movement", "combat", "net"];
+        let mut phase = [Duration::ZERO; 5];
+        let (mut sim_max, mut tick_max, mut net_max) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let (mut bullets_max, mut events, mut bytes) = (0, 0, 0);
+        for _ in 0..ticks {
+            let mut times = [Instant::now(); 6];
+            w.events.clear();
+            // rules::update keeps only 5 bots when nobody is human, so the bots count as humans there.
+            w.soldiers.iter_mut().for_each(|s| s.is_bot = false);
+            crate::rules::update(&mut w);
+            w.soldiers.iter_mut().for_each(|s| s.is_bot = true);
+            times[1] = Instant::now();
+            crate::bots::think(&mut w);
+            times[2] = Instant::now();
+            crate::movement::step(&mut w);
+            times[3] = Instant::now();
+            crate::combat::step(&mut w);
+            w.tick += 1;
+            times[4] = Instant::now();
+
+            let tick = w.tick as u32;
+            let list: Vec<PlayerInfo> = w
+                .soldiers
+                .iter()
+                .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, is_bot: s.is_bot })
+                .collect();
+            bytes += encode_server(&ServerMsg::PlayerList(list)).len();
+            if !w.events.is_empty() {
+                bytes += encode_server(&ServerMsg::Events { tick, events: w.events.clone() }).len();
+            }
+            if tick.is_multiple_of(2) {
+                for s in &w.soldiers {
+                    bytes += encode_server(&ServerMsg::Snapshot(make_snapshot(&w, s.id, tick, 0))).len();
+                }
+            }
+            times[5] = Instant::now();
+
+            for p in 0..5 {
+                phase[p] += times[p + 1] - times[p];
+            }
+            sim_max = sim_max.max(times[4] - times[0]);
+            net_max = net_max.max(times[5] - times[4]);
+            tick_max = tick_max.max(times[5] - times[0]);
+            bullets_max = bullets_max.max(w.bullets.len());
+            events += w.events.len();
+        }
+        assert_eq!(w.soldiers.len(), 32);
+        let us = |d: Duration| d.as_secs_f64() * 1e6;
+        let total: Duration = phase.iter().sum();
+        for (name, d) in names.iter().zip(phase) {
+            println!("{name:>9}: {:7.1} µs avg", us(d) / ticks as f64);
+        }
+        println!("sim avg {:.1} µs, max {:.1} µs", us(total - phase[4]) / ticks as f64, us(sim_max));
+        println!("net avg {:.1} µs, max {:.1} µs, {} bytes/tick", us(phase[4]) / ticks as f64, us(net_max), bytes / ticks as usize);
+        println!("tick avg {:.1} µs, max {:.1} µs", us(total) / ticks as f64, us(tick_max));
+        println!("bullets alive max {bullets_max}, events/tick {:.2}, kills {}", events as f64 / ticks as f64, w.score[0] + w.score[1]);
+    }
+
+    #[test]
+    fn bad_bytes_return_err_without_panic() {
+        let w = busy_world();
+        let valid = [
+            encode_server(&ServerMsg::Snapshot(make_snapshot(&w, 1, 0, 0))),
+            encode_server(&ServerMsg::Events { tick: 1, events: w.events.clone() }),
+            encode_server(&ServerMsg::PlayerList(vec![PlayerInfo { id: 1, name: "x".into(), team: Team::Red, kills: 0, deaths: 0, is_bot: false }])),
+            encode_client(&ClientMsg::Inputs { first_tick: 1, inputs: vec![Input::default(); 3] }),
+            encode_client(&ClientMsg::Join { name: "name".into() }),
+        ];
+        for bytes in &valid {
+            for n in 0..bytes.len() {
+                assert!(decode_server(&bytes[..n]).is_err() || decode_client(&bytes[..n]).is_err());
+            }
+        }
+        for n in 0..valid[0].len() {
+            assert!(decode_server(&valid[0][..n]).is_err());
+        }
+
+        let mut rng = fastrand::Rng::with_seed(99);
+        for _ in 0..5000 {
+            let len = rng.usize(0..300);
+            let junk: Vec<u8> = (0..len).map(|_| rng.u8(..)).collect();
+            let _ = decode_server(&junk);
+            let _ = decode_client(&junk);
+
+            let mut bent = valid[rng.usize(..valid.len())].clone();
+            for _ in 0..rng.usize(1..4) {
+                let i = rng.usize(..bent.len());
+                bent[i] = rng.u8(..);
+            }
+            let _ = decode_server(&bent);
+            let _ = decode_client(&bent);
+        }
+        assert!(decode_server(&[4, 200, 1]).is_err());
+        assert!(decode_server(&[3, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]).is_err());
+        assert!(decode_client(&[1, 3, 0xFF, 0xFE, 0xFD]).is_err());
+    }
+}

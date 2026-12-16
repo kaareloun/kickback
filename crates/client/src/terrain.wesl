@@ -1,0 +1,274 @@
+import bevy_sprite_render::mesh2d::{vertex_output::VertexOutput, view_bindings::view};
+
+@if(TONEMAP_IN_SHADER)
+import bevy_core_pipeline::tonemapping;
+@if(SRGB_OUTPUT)
+import bevy_render::color_operations::linear_to_srgb;
+@if(OKLAB_OUTPUT)
+import bevy_render::color_operations::linear_rgb_to_oklab;
+
+// Must match GRASS_OVERHANG in terrain.rs.
+const GRASS: f32 = 7.0;
+const RIM: vec3<f32> = vec3<f32>(0.95, 0.62, 0.38);
+
+fn hash12(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+fn noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash12(i);
+    let b = hash12(i + vec2<f32>(1.0, 0.0));
+    let c = hash12(i + vec2<f32>(0.0, 1.0));
+    let d = hash12(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm(p: vec2<f32>) -> f32 {
+    var q = p;
+    var sum = 0.0;
+    var amp = 0.5;
+    for (var i = 0; i < 4; i++) {
+        sum += amp * noise(q);
+        q = mat2x2<f32>(1.6, 1.2, -1.2, 1.6) * q + vec2<f32>(17.3, 9.1);
+        amp *= 0.5;
+    }
+    return sum / 0.9375;
+}
+
+// Nearest feature point: (distance, cell hash, offset from the point).
+fn voronoi(p: vec2<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    var best = vec4<f32>(8.0, 0.0, 0.0, 0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let cell = vec2<f32>(f32(x), f32(y));
+            let o = cell + hash22(i + cell) * 0.8 + 0.1 - f;
+            let dist = length(o);
+            if dist < best.x {
+                best = vec4<f32>(dist, hash12(i + cell + 31.7), -o);
+            }
+        }
+    }
+    return best;
+}
+
+fn ground_color(p: vec2<f32>, d: f32) -> vec3<f32> {
+    // Fake relief from a height field, lit by the sky from above.
+    let hp = p * 0.06;
+    let h0 = fbm(hp);
+    let hx = fbm(hp + vec2<f32>(0.35, 0.0));
+    let hy = fbm(hp + vec2<f32>(0.0, 0.35));
+    let n = normalize(vec3<f32>(h0 - hx, h0 - hy, 0.3));
+    let light = clamp(dot(n, normalize(vec3<f32>(-0.35, 0.8, 0.5))), 0.0, 1.0);
+
+    // Strata: tilted, wavy bands, each band with its own shade.
+    let warp = fbm(p * vec2<f32>(0.004, 0.012)) * 70.0;
+    let s = p.y + warp + p.x * 0.035;
+    let band = floor(s / 19.0);
+    let band_shade = hash12(vec2<f32>(band, 3.0));
+    let streaks = noise(p * vec2<f32>(0.02, 0.45));
+    var rock = mix(vec3<f32>(0.022, 0.018, 0.016), vec3<f32>(0.090, 0.060, 0.038), band_shade * band_shade);
+    rock *= 0.75 + 0.5 * streaks;
+    let band_edge = smoothstep(0.0, 1.6, fract(s / 19.0) * 19.0);
+    rock *= 0.45 + 0.55 * band_edge;
+
+    // Soil near the top: granular and warmer.
+    let grain = noise(p * 0.9);
+    var soil = mix(vec3<f32>(0.034, 0.022, 0.014), vec3<f32>(0.070, 0.045, 0.026), h0) * (0.8 + 0.4 * grain);
+    let soil_to_rock = smoothstep(25.0, 110.0, d + (h0 - 0.5) * 90.0);
+    var col = mix(soil, rock, soil_to_rock);
+
+    // Pebbles and stones, denser and larger in the soil.
+    let v = voronoi(p / mix(5.0, 9.0, soil_to_rock));
+    let radius = 0.22 + 0.22 * fract(v.y * 7.13);
+    if v.y < mix(0.3, 0.12, soil_to_rock) && v.x < radius {
+        let stone = mix(vec3<f32>(0.040, 0.036, 0.033), vec3<f32>(0.085, 0.072, 0.060), fract(v.y * 13.7));
+        let shade = 0.7 + 0.6 * clamp(v.w / radius, -1.0, 1.0);
+        col = stone * shade * (1.0 - 0.5 * smoothstep(radius * 0.7, radius, v.x));
+    } else if v.x < radius + 0.12 && v.y < mix(0.3, 0.12, soil_to_rock) {
+        col *= 0.55;
+    }
+
+    // Cracks in patches, mostly in the rock.
+    let crack = abs(noise(p * 0.045 + h0 * 2.5) - 0.5);
+    let crack_mask = smoothstep(0.45, 0.7, noise(p * 0.012 + 5.0)) * (0.3 + 0.7 * soil_to_rock);
+    col *= 1.0 - 0.75 * crack_mask * (1.0 - smoothstep(0.0, 0.03, crack));
+
+    col *= 0.6 + 0.7 * light;
+
+    // Deeper is darker and cooler.
+    let deep = smoothstep(0.0, 380.0, d);
+    col = mix(col, col.bbb * vec3<f32>(0.7, 0.85, 1.15), deep * 0.6) * mix(1.0, 0.3, deep);
+
+    // Grass and moss lip with a ragged lower edge and root streaks.
+    let lip = 7.0 + 3.0 * noise(vec2<f32>(p.x * 0.07, 3.1)) + 2.0 * (noise(p * 0.5) - 0.5)
+        + 5.0 * smoothstep(0.7, 0.95, noise(vec2<f32>(p.x * 0.6, p.y * 0.04)));
+    let moss_mix = noise(p * vec2<f32>(0.08, 0.3));
+    var turf = mix(vec3<f32>(0.022, 0.034, 0.010), vec3<f32>(0.090, 0.068, 0.026), smoothstep(0.3, 0.75, moss_mix));
+    turf *= 0.7 + 0.6 * noise(p * vec2<f32>(1.4, 0.35));
+    turf *= mix(1.0, 0.55, smoothstep(0.0, lip, d));
+    let under_lip = smoothstep(lip, lip + 1.0, d);
+    col = mix(turf, col * mix(0.45, 1.0, smoothstep(lip, lip + 10.0, d)), under_lip);
+
+    // Rim light where the surface meets the sky.
+    col += RIM * 0.06 * (1.0 - smoothstep(0.0, 2.5, d));
+    return col;
+}
+
+fn grass(p: vec2<f32>, d: f32) -> vec3<f32> {
+    // Above the ground line: blades in tufts, or nothing.
+    let lean = (noise(vec2<f32>(p.x * 0.05, 1.0)) - 0.5) * 0.9;
+    let x = p.x + d * lean;
+    let col_id = floor(x / 1.2);
+    let tuft = smoothstep(0.3, 0.8, noise(vec2<f32>(x * 0.06, 7.0)));
+    let blade = GRASS * pow(hash12(vec2<f32>(col_id, 1.0)), 1.6) * (0.25 + 0.75 * tuft);
+    let up = -d;
+    if up > blade {
+        discard;
+    }
+    let dry = hash12(vec2<f32>(col_id, 2.0));
+    var c = mix(vec3<f32>(0.030, 0.040, 0.015), vec3<f32>(0.11, 0.085, 0.035), dry);
+    c *= 0.6 + 0.6 * (up / GRASS);
+    c += RIM * 0.12 * (1.0 - smoothstep(0.0, 1.5, blade - up));
+    return c;
+}
+
+fn platform_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
+    let panel = vec2<f32>(floor(p.x / 52.0), floor((d - 4.0) / 26.0));
+    let local = vec2<f32>(fract(p.x / 52.0) * 52.0, fract((d - 4.0) / 26.0) * 26.0);
+    let kind = hash12(panel + 0.5);
+    let grime = fbm(p * 0.045);
+    let speck = noise(p * 0.9);
+
+    // Concrete slab, some panels swapped for rusted steel plates.
+    var col = vec3<f32>(0.072, 0.068, 0.062) * (0.8 + 0.25 * kind);
+    if kind > 0.72 {
+        let rust = mix(vec3<f32>(0.045, 0.030, 0.022), vec3<f32>(0.11, 0.050, 0.022), smoothstep(0.35, 0.75, grime));
+        col = rust * (0.85 + 0.3 * noise(p * vec2<f32>(0.08, 0.6)));
+        let rivet = length(vec2<f32>(fract(local.x / 13.0) - 0.5, (local.y - 3.0) / 13.0)) * 13.0;
+        if local.y < 6.0 && rivet < 1.1 {
+            col = vec3<f32>(0.10, 0.08, 0.065) * (1.0 + 0.4 * ((p.y - floor(p.y)) - 0.5));
+        }
+    } else {
+        col *= 0.75 + 0.35 * grime + 0.15 * (speck - 0.5);
+        let pit = voronoi(p * 0.4);
+        if pit.y < 0.25 && pit.x < 0.18 {
+            col *= 0.45;
+        }
+    }
+
+    // Rust and water streaks running down from each seam.
+    let drip = smoothstep(0.55, 0.85, noise(vec2<f32>(p.x * 0.4, d * 0.025)));
+    col = mix(col, vec3<f32>(0.075, 0.035, 0.016), drip * (1.0 - smoothstep(0.0, 22.0, local.y)) * 0.7);
+
+    // Seams: dark groove with a lit lip below it.
+    let seam = min(min(local.x, 52.0 - local.x), local.y);
+    col *= mix(0.35, 1.0, smoothstep(0.4, 1.4, seam));
+    col *= 1.0 + 0.25 * (1.0 - smoothstep(1.2, 2.6, local.y)) * step(1.2, local.y);
+
+    // Grime gathers lower down.
+    col *= mix(1.0, 0.55, smoothstep(10.0, 120.0, d) * (0.6 + 0.4 * grime));
+
+    // Steel cap on top with a sky-lit edge.
+    if d < 4.0 {
+        col = vec3<f32>(0.040, 0.042, 0.046) * (0.85 + 0.3 * noise(p * vec2<f32>(0.2, 2.0)));
+        col *= 1.0 - 0.5 * smoothstep(2.8, 4.0, d);
+        col += RIM * 0.10 * (1.0 - smoothstep(0.0, 1.4, d));
+    }
+
+    // Ambient occlusion along the sides and bottom, not the sky-lit top.
+    let top_nearest = 1.0 - smoothstep(0.0, 1.5, d - e);
+    let ao = mix(0.35 + 0.65 * smoothstep(0.0, 12.0, e), 1.0, top_nearest);
+    return col * ao;
+}
+
+fn interior_color(p: vec2<f32>, d: f32) -> vec3<f32> {
+    // Plaster over brick. Where the plaster fell off, bricks show.
+    let plaster = vec3<f32>(0.050, 0.046, 0.041) * (0.75 + 0.45 * fbm(p * 0.02));
+    let row = floor(p.y / 12.0);
+    let bx = fract((p.x + row * 13.0) / 26.0) * 26.0;
+    let by = fract(p.y / 12.0) * 12.0;
+    var brick = vec3<f32>(0.060, 0.030, 0.020) * (0.7 + 0.5 * hash12(vec2<f32>(floor((p.x + row * 13.0) / 26.0), row)));
+    brick *= mix(0.4, 1.0, smoothstep(0.5, 1.5, min(min(bx, 26.0 - bx), by)));
+    let peel = smoothstep(0.58, 0.62, fbm(p * 0.012 + 3.1));
+    var col = mix(plaster, brick, peel);
+    // Soot climbs from the floor, ceilings are dark.
+    col *= mix(0.6, 1.0, smoothstep(0.0, 60.0, d)) * mix(1.0, 0.5, smoothstep(150.0, 380.0, d));
+    return col * 0.8;
+}
+
+fn tunnel_color(p: vec2<f32>, d: f32) -> vec3<f32> {
+    var col = ground_color(p, 160.0 + d) * 0.5;
+    // Timber props every few metres with a beam on top.
+    let x = fract(p.x / 170.0) * 170.0;
+    let wood = vec3<f32>(0.055, 0.035, 0.020) * (0.7 + 0.4 * noise(vec2<f32>(p.x * 0.6, p.y * 0.04)));
+    if x < 14.0 || d > 104.0 {
+        col = wood * mix(0.6, 1.0, smoothstep(0.0, 3.0, min(x, 14.0 - x)));
+    }
+    return col;
+}
+
+fn wood_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
+    let plank = fract(p.y / 9.0) * 9.0;
+    var col = vec3<f32>(0.13, 0.082, 0.045) * (0.7 + 0.35 * noise(vec2<f32>(p.x * 0.05, floor(p.y / 9.0) * 7.0)));
+    col *= mix(0.45, 1.0, smoothstep(0.3, 1.2, min(plank, 9.0 - plank)));
+    // Dark frame round the edge.
+    if e < 4.0 {
+        col = vec3<f32>(0.07, 0.045, 0.026) * (0.8 + 0.3 * noise(p * 0.3));
+    }
+    col *= mix(1.0, 0.6, smoothstep(0.0, 60.0, d));
+    col += RIM * 0.06 * (1.0 - smoothstep(0.0, 1.5, d));
+    return col;
+}
+
+@fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let p = in.world_position.xy;
+    let d = in.uv.x;
+    var rgb: vec3<f32>;
+    if in.uv.y < -3500.0 {
+        // Medkit box, 28 x 20: olive case with a white cross.
+        let q = vec2<f32>(in.uv.x, in.uv.y + 4000.0);
+        let c = abs(q - vec2<f32>(14.0, 10.0));
+        rgb = vec3<f32>(0.07, 0.08, 0.05);
+        if (c.x < 2.5 && c.y < 7.0) || (c.x < 7.0 && c.y < 2.5) {
+            rgb = vec3<f32>(0.8, 0.8, 0.75);
+        }
+        rgb *= 0.8 + 0.3 * noise(p * 0.5);
+    } else if in.uv.y < -2.5 {
+        rgb = tunnel_color(p, d);
+    } else if in.uv.y < -1.5 {
+        rgb = interior_color(p, d);
+    } else if in.uv.y >= 10000.0 {
+        rgb = wood_color(p, d, in.uv.y - 10000.0);
+    } else if in.uv.y < 0.0 {
+        if d < 0.0 {
+            rgb = grass(p, d);
+        } else {
+            rgb = ground_color(p, d);
+        }
+    } else {
+        rgb = platform_color(p, d, in.uv.y);
+    }
+    var color = vec4<f32>(rgb, 1.0);
+
+@if(TONEMAP_IN_SHADER)
+    color = tonemapping::tone_mapping(color, view.color_grading);
+@if(SRGB_OUTPUT)
+    color = vec4(linear_to_srgb(color.rgb), color.a);
+@if(OKLAB_OUTPUT)
+    color = vec4(linear_rgb_to_oklab(color.rgb), color.a);
+    return color;
+}

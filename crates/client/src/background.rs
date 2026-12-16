@@ -1,0 +1,482 @@
+use std::f32::consts::FRAC_PI_2;
+
+use bevy::asset::{RenderAssetUsages, embedded_asset};
+use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
+use bevy::shader::ShaderRef;
+use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
+use bevy::transform::TransformSystems;
+
+use crate::{Sim, z};
+
+/// Camera height at which the layers sit where they were generated. Must match background.wesl.
+const CAM_REF_Y: f32 = 200.0;
+const BOTTOM: f32 = -20000.0;
+const SKY: f32 = 0.0;
+const LAYER: f32 = 1.0;
+const FIRE: f32 = 2.0;
+
+pub struct BackgroundPlugin;
+
+impl Plugin for BackgroundPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "background.wesl");
+        app.add_plugins(Material2dPlugin::<Backdrop>::default())
+            .add_systems(Startup, spawn)
+            .add_systems(PostUpdate, follow_camera.before(TransformSystems::Propagate));
+    }
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct Backdrop {
+    #[uniform(0)]
+    color: LinearRgba,
+    /// Kind (sky, layer, fire), parallax, haze, fire seed or layer ground height.
+    #[uniform(0)]
+    params: Vec4,
+}
+
+impl Material2d for Backdrop {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://kickback/background.wesl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode2d {
+        if self.params.x == FIRE { AlphaMode2d::Blend } else { AlphaMode2d::Opaque }
+    }
+}
+
+/// 0 moves with the camera, 1 is fixed to the world.
+#[derive(Component)]
+struct Parallax(f32);
+
+fn follow_camera(cameras: Query<&Transform, (With<Camera2d>, Without<Parallax>)>, mut layers: Query<(&Parallax, &mut Transform)>) {
+    let Some(cam) = cameras.iter().next() else { return };
+    let cam = cam.translation.truncate() - Vec2::new(0.0, CAM_REF_Y);
+    for (parallax, mut transform) in &mut layers {
+        let offset = cam * (1.0 - parallax.0);
+        transform.translation.x = offset.x;
+        transform.translation.y = offset.y;
+    }
+}
+
+fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<Backdrop>>) {
+    let map_width = sim.0.map.width;
+    let mut rng = fastrand::Rng::with_seed(sim.0.map.seed ^ 0x6261_636b);
+
+    commands.spawn((
+        Parallax(0.0),
+        Mesh2d(meshes.add(Rectangle::new(40000.0, 40000.0))),
+        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(SKY, 0.0, 0.0, 0.0) })),
+        Transform::from_xyz(0.0, 0.0, z::SKY),
+    ));
+
+    let layers: [(f32, f32, [f32; 3], f32); 4] = [
+        (0.08, 0.55, [0.05, 0.035, 0.04], 260.0),
+        (0.22, 0.36, [0.02, 0.016, 0.02], 200.0),
+        (0.42, 0.2, [0.012, 0.01, 0.012], 180.0),
+        (0.62, 0.1, [0.009, 0.008, 0.008], 150.0),
+    ];
+    for (i, (parallax, haze, color, ground)) in layers.into_iter().enumerate() {
+        let x0 = -2500.0;
+        let x1 = parallax * map_width + 2500.0;
+        let mut shape = Shape::default();
+        let mut fires = Vec::new();
+        match i {
+            0 => mountains(&mut shape, &mut rng, x0, x1),
+            1 => city(&mut shape, &mut fires, &mut rng, x0, x1),
+            2 => hills(&mut shape, &mut fires, &mut rng, x0, x1),
+            _ => near(&mut shape, &mut rng, x0, x1),
+        }
+        let z = z::PARALLAX + i as f32 * 2.0;
+        commands
+            .spawn((
+                Parallax(parallax),
+                Mesh2d(meshes.add(shape.into_mesh())),
+                MeshMaterial2d(materials.add(Backdrop {
+                    color: LinearRgba::rgb(color[0], color[1], color[2]),
+                    params: Vec4::new(LAYER, parallax, haze, ground),
+                })),
+                Transform::from_xyz(0.0, 0.0, z),
+            ))
+            .with_children(|layer| {
+                for (pos, size) in fires {
+                    layer.spawn((
+                        Mesh2d(meshes.add(Rectangle::from_size(size))),
+                        MeshMaterial2d(materials.add(Backdrop {
+                            color: LinearRgba::BLACK,
+                            params: Vec4::new(FIRE, 0.0, 0.0, rng.f32() * 100.0),
+                        })),
+                        // Behind its own layer, so roofs and hills hide the base of the flames.
+                        Transform::from_xyz(pos.x, pos.y + size.y * 0.45, -1.0),
+                    ));
+                }
+            });
+    }
+}
+
+/// Smooth 1D value noise in 0..1.
+fn noise(table: &[f32], x: f32) -> f32 {
+    let i = x.floor();
+    let f = x - i;
+    let n = table.len() as i64;
+    let a = table[(i as i64).rem_euclid(n) as usize];
+    let b = table[(i as i64 + 1).rem_euclid(n) as usize];
+    a + (b - a) * f * f * (3.0 - 2.0 * f)
+}
+
+fn fbm(table: &[f32], x: f32, octaves: u32) -> f32 {
+    let (mut v, mut a, mut x) = (0.0, 0.5, x);
+    for _ in 0..octaves {
+        v += a * noise(table, x);
+        x = x * 2.03 + 11.7;
+        a *= 0.5;
+    }
+    v / (1.0 - 0.5f32.powi(octaves as i32))
+}
+
+fn table(rng: &mut fastrand::Rng) -> Vec<f32> {
+    (0..512).map(|_| rng.f32()).collect()
+}
+
+fn mountains(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
+    let t = table(rng);
+    let height = |x: f32| {
+        let ridge = 1.0 - (2.0 * fbm(&t, x / 700.0, 5) - 1.0).abs();
+        250.0 + 90.0 * fbm(&t, x / 2200.0 + 40.0, 2) + 170.0 * ridge * ridge
+    };
+    let pts: Vec<Vec2> = (0..=((x1 - x0) / 10.0) as i32).map(|i| x0 + i as f32 * 10.0).map(|x| Vec2::new(x, height(x))).collect();
+    shape.profile(&pts, BOTTOM);
+}
+
+fn city(shape: &mut Shape, fires: &mut Vec<(Vec2, Vec2)>, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
+    let t = table(rng);
+    let ground = |x: f32| 195.0 + 18.0 * fbm(&t, x / 300.0, 3);
+    let pts: Vec<Vec2> = (0..=((x1 - x0) / 20.0) as i32).map(|i| x0 + i as f32 * 20.0).map(|x| Vec2::new(x, ground(x))).collect();
+    shape.profile(&pts, BOTTOM);
+
+    let mut fire_spots = Vec::new();
+    let mut x = x0;
+    while x < x1 {
+        let base = ground(x) - 30.0;
+        let r = rng.f32();
+        if r < 0.42 {
+            // Block, sometimes with a broken corner and roof boxes.
+            let w = 50.0 + rng.f32() * 110.0;
+            let h = 60.0 + rng.f32() * 150.0;
+            let top = base + 30.0 + h;
+            let mut tops = vec![Vec2::new(x, top), Vec2::new(x + w, top)];
+            if rng.bool() {
+                let cut = w * (0.3 + rng.f32() * 0.4);
+                let drop = 20.0 + rng.f32() * h * 0.5;
+                tops = jagged(rng, x, x + w - cut, top, 6.0);
+                tops.extend(jagged(rng, x + w - cut, x + w, top - drop, 14.0));
+            }
+            shape.profile(&tops, base);
+            if rng.f32() < 0.4 {
+                let bw = w * (0.15 + rng.f32() * 0.2);
+                let bx = x + rng.f32() * (w - bw);
+                shape.rect(bx, top - 2.0, bx + bw, top + 8.0 + rng.f32() * 14.0);
+            }
+            if rng.f32() < 0.25 {
+                let ax = x + w * rng.f32();
+                shape.line(Vec2::new(ax, top), Vec2::new(ax + rng.f32() * 6.0 - 3.0, top + 30.0 + rng.f32() * 40.0), 1.8);
+            }
+            x += w;
+        } else if r < 0.58 {
+            // Broken tower with exposed beams.
+            let w = 40.0 + rng.f32() * 45.0;
+            let top = base + 30.0 + 200.0 + rng.f32() * 130.0;
+            let tops = jagged(rng, x, x + w, top, 55.0);
+            shape.profile(&tops, base);
+            for _ in 0..2 + rng.usize(..3) {
+                let bx = x + rng.f32() * w;
+                let a = FRAC_PI_2 + (rng.f32() - 0.5) * 1.1;
+                let len = 15.0 + rng.f32() * 40.0;
+                let from = Vec2::new(bx, top - 40.0);
+                shape.line(from, from + Vec2::from_angle(a) * len, 2.2);
+            }
+            x += w;
+        } else if r < 0.75 {
+            // Factory with a sawtooth roof and chimneys.
+            let w = 120.0 + rng.f32() * 120.0;
+            let top = base + 30.0 + 50.0 + rng.f32() * 50.0;
+            let teeth = 3 + rng.usize(..4);
+            let tw = w / teeth as f32;
+            let mut tops = Vec::new();
+            for k in 0..teeth {
+                let tx = x + k as f32 * tw;
+                tops.extend([Vec2::new(tx, top), Vec2::new(tx + tw * 0.75, top + 22.0), Vec2::new(tx + tw * 0.75, top)]);
+            }
+            tops.push(Vec2::new(x + w, top));
+            shape.profile(&tops, base);
+            for _ in 0..1 + rng.usize(..3) {
+                let cx = x + 15.0 + rng.f32() * (w - 30.0);
+                let cw = 9.0 + rng.f32() * 9.0;
+                let ch = 140.0 + rng.f32() * 200.0;
+                let lean = (rng.f32() - 0.5) * 6.0;
+                shape.quad(
+                    Vec2::new(cx - cw, top),
+                    Vec2::new(cx + cw, top),
+                    Vec2::new(cx + cw * 0.7 + lean, top + ch),
+                    Vec2::new(cx - cw * 0.7 + lean, top + ch),
+                );
+                shape.rect(cx - cw * 0.85 + lean, top + ch - 8.0, cx + cw * 0.85 + lean, top + ch - 3.0);
+            }
+            x += w;
+        } else if r < 0.8 {
+            crane(shape, rng, x + 20.0, base + 30.0);
+            x += 40.0;
+        } else {
+            // Rubble gap. Some of them burn.
+            let w = 50.0 + rng.f32() * 110.0;
+            let h = 10.0 + rng.f32() * 30.0;
+            let pts: Vec<Vec2> = (0..=8)
+                .map(|k| {
+                    let f = k as f32 / 8.0;
+                    Vec2::new(x + f * w, base + 30.0 + h * (f * std::f32::consts::PI).sin() * (0.6 + rng.f32() * 0.4))
+                })
+                .collect();
+            shape.profile(&pts, base);
+            fire_spots.push(Vec2::new(x + w * 0.5, base + 30.0 + h * 0.6));
+            x += w;
+        }
+        x += if rng.f32() < 0.25 { 20.0 + rng.f32() * 80.0 } else { rng.f32() * 12.0 };
+    }
+
+    // Only spots the camera can see: the layer scrolls over about parallax * map width.
+    fire_spots.retain(|p| p.x > -500.0 && p.x < 1900.0);
+    rng.shuffle(&mut fire_spots);
+    for spot in fire_spots.into_iter().take(3) {
+        let s = 0.8 + rng.f32() * 0.5;
+        fires.push((spot, Vec2::new(380.0, 640.0) * s));
+    }
+}
+
+fn crane(shape: &mut Shape, rng: &mut fastrand::Rng, x: f32, base: f32) {
+    let h = 230.0 + rng.f32() * 90.0;
+    let w = 12.0;
+    let (l, r) = (x - w / 2.0, x + w / 2.0);
+    shape.line(Vec2::new(l, base), Vec2::new(l, base + h), 2.0);
+    shape.line(Vec2::new(r, base), Vec2::new(r, base + h), 2.0);
+    let mut y = base;
+    while y < base + h - 14.0 {
+        shape.line(Vec2::new(l, y), Vec2::new(r, y + 14.0), 1.3);
+        y += 14.0;
+    }
+    let top = Vec2::new(x, base + h);
+    let dir = if rng.bool() { 1.0 } else { -1.0 };
+    let len = 140.0 + rng.f32() * 90.0;
+    // Some jibs hang broken.
+    let droop = if rng.f32() < 0.4 { -0.5 - rng.f32() * 0.5 } else { 0.0 };
+    let tip = top + Vec2::new(dir * len, droop * len);
+    shape.line(top, tip, 3.0);
+    shape.line(top + Vec2::new(0.0, 4.0), tip + Vec2::new(0.0, 2.0), 1.4);
+    shape.line(top, top - Vec2::new(dir * 45.0, 0.0), 3.0);
+    shape.rect(top.x - dir * 45.0 - 8.0, top.y - 12.0, top.x - dir * 45.0 + 8.0, top.y);
+    shape.line(top + Vec2::new(0.0, 30.0), tip, 1.0);
+    shape.line(top + Vec2::new(0.0, 30.0), top - Vec2::new(dir * 45.0, 0.0), 1.0);
+    shape.line(top, top + Vec2::new(0.0, 30.0), 2.0);
+    shape.line(tip, tip - Vec2::new(0.0, 40.0 + rng.f32() * 60.0), 0.9);
+}
+
+fn jagged(rng: &mut fastrand::Rng, x0: f32, x1: f32, top: f32, depth: f32) -> Vec<Vec2> {
+    let n = 3 + ((x1 - x0) / 9.0) as usize;
+    (0..=n)
+        .map(|k| Vec2::new(x0 + (x1 - x0) * k as f32 / n as f32, top - rng.f32() * depth))
+        .collect()
+}
+
+fn hills(shape: &mut Shape, fires: &mut Vec<(Vec2, Vec2)>, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
+    let t = table(rng);
+    let height = |x: f32| 170.0 + 90.0 * fbm(&t, x / 650.0, 4);
+    let pts: Vec<Vec2> = (0..=((x1 - x0) / 12.0) as i32).map(|i| x0 + i as f32 * 12.0).map(|x| Vec2::new(x, height(x))).collect();
+    shape.profile(&pts, BOTTOM);
+
+    let mut x = x0 + rng.f32() * 100.0;
+    while x < x1 {
+        let n = 1 + rng.usize(..3);
+        for _ in 0..n {
+            let tx = x + rng.f32() * 60.0;
+            let base = Vec2::new(tx, height(tx) - 4.0);
+            let len = 30.0 + rng.f32() * 35.0;
+            let angle = FRAC_PI_2 + (rng.f32() - 0.5) * 0.25;
+            tree(shape, rng, base, angle, len, 3.0 + len * 0.05, 4);
+        }
+        x += 120.0 + rng.f32() * 420.0;
+    }
+
+    let mut prev: Option<[Vec2; 2]> = None;
+    let mut x = x0 + rng.f32() * 300.0;
+    while x < x1 {
+        let base = Vec2::new(x, height(x) - 6.0);
+        let tips = pylon(shape, rng, base);
+        if let (Some(a), Some(b)) = (prev, tips) {
+            for k in 0..2 {
+                wire(shape, a[k], b[k], 18.0 + rng.f32() * 18.0);
+            }
+        }
+        prev = tips;
+        x += 600.0 + rng.f32() * 350.0;
+    }
+
+    for _ in 0..2 {
+        let fx = 200.0 + rng.f32() * 2200.0;
+        let s = 1.0 + rng.f32() * 0.3;
+        fires.push((Vec2::new(fx, height(fx) - 2.0), Vec2::new(420.0, 720.0) * s));
+    }
+}
+
+fn tree(shape: &mut Shape, rng: &mut fastrand::Rng, from: Vec2, angle: f32, len: f32, width: f32, depth: u32) {
+    let to = from + Vec2::from_angle(angle) * len;
+    shape.taper(from, to, width, width * 0.65);
+    if depth == 0 {
+        return;
+    }
+    for _ in 0..1 + rng.usize(..3) {
+        let a = angle + (rng.f32() - 0.5) * 1.5;
+        // Bend branches back up a little, like real dead trees.
+        let a = a + (FRAC_PI_2 - a) * 0.2;
+        let len = len * (0.55 + rng.f32() * 0.25);
+        tree(shape, rng, to, a, len, width * 0.62, depth - 1);
+    }
+}
+
+/// A lattice power pylon. Returns its two wire tips, or none when it is broken.
+fn pylon(shape: &mut Shape, rng: &mut fastrand::Rng, base: Vec2) -> Option<[Vec2; 2]> {
+    let h = 150.0 + rng.f32() * 50.0;
+    let broken = rng.f32() < 0.3;
+    let tilt = if broken { (rng.f32() - 0.5) * 0.5 } else { 0.0 };
+    let up = Vec2::from_angle(FRAC_PI_2 + tilt);
+    let side = Vec2::new(up.y, -up.x);
+    let at = |f: f32, s: f32| base + up * (h * f) + side * (s * (18.0 * (1.0 - f) + 4.0));
+    let top_f = if broken { 0.5 + rng.f32() * 0.25 } else { 1.0 };
+    shape.line(at(0.0, -1.0), at(top_f, -1.0), 2.2);
+    shape.line(at(0.0, 1.0), at(top_f, 1.0), 2.2);
+    let mut f = 0.0;
+    while f + 0.12 <= top_f {
+        shape.line(at(f, -1.0), at(f + 0.12, 1.0), 1.0);
+        shape.line(at(f, 1.0), at(f + 0.12, -1.0), 1.0);
+        f += 0.12;
+    }
+    if broken {
+        return None;
+    }
+    let arms = [(0.78, 30.0), (0.93, 22.0)];
+    let mut tips = [Vec2::ZERO; 2];
+    for (k, (f, half)) in arms.into_iter().enumerate() {
+        let c = at(f, 0.0);
+        shape.line(c - side * half, c + side * half, 2.0);
+        shape.line(c - side * half, at(f + 0.05, 0.0), 1.0);
+        shape.line(c + side * half, at(f + 0.05, 0.0), 1.0);
+        tips[k] = c + side * half - up * 4.0;
+    }
+    shape.line(at(1.0, 0.0), at(1.08, 0.0), 1.5);
+    Some(tips)
+}
+
+fn wire(shape: &mut Shape, a: Vec2, b: Vec2, sag: f32) {
+    let n = 24;
+    let point = |k: usize| {
+        let f = k as f32 / n as f32;
+        a.lerp(b, f) - Vec2::new(0.0, sag * 4.0 * f * (1.0 - f))
+    };
+    for k in 0..n {
+        shape.line(point(k), point(k + 1), 0.9);
+    }
+}
+
+fn near(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
+    let t = table(rng);
+    let height = |x: f32| 150.0 + 75.0 * fbm(&t, x / 420.0, 4);
+    let pts: Vec<Vec2> = (0..=((x1 - x0) / 10.0) as i32).map(|i| x0 + i as f32 * 10.0).map(|x| Vec2::new(x, height(x))).collect();
+    shape.profile(&pts, BOTTOM);
+
+    let mut x = x0;
+    while x < x1 {
+        let r = rng.f32();
+        if r < 0.4 {
+            // Broken fence run with sagging barbed wire.
+            let posts = 3 + rng.usize(..6);
+            let mut last: Option<Vec2> = None;
+            for _ in 0..posts {
+                let lean = (rng.f32() - 0.5) * 0.35;
+                let h = 22.0 + rng.f32() * 14.0;
+                let base = Vec2::new(x, height(x) - 6.0);
+                let top = base + Vec2::from_angle(FRAC_PI_2 + lean) * h;
+                shape.taper(base, top, 3.2, 2.4);
+                if let Some(prev) = last
+                    && rng.f32() < 0.8
+                {
+                    wire(shape, prev, top, 3.0 + rng.f32() * 6.0);
+                    wire(shape, prev - Vec2::new(0.0, 10.0), top - Vec2::new(0.0, 10.0), 2.0 + rng.f32() * 5.0);
+                }
+                last = Some(top);
+                x += 28.0 + rng.f32() * 14.0;
+            }
+        } else if r < 0.6 {
+            // Steel tank trap: three crossed beams.
+            let s = 12.0 + rng.f32() * 6.0;
+            let c = Vec2::new(x, height(x) + s * 0.6);
+            shape.line(c - Vec2::new(s, s), c + Vec2::new(s, s), 3.0);
+            shape.line(c - Vec2::new(-s, s), c + Vec2::new(-s, s), 3.0);
+            shape.line(c - Vec2::new(0.0, s * 1.1), c + Vec2::new(s * 0.2, s * 1.1), 3.0);
+        } else if r < 0.75 {
+            // Leaning telegraph pole.
+            let base = Vec2::new(x, height(x) - 8.0);
+            let up = Vec2::from_angle(FRAC_PI_2 + (rng.f32() - 0.5) * 0.3);
+            let h = 90.0 + rng.f32() * 40.0;
+            shape.taper(base, base + up * h, 5.0, 3.5);
+            let side = Vec2::new(up.y, -up.x);
+            let arm = base + up * (h - 10.0);
+            shape.line(arm - side * 16.0, arm + side * 16.0, 2.5);
+        } else {
+            // Dead stump with a couple of snapped branches.
+            let base = Vec2::new(x, height(x) - 4.0);
+            let (angle, len) = (FRAC_PI_2 + (rng.f32() - 0.5) * 0.3, 18.0 + rng.f32() * 16.0);
+            tree(shape, rng, base, angle, len, 6.0, 2);
+        }
+        x += 80.0 + rng.f32() * 260.0;
+    }
+}
+
+#[derive(Default)]
+struct Shape {
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+}
+
+impl Shape {
+    fn quad(&mut self, a: Vec2, b: Vec2, c: Vec2, d: Vec2) {
+        let i = self.positions.len() as u32;
+        self.positions.extend([a, b, c, d].map(|p| [p.x, p.y, 0.0]));
+        self.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+    }
+
+    fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.quad(Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1));
+    }
+
+    fn taper(&mut self, a: Vec2, b: Vec2, wa: f32, wb: f32) {
+        let n = (b - a).normalize_or_zero().perp() * 0.5;
+        self.quad(a - n * wa, a + n * wa, b + n * wb, b - n * wb);
+    }
+
+    fn line(&mut self, a: Vec2, b: Vec2, width: f32) {
+        self.taper(a, b, width, width);
+    }
+
+    /// Fills from a top outline down to `bottom`.
+    fn profile(&mut self, top: &[Vec2], bottom: f32) {
+        for w in top.windows(2) {
+            self.quad(Vec2::new(w[0].x, bottom), Vec2::new(w[1].x, bottom), w[1], w[0]);
+        }
+    }
+
+    fn into_mesh(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+            .with_inserted_indices(Indices::U32(self.indices))
+    }
+}

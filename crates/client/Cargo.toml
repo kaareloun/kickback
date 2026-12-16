@@ -1,0 +1,43 @@
+[package]
+name = "kickback"
+edition.workspace = true
+version.workspace = true
+
+# Every look/sound module is a feature, so a module that does not compile can be left out of a build.
+[features]
+default = ["atmosphere", "audio", "background", "blood", "fx", "hud", "lighting", "menu", "music", "post", "ragdoll", "scoreboard", "shop_ui", "soldier_view", "terrain"]
+atmosphere = []
+audio = []
+background = []
+blood = []
+fx = []
+hud = []
+lighting = []
+menu = []
+music = []
+post = []
+ragdoll = ["soldier_view"]
+scoreboard = []
+shop_ui = []
+soldier_view = []
+terrain = []
+
+[dependencies]
+kickback-sim = { path = "../sim" }
+glam.workspace = true
+fastrand.workspace = true
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "audio", "wav", "tonemapping_luts", "zstd_rust"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Seeds fastrand from crypto.getRandomValues. Without it every web match gets the same seed.
+fastrand = { workspace = true, features = ["js"] }
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+web-sys = { version = "0.3.107", features = ["BinaryType", "CloseEvent", "Location", "MessageEvent", "UrlSearchParams", "WebSocket", "Window"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "macros"] }
+# rustls with ring only: tokio-tungstenite's TLS needs one crypto backend, and ring builds on every desktop target.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "connect", "rustls-tls-webpki-roots"] }

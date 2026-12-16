@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kickback</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #0d0f14; }
+    canvas { display: block; width: 100vw !important; height: 100vh !important; outline: none; touch-action: none; }
+    #loading { position: fixed; inset: 0; display: grid; place-items: center; color: #8a90a0; font: 16px system-ui, sans-serif; }
+  </style>
+</head>
+<body>
+  <div id="loading">Loading...</div>
+  <script type="module">
+    // Browsers start audio suspended until a user gesture. Resume every context on the first input.
+    const contexts = [];
+    const Audio = window.AudioContext;
+    window.AudioContext = new Proxy(Audio, { construct(target, args) { const c = new target(...args); contexts.push(c); return c; } });
+    const resume = () => contexts.forEach((c) => c.state === "suspended" && c.resume());
+    for (const ev of ["pointerdown", "keydown", "touchstart"]) addEventListener(ev, resume, true);
+
+    addEventListener("contextmenu", (e) => e.preventDefault());
+    new MutationObserver((_, observer) => {
+      const canvas = document.querySelector("canvas");
+      if (!canvas) return;
+      observer.disconnect();
+      document.getElementById("loading").remove();
+      canvas.tabIndex = 0;
+      canvas.focus();
+      canvas.addEventListener("pointerdown", () => canvas.focus());
+    }).observe(document.body, { childList: true });
+
+    import init from "./kickback.js";
+    init().catch((e) => {
+      if (!String(e).includes("Using exceptions for control flow")) {
+        document.getElementById("loading")?.replaceChildren("Failed to start: " + e);
+        throw e;
+      }
+    });
+  </script>
+</body>
+</html>
