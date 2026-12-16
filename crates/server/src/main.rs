@@ -24,6 +24,8 @@ const STATUS_EVERY: Duration = Duration::from_secs(30);
 const LANDING: &[(&str, &str, &[u8])] = &[
     ("/", "text/html; charset=utf-8", include_bytes!("landing/index.html")),
     ("/style.css", "text/css", include_bytes!("landing/style.css")),
+    ("/favicon.svg", "image/svg+xml", include_bytes!("landing/favicon.svg")),
+    ("/og.jpg", "image/jpeg", include_bytes!("landing/og.jpg")),
     ("/shot.jpg", "image/jpeg", include_bytes!("landing/shot.jpg")),
     ("/craters.jpg", "image/jpeg", include_bytes!("landing/craters.jpg")),
     ("/loadout.jpg", "image/jpeg", include_bytes!("landing/loadout.jpg")),
