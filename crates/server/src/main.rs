@@ -19,8 +19,19 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRE_RELEASE: Duration = Duration::from_millis(100);
 const STATUS_EVERY: Duration = Duration::from_secs(30);
 /// Inputs waiting for their tick. More than this adds lag, so the oldest are dropped.
-const LANDING_HTML: &str = include_str!("landing.html");
-const LANDING_SHOT: &[u8] = include_bytes!("shot.jpg");
+/// The landing page. style.css is built from input.css and the classes in index.html with the Tailwind CLI:
+/// `tailwindcss -i input.css -o style.css --minify`.
+const LANDING: &[(&str, &str, &[u8])] = &[
+    ("/", "text/html; charset=utf-8", include_bytes!("landing/index.html")),
+    ("/style.css", "text/css", include_bytes!("landing/style.css")),
+    ("/shot.jpg", "image/jpeg", include_bytes!("landing/shot.jpg")),
+    ("/craters.jpg", "image/jpeg", include_bytes!("landing/craters.jpg")),
+    ("/loadout.jpg", "image/jpeg", include_bytes!("landing/loadout.jpg")),
+    ("/geist-400.woff2", "font/woff2", include_bytes!("landing/geist-400.woff2")),
+    ("/geist-600.woff2", "font/woff2", include_bytes!("landing/geist-600.woff2")),
+    ("/geist-700.woff2", "font/woff2", include_bytes!("landing/geist-700.woff2")),
+    ("/geist-mono-400.woff2", "font/woff2", include_bytes!("landing/geist-mono-400.woff2")),
+];
 const MAX_QUEUED_INPUTS: usize = 6;
 /// More queued inputs than this means the client is ahead of the server clock.
 const CATCH_UP_QUEUE: usize = 2;
@@ -146,10 +157,10 @@ async fn serve_page(stream: &mut TcpStream) {
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).await.unwrap_or(0);
     let path = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or("/").to_string();
-    let (status, kind, body): (&str, &str, &[u8]) = match path.as_str() {
-        "/" => ("200 OK", "text/html; charset=utf-8", LANDING_HTML.as_bytes()),
-        "/shot.jpg" => ("200 OK", "image/jpeg", LANDING_SHOT),
-        _ => ("404 Not Found", "text/plain", b"not found"),
+    let path = path.split('?').next().unwrap_or("/");
+    let (status, kind, body) = match LANDING.iter().find(|(p, ..)| *p == path) {
+        Some(&(_, kind, body)) => ("200 OK", kind, body),
+        None => ("404 Not Found", "text/plain", &b"not found"[..]),
     };
     let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: max-age=300\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes()).await;

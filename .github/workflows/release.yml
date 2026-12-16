@@ -1,0 +1,97 @@
+name: Release
+
+# A tag like v0.1.0 builds the game for Linux, Windows and macOS and puts the archives on its GitHub release.
+# The landing page links to releases/latest/download/<file>, so the file names must not change.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # Debian 12 keeps glibc old enough for most desktop Linux systems.
+    container: debian:bookworm
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p kickback
+      - run: |
+          mkdir -p dist/kickback
+          cp target/release/kickback dist/kickback/
+          tar -C dist -czf dist/kickback-linux-x86_64.tar.gz kickback
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/kickback-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p kickback
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/kickback.exe -DestinationPath dist/kickback-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/kickback-windows-x86_64.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          cargo build --release --locked -p kickback --target aarch64-apple-darwin
+          cargo build --release --locked -p kickback --target x86_64-apple-darwin
+      # One app for Apple silicon and Intel Macs. Ad-hoc signed, so macOS asks once instead of calling it damaged.
+      - run: |
+          app=dist/Kickback.app/Contents
+          mkdir -p "$app/MacOS"
+          lipo -create -output "$app/MacOS/kickback" \
+            target/aarch64-apple-darwin/release/kickback target/x86_64-apple-darwin/release/kickback
+          cat > "$app/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Kickback</string>
+            <key>CFBundleIdentifier</key><string>dev.kaarel.kickback</string>
+            <key>CFBundleExecutable</key><string>kickback</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${GITHUB_REF_NAME#v}</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          codesign --force --deep -s - dist/Kickback.app
+          ditto -c -k --keepParent dist/Kickback.app dist/kickback-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/kickback-macos.zip
+
+  release:
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

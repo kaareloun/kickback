@@ -1,3 +1,6 @@
+// No console window next to the game on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(feature = "audio")]
 mod audio;
 #[cfg(feature = "background")]

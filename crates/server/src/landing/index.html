@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kickback, a 2D team shooter</title>
+<meta name="description" content="Fast 2D team fights on a map you can break. Free for Linux, Windows and macOS.">
+<meta property="og:title" content="Kickback">
+<meta property="og:description" content="Fast 2D team fights on a map you can break.">
+<meta property="og:image" content="https://kickback.kaarel.dev/shot.jpg">
+<link rel="preload" href="/geist-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="font-sans">
+<nav class="mx-auto flex max-w-6xl items-center justify-between px-4 py-6 sm:px-6">
+  <a href="/" class="text-lg font-semibold tracking-tight">Kickback</a>
+  <div class="flex items-center gap-6 text-sm">
+    <a href="https://github.com/kaareloun/kickback" class="text-subtle transition-colors hover:text-text">Source</a>
+    <a href="#download" class="rounded-lg bg-overlay px-3 py-1.5 transition-colors hover:bg-rust">Download</a>
+  </div>
+</nav>
+
+<main>
+  <section class="mx-auto max-w-6xl px-4 pt-8 pb-16 sm:px-6 sm:pt-14">
+    <div class="grid grid-cols-1 gap-12 lg:grid-cols-12 lg:gap-16">
+      <div class="lg:col-span-7">
+        <h1 class="max-w-2xl text-5xl leading-tight font-bold tracking-tight text-balance sm:text-6xl">Fast 2D team fights on a map you can break.</h1>
+        <p class="mt-6 max-w-xl text-lg leading-relaxed text-pretty text-subtle">Kickback is a side-on shooter for two teams. Run, jet, roll and flip across a ruined town, carry the enemy flag home, and blow holes through walls and hills on the way.</p>
+        <p class="mt-6 font-mono text-xs text-muted">Linux, Windows and macOS · Free · Online, or offline with bots · Rust</p>
+        <div id="download" class="mt-10 max-w-xl rounded-2xl bg-surface p-6 shadow-window">
+          <a id="primary" href="https://github.com/kaareloun/kickback/releases/latest" class="block rounded-lg bg-rust px-5 py-3.5 text-center font-semibold transition-colors hover:bg-rust/85">Download</a>
+          <div class="mt-4 flex flex-wrap gap-x-6 gap-y-2 font-mono text-sm">
+            <a id="linux" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-linux-x86_64.tar.gz" class="text-subtle transition-colors hover:text-text">Linux</a>
+            <a id="windows" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-windows-x86_64.zip" class="text-subtle transition-colors hover:text-text">Windows</a>
+            <a id="macos" href="https://github.com/kaareloun/kickback/releases/latest/download/kickback-macos.zip" class="text-subtle transition-colors hover:text-text">macOS</a>
+          </div>
+          <p class="mt-4 text-sm leading-relaxed text-muted">Unzip and start it, then press Play online to join this server. The builds are not signed yet, so Windows and macOS ask you to confirm on the first start.</p>
+        </div>
+      </div>
+      <dl class="divide-y divide-overlay self-start lg:col-span-5 lg:pt-2">
+        <div class="py-4">
+          <dt class="font-mono text-xs text-muted">Mode</dt>
+          <dd class="mt-1">Capture the flag. Three captures win the round.</dd>
+        </div>
+        <div class="py-4">
+          <dt class="font-mono text-xs text-muted">Map</dt>
+          <dd class="mt-1">New every round. Bullets chip it, explosives tear it down.</dd>
+        </div>
+        <div class="py-4">
+          <dt class="font-mono text-xs text-muted">Weapons</dt>
+          <dd class="mt-1">Nine primaries and four sidearms, all free to pick.</dd>
+        </div>
+        <div class="py-4">
+          <dt class="font-mono text-xs text-muted">Movement</dt>
+          <dd class="mt-1">Jetpack, rolls and backflips. Speed is your armor.</dd>
+        </div>
+        <div class="py-4">
+          <dt class="font-mono text-xs text-muted">Bots</dt>
+          <dd class="mt-1">Fill the empty slots, so a match starts at once.</dd>
+        </div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="mx-auto max-w-6xl px-4 sm:px-6">
+    <img src="/shot.jpg" alt="Two soldiers fight inside a ruined brick building at sunset" width="1600" height="900" class="w-full rounded-2xl shadow-window">
+  </section>
+
+  <section class="mx-auto mt-24 grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:px-6 lg:grid-cols-12 lg:gap-16">
+    <div class="lg:col-span-5">
+      <h2 class="text-3xl font-bold tracking-tight">Break the map</h2>
+      <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">Rifle fire chips the earth and wears down bricks and crates. Rockets, grenades and mortar shells dig craters and knock whole blocks out of buildings, so no cover lasts the round.</p>
+    </div>
+    <img src="/craters.jpg" alt="A grassy hill with fresh blast craters next to a concrete building" width="1600" height="900" loading="lazy" class="w-full rounded-2xl shadow-window lg:col-span-7">
+  </section>
+
+  <section class="mx-auto mt-24 grid max-w-6xl grid-cols-1 items-center gap-10 px-4 sm:px-6 lg:grid-cols-12 lg:gap-16">
+    <img src="/loadout.jpg" alt="The loadout screen with a list of primary and secondary weapons" width="1120" height="630" loading="lazy" class="w-full rounded-2xl shadow-window lg:order-first lg:col-span-7">
+    <div class="lg:col-span-5">
+      <h2 class="text-3xl font-bold tracking-tight">Pick your loadout</h2>
+      <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">When you die, pick your next gun and sidearm with the number keys, then deploy when you are ready. Kills earn money for headgear, camo and weapon finishes.</p>
+    </div>
+  </section>
+
+  <section class="mx-auto mt-24 max-w-6xl px-4 sm:px-6">
+    <h2 class="text-3xl font-bold tracking-tight">Controls</h2>
+    <dl class="mt-8 grid grid-cols-1 gap-x-16 sm:grid-cols-2">
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Move</dt><dd class="font-mono text-sm">A D</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Shoot</dt><dd class="font-mono text-sm">Left mouse</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Jump, hold for higher</dt><dd class="font-mono text-sm">W</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Jetpack</dt><dd class="font-mono text-sm">Right mouse</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Crouch</dt><dd class="font-mono text-sm">S</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Roll</dt><dd class="font-mono text-sm">S while running</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Backflip</dt><dd class="font-mono text-sm">W while backing off</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Prone</dt><dd class="font-mono text-sm">X</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Grenade, hold to throw farther</dt><dd class="font-mono text-sm">Space</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Switch gun</dt><dd class="font-mono text-sm">Q</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Reload</dt><dd class="font-mono text-sm">R</dd></div>
+      <div class="flex items-baseline justify-between py-3"><dt class="text-subtle">Loadout</dt><dd class="font-mono text-sm">B</dd></div>
+    </dl>
+  </section>
+</main>
+
+<footer class="mt-24 bg-surface">
+  <div class="mx-auto flex max-w-6xl flex-wrap justify-between gap-4 px-4 py-8 text-sm text-muted sm:px-6">
+    <p>Made by <a href="https://kaarel.dev" class="text-subtle transition-colors hover:text-text">Kaarel</a>.</p>
+    <a href="https://github.com/kaareloun/kickback" class="text-subtle transition-colors hover:text-text">Source on GitHub</a>
+  </div>
+</footer>
+
+<script>
+  const os = /Win/.test(navigator.platform) ? "windows" : /Mac/.test(navigator.platform) ? "macos" : /Linux/.test(navigator.platform) ? "linux" : null;
+  if (os) {
+    const link = document.getElementById(os);
+    const primary = document.getElementById("primary");
+    primary.textContent = "Download for " + link.textContent;
+    primary.href = link.href;
+  }
+</script>
+</body>
+</html>

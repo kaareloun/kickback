@@ -1,0 +1,30 @@
+@import "tailwindcss" source(none);
+@source "./index.html";
+
+@font-face { font-family: "Geist"; font-weight: 400; font-display: swap; src: url("/geist-400.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 600; font-display: swap; src: url("/geist-600.woff2") format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 700; font-display: swap; src: url("/geist-700.woff2") format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 400; font-display: swap; src: url("/geist-mono-400.woff2") format("woff2"); }
+
+@theme {
+  --color-base: #0f1014;
+  --color-surface: #17181e;
+  --color-overlay: #21232b;
+  --color-muted: #6d6c72;
+  --color-subtle: #a4a2a0;
+  --color-text: #eceae3;
+  --color-rust: #cf5c3d;
+  --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+  --shadow-window: 0 24px 64px -12px rgb(0 0 0 / 0.6), 0 8px 24px -8px rgb(0 0 0 / 0.5);
+}
+
+html {
+  background: var(--color-base);
+  color: var(--color-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--color-rust) 40%, transparent);
+}
