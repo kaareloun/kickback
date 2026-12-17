@@ -27,7 +27,7 @@ use crate::{LocalPlayer, Scatter, ScatterKind, Sim, SimEvent, camera::{CursorWor
 const MAX_SPARKS: usize = 400;
 const MAX_PUFFS: usize = 1400;
 const MAX_CASINGS: usize = 200;
-const MAX_CHIPS: usize = 200;
+const MAX_CHIPS: usize = 900;
 const GRAVITY: f32 = 900.0;
 const MAX_SCORCHES: usize = 16;
 const SCORCH_LIFE: f32 = 20.0;
@@ -248,18 +248,25 @@ fn spawn_from_events(
         scatter(&mut fx, s);
     }
     let me_pos = sim.0.soldier(me.0).map(|s| s.pos);
+    let events: Vec<&Event> = events.read().map(|e| &e.0).collect();
+    let blasts: Vec<Vec2> = events.iter().filter_map(|e| if let Event::Explosion { pos, .. } | Event::StrikeLanded { pos } = **e { Some(pos) } else { None }).collect();
     // Blocks that broke or fell come down as chunks in a cloud of dust. A new round starts a new map.
     let rubble = &sim.0.map.rubble;
     if let Some(fresh) = seen_rubble.and_then(|n| rubble.get(n..)) {
         for r in fresh {
-            crumble(&mut fx, r);
+            let blast = blasts.iter().copied().filter(|b| b.distance(r.pos) < 700.0).min_by(|a, b| a.distance(r.pos).total_cmp(&b.distance(r.pos)));
+            crumble(&mut fx, r, blast);
+        }
+        // A whole house came down: dust rolls out along the ground from its foot.
+        if fresh.len() >= 12 {
+            dust_wave(&mut fx, &sim.0.map, fresh);
         }
         if let Some(p) = me_pos.filter(|_| fresh.len() >= 4) {
             shake.trauma += (0.6 - p.distance(fresh[0].pos) / 3000.0).max(0.0);
         }
     }
     *seen_rubble = Some(rubble.len());
-    for SimEvent(event) in events.read() {
+    for event in events {
         match *event {
             Event::Shot { shooter, muzzle, dir, weapon } => {
                 shot(&mut fx, muzzle, dir, weapon);
@@ -622,17 +629,44 @@ fn scatter(fx: &mut Fx, s: &Scatter) {
     }
 }
 
-fn crumble(fx: &mut Fx, r: &kickback_sim::map::Rubble) {
+/// A block coming down: a few big tumbling chunks, small chips and dust. Near a blast the chunks fly out from it.
+fn crumble(fx: &mut Fx, r: &kickback_sim::map::Rubble, blast: Option<Vec2>) {
     let (_, dust, chip, shape, _) = debris(r.material);
     let half = r.width * 0.5;
-    for _ in 0..(r.width / 5.0).clamp(3.0, 9.0) as usize {
-        let s = rand(2.5, 6.0);
+    let center = r.pos + Vec2::new(0.0, r.width * 0.5);
+    let fling = |p: Vec2| match blast {
+        Some(b) => (p - b).normalize_or(Vec2::Y) * rand(250.0, 750.0) * (1.0 - b.distance(p) / 700.0).max(0.2) + Vec2::new(0.0, rand(80.0, 260.0)),
+        None => Vec2::new(rand(-50.0, 50.0), rand(-40.0, 40.0)),
+    };
+    for _ in 0..rand(2.0, 4.0) as usize {
+        let s = rand(9.0, 20.0).min(r.width * 0.6);
+        let pos = center + Vec2::new(rand(-half, half), rand(-half, half)) * 0.6;
         push(
             &mut fx.chips,
             MAX_CHIPS,
             Bit {
-                pos: r.pos + Vec2::new(rand(-half, half), rand(0.0, r.width)),
-                vel: Vec2::new(rand(-70.0, 70.0), rand(-60.0, 90.0)),
+                pos,
+                vel: fling(pos),
+                angle: rand(0.0, TAU),
+                spin: rand(-5.0, 5.0),
+                size: Vec2::new(s, s * rand(0.55, 0.9)) * Vec2::new(shape.x.min(1.6), 1.0),
+                color: (chip * rand(0.5, 0.85)).with_w(1.0),
+                bounces: 1,
+                resting: false,
+                life: rand(5.0, 9.0),
+                fade: 1.0,
+            },
+        );
+    }
+    for _ in 0..(r.width / 5.0).clamp(3.0, 9.0) as usize {
+        let s = rand(2.5, 6.0);
+        let pos = r.pos + Vec2::new(rand(-half, half), rand(0.0, r.width));
+        push(
+            &mut fx.chips,
+            MAX_CHIPS,
+            Bit {
+                pos,
+                vel: fling(pos) * 1.3 + Vec2::new(rand(-70.0, 70.0), rand(-60.0, 90.0)),
                 angle: rand(0.0, 6.28),
                 spin: rand(-8.0, 8.0),
                 size: Vec2::new(s, s * rand(0.6, 1.0)) * shape,
@@ -645,14 +679,41 @@ fn crumble(fx: &mut Fx, r: &kickback_sim::map::Rubble) {
         );
     }
     for _ in 0..3 {
-        let life = rand(1.8, 3.2);
+        let life = rand(2.5, 4.5);
         let puff = Puff {
             pos: r.pos + Vec2::new(rand(-half, half), rand(0.0, r.width)),
             vel: Vec2::new(rand(-30.0, 30.0), rand(-50.0, 10.0)),
-            size: rand(16.0, 26.0),
-            grow: rand(25.0, 45.0),
+            size: rand(18.0, 30.0),
+            grow: rand(30.0, 55.0),
             drift: Vec2::new(rand(-10.0, 10.0), 8.0),
-            color: (dust * rand(0.85, 1.1)).with_w(rand(0.35, 0.55)),
+            color: (dust * rand(0.85, 1.1)).with_w(rand(0.4, 0.6)),
+            life,
+            max_life: life,
+        };
+        push(&mut fx.puffs, fx.max_puffs, puff);
+    }
+}
+
+/// The dust of a fallen building: a low wave rolling out both ways along the ground and a slow column over the ruin.
+fn dust_wave(fx: &mut Fx, map: &kickback_sim::map::Map, fresh: &[kickback_sim::map::Rubble]) {
+    let (lo, hi) = fresh.iter().fold((f32::MAX, f32::MIN), |(lo, hi), r| (lo.min(r.pos.x), hi.max(r.pos.x)));
+    let top = fresh.iter().map(|r| r.pos.y).fold(f32::MIN, f32::max);
+    let mid = (lo + hi) * 0.5;
+    let dust = debris(fresh[0].material).1 * 0.8;
+    let count = (fresh.len() as f32 * 0.8).clamp(20.0, 70.0) as usize;
+    for k in 0..count {
+        let x = rand(lo, hi);
+        let ground = map.ground_height(x);
+        let wave = k % 3 != 0;
+        let out = if x < mid { -1.0 } else { 1.0 };
+        let life = rand(6.0, 11.0);
+        let puff = Puff {
+            pos: Vec2::new(x, if wave { ground + rand(10.0, 50.0) } else { rand(ground, top) }),
+            vel: if wave { Vec2::new(out * rand(180.0, 480.0), rand(0.0, 40.0)) } else { Vec2::new(rand(-30.0, 30.0), rand(20.0, 70.0)) },
+            size: rand(40.0, 75.0),
+            grow: rand(40.0, 90.0),
+            drift: Vec2::new(0.0, if wave { 3.0 } else { 14.0 }),
+            color: (dust * rand(0.75, 1.05)).with_w(rand(0.45, 0.7)),
             life,
             max_life: life,
         };

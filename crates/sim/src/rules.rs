@@ -188,12 +188,9 @@ pub(crate) fn resting_point(map: &Map, pos: Vec2) -> Vec2 {
     map.raycast(pos + Vec2::Y * 4.0, pos - Vec2::Y * 4000.0).map_or(pos, |h| h.point)
 }
 
-/// A building that fell in kills everyone inside it and leaves a cloud of dust nobody sees through.
+/// A building that fell in kills everyone inside it.
 pub(crate) fn crush(world: &mut World) {
     for (min, max) in std::mem::take(&mut world.map.fallen) {
-        for k in [0.25, 0.75] {
-            world.smokes.push(crate::Smoke { pos: Vec2::new(min.x + (max.x - min.x) * k, min.y + 40.0), left: crate::grenades::SMOKE_SECONDS });
-        }
         for i in 0..world.soldiers.len() {
             let s = &world.soldiers[i];
             if s.alive && s.pos.x > min.x - WALL_REACH && s.pos.x < max.x + WALL_REACH && s.pos.y > min.y - 5.0 && s.pos.y < max.y {
@@ -592,7 +589,6 @@ mod tests {
         }
         crush(&mut world);
         assert!(!world.soldier(id).unwrap().alive);
-        assert_eq!(world.smokes.len(), 2);
     }
 
     #[test]

@@ -48,7 +48,7 @@ fn rebuild_terrain(
     mut commands: Commands,
     sim: Res<Sim>,
     mut built: Local<Option<(u64, u32)>>,
-    mut live: Local<Option<(Handle<Mesh>, Handle<Mesh>, Handle<Mesh>)>>,
+    mut live: Local<Option<[Handle<Mesh>; 4]>>,
     old: Query<Entity, With<Terrain>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -59,9 +59,9 @@ fn rebuild_terrain(
     if *built == Some(key) {
         return;
     }
-    // A crater changes only the ground and the crates. Writing into the meshes in place avoids a frame without terrain.
-    // So both meshes stay in the main world too.
-    if let (Some((seed, _)), Some((ground, front, crates))) = (*built, live.as_ref())
+    // A hit changes the ground, the crates and the walls of fallen houses. Writing into the meshes in place avoids
+    // a frame without terrain. So the meshes stay in the main world too.
+    if let (Some((seed, _)), Some([ground, front, crates, back])) = (*built, live.as_ref())
         && seed == map.seed
     {
         *built = Some(key);
@@ -74,6 +74,9 @@ fn rebuild_terrain(
         if let Some(mut mesh) = meshes.get_mut(crates) {
             *mesh = crate_mesh(map);
         }
+        if let Some(mut mesh) = meshes.get_mut(back) {
+            *mesh = back_mesh(map);
+        }
         return;
     }
     *built = Some(key);
@@ -84,7 +87,8 @@ fn rebuild_terrain(
     let ground = meshes.add(terrain_mesh(map));
     let front = meshes.add(front_mesh(map));
     let crates = meshes.add(crate_mesh(map));
-    *live = Some((ground.clone(), front.clone(), crates.clone()));
+    let back = meshes.add(back_mesh(map));
+    *live = Some([ground.clone(), front.clone(), crates.clone(), back.clone()]);
     commands.spawn((
         Terrain,
         Mesh2d(crates),
@@ -97,14 +101,9 @@ fn rebuild_terrain(
         MeshMaterial2d(material.clone()),
         Transform::from_xyz(0.0, 0.0, z::TERRAIN),
     ));
-    let mut back = Quads::default();
-    for &(min, max) in &map.backdrops {
-        // uv.y carries the distance from the left wall, for the windows.
-        back.rect(min, max, |q| Vec2::new(q.y - min.y, INTERIOR - (q.x - min.x)));
-    }
     commands.spawn((
         Terrain,
-        Mesh2d(meshes.add(back.mesh())),
+        Mesh2d(back),
         MeshMaterial2d(material.clone()),
         Transform::from_xyz(0.0, 0.0, z::BACKDROPS),
     ));
@@ -114,6 +113,18 @@ fn rebuild_terrain(
         MeshMaterial2d(material),
         Transform::from_xyz(0.0, 0.0, z::SOLDIERS + 2.0 - 0.5),
     ));
+}
+
+/// Inside walls of the houses, drawn behind soldiers.
+fn back_mesh(map: &Map) -> Mesh {
+    let mut back = Quads::default();
+    for &(min, max) in &map.backdrops {
+        // uv.y carries the distance from the left wall, for the windows.
+        back.rect(min, max, |q| Vec2::new(q.y - min.y, INTERIOR - (q.x - min.x)));
+    }
+    let mut mesh = back.mesh();
+    mesh.asset_usage = RenderAssetUsages::default();
+    mesh
 }
 
 /// Heal spots, drawn in front of soldiers.
@@ -311,6 +322,8 @@ fn terrain_mesh(map: &Map) -> Mesh {
     for p in &map.platforms {
         poly(&p.points, wood(p.material));
     }
+    // Rubble that lands on the same spot piles up, so a fallen house leaves a heap. Same order on every client.
+    let mut heap: std::collections::HashMap<i32, f32> = std::collections::HashMap::new();
     for r in &map.rubble {
         let ground = map.raycast(r.pos + Vec2::Y * 4.0, r.pos - Vec2::Y * 3000.0).map_or(r.pos.y, |h| h.point.y);
         let mut seed = r.pos.x.to_bits() ^ r.pos.y.to_bits().rotate_left(13);
@@ -328,7 +341,9 @@ fn terrain_mesh(map: &Map) -> Mesh {
             } else {
                 (Vec2::splat(7.0 + 8.0 * next()), next() * 3.0)
             };
-            let center = Vec2::new(r.pos.x + x, ground + size.y * 0.4 + rise);
+            let pile = heap.entry(((r.pos.x + x) / 24.0).floor() as i32).or_default();
+            let center = Vec2::new(r.pos.x + x, ground + size.y * 0.4 + rise * 0.5 + *pile);
+            *pile = (*pile + size.y * 0.3).min(70.0);
             let rot = Vec2::from_angle(angle);
             let corners = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)].map(|c| center + rot.rotate(c * size * 0.5));
             poly(&corners, wood(r.material));

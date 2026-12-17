@@ -85,9 +85,15 @@ fn land(world: &mut World, pos: Vec2) {
             crate::combat::kill(world, i, None, None, None, ((center - pos).normalize_or(Vec2::Y) + Vec2::Y * 0.5) * 1700.0 * near);
         }
     }
-    // The shock wave runs out along the ground and wrecks the houses next to the hit too.
-    let ring = [(0.0, 0.0, CRATER), (-320.0, 50.0, 120.0), (320.0, 50.0, 120.0), (-600.0, 80.0, 90.0), (600.0, 80.0, 90.0)];
-    let hits: Vec<_> = ring.iter().map(|&(dx, dy, radius)| TerrainHit { pos: pos + Vec2::new(dx, dy), radius, power: POWER }).collect();
+    // The shock wave runs out along the ground and brings down every house it reaches.
+    // The ring hits sit above the ground, so they wreck walls without digging more crater.
+    let mut hits = vec![TerrainHit { pos, radius: CRATER, power: POWER }];
+    for k in 1..=4 {
+        for side in [-1.0, 1.0] {
+            let x = pos.x + side * k as f32 * 160.0;
+            hits.push(TerrainHit { pos: Vec2::new(x, world.map.ground_height(x) + 50.0), radius: 110.0, power: POWER });
+        }
+    }
     world.map.hit(&hits);
 }
 
@@ -117,5 +123,15 @@ mod tests {
         assert!(w.strikes.is_empty());
         assert!(!w.soldier(a).unwrap().alive && !w.soldier(b).unwrap().alive);
         assert!(w.spectator(eye).unwrap().strike_in > STRIKE_EVERY - 10.0);
+    }
+
+    #[test]
+    fn a_strike_on_the_roof_of_the_tallest_house_brings_it_all_down() {
+        let mut w = World::new(7);
+        let tall = (0..w.map.buildings.len()).max_by(|&a, &b| w.map.buildings[a].backdrop.1.y.total_cmp(&w.map.buildings[b].backdrop.1.y)).unwrap();
+        let x = w.map.buildings[tall].middle;
+        let pos = w.map.raycast(Vec2::new(x, 10000.0), Vec2::new(x, 0.0)).unwrap().point;
+        land(&mut w, pos);
+        assert!(w.map.platforms.iter().all(|p| p.building != Some(tall as u16)), "no block of the house still stands");
     }
 }

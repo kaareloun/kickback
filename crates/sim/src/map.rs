@@ -28,6 +28,8 @@ const LEDGE: f32 = 40.0;
 const STOREY: f32 = 250.0;
 /// A building falls in when less than this share of its blocks still stands.
 const COLLAPSE_SHARE: f32 = 0.6;
+/// A blast this strong brings down every building it reaches. Only artillery hits this hard.
+const WRECK_POWER: f32 = 3000.0;
 
 /// A wall edge. `normal` points out of the solid side.
 #[derive(Clone, Copy, Debug)]
@@ -430,7 +432,7 @@ impl Map {
         // A bullet that breaks the crate under another one drops the top one too.
         // A blast also finishes a building whose footings bullets already shot out.
         if blast || broke || before.0 != self.platforms.len() {
-            self.collapse(center, radius, blast);
+            self.collapse(center, radius, blast.then_some(power));
         }
         if blast && power >= COVER_POWER {
             for &(min, max) in self.covers.iter().filter(|&&c| reach(c)) {
@@ -446,13 +448,14 @@ impl Map {
         changed
     }
 
-    /// After a blast, a building falls in when too few of its blocks still stand or both its walls lost their footing.
-    /// A breakable piece near the hit that touches nothing falls too. What falls lies as rubble on the ground below it.
-    fn collapse(&mut self, center: Vec2, radius: f32, blast: bool) {
-        if !blast {
+    /// After a blast, a building falls in when too few of its blocks still stand, both its walls lost their footing,
+    /// or the blast is a wreck. A breakable piece near the hit that touches nothing falls too.
+    /// What falls lies as rubble on the ground below it.
+    fn collapse(&mut self, center: Vec2, radius: f32, blast: Option<f32>) {
+        let Some(power) = blast else {
             self.drop_loose(&[], center, radius);
             return;
-        }
+        };
         let fallen: Vec<u16> = (0..self.buildings.len() as u16)
             .filter(|&b| {
                 let Building { blocks, footing, middle, backdrop } = self.buildings[b as usize];
@@ -462,7 +465,7 @@ impl Map {
                 }
                 let standing = || self.platforms.iter().filter(move |p| p.building == Some(b) && !p.broken);
                 let footed = |left: bool| standing().any(|p| p.bounds().0.y == footing && (p.bounds().0.x < middle) == left);
-                (standing().count() as f32) < blocks as f32 * COLLAPSE_SHARE || (!footed(true) && !footed(false))
+                power >= WRECK_POWER || (standing().count() as f32) < blocks as f32 * COLLAPSE_SHARE || (!footed(true) && !footed(false))
             })
             .collect();
         // A fallen building leaves the stub of its back wall.

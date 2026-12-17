@@ -97,15 +97,15 @@ fn break_panes(
         glass.bullets.clear();
         changed = true;
     } else if glass.map != Some(key) {
-        // A house fell in: its panes go with it.
-        for pane in glass.panes.iter_mut().filter(|p| !p.broken) {
+        // A house fell in: its panes go with it, shards and all.
+        glass.panes.retain(|pane| {
             let stands = map.backdrops.iter().any(|(lo, hi)| pane.min.x >= lo.x - 1.0 && pane.max.x <= hi.x + 1.0 && pane.max.y <= hi.y);
-            if !stands {
-                pane.broken = true;
+            if !stands && !pane.broken {
                 scatter.write(Scatter { kind: ScatterKind::Glass, min: pane.min, max: pane.max, push: Vec2::new(0.0, -60.0) });
-                changed = true;
             }
-        }
+            changed |= !stands;
+            stands
+        });
     }
     glass.map = Some(key);
 
