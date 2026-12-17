@@ -57,7 +57,7 @@ impl Plugin for NetClientPlugin {
 
 fn connect(ecs: &mut bevy::ecs::world::World, url: &str, name: String, spectating: bool) {
     info!("connecting to {url}");
-    let join = net::encode_client(&if spectating { ClientMsg::Spectate { name } } else { ClientMsg::Join { name } });
+    let join = net::encode_client(&if spectating { ClientMsg::Spectate { name, protocol: net::PROTOCOL } } else { ClientMsg::Join { name, protocol: net::PROTOCOL } });
     ecs.insert_non_send(transport::open(url, join));
     ecs.insert_resource(NetStatus { spectating, ..default() });
     ecs.insert_resource(Net::default());
@@ -137,7 +137,7 @@ fn net_tick(
     }
 
     let id = me.0;
-    // Read before the snapshot: apply_snapshot overwrites the jet flag with the server's.
+    // Read before the snapshot: apply_snapshot overwrites the soldier with the server's.
     let input = world.soldier(id).map(|s| s.input);
     if let Some(input) = input {
         net.next_seq += 1;
@@ -210,6 +210,14 @@ fn net_tick(
     world.events.clear();
 }
 
+/// Asks the server that Play joins for its leaderboard: one `table\tpoints\tkills\tname` line per row.
+#[cfg(feature = "menu")]
+pub fn fetch_board() -> std::sync::mpsc::Receiver<String> {
+    let url = transport::connect_args().map_or_else(transport::server_url, |(url, _)| url);
+    let base = url.strip_suffix("/ws").unwrap_or(url.trim_end_matches('/'));
+    transport::fetch_text(&format!("{base}/leaderboard"))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod transport {
     use std::sync::mpsc;
@@ -253,6 +261,26 @@ mod transport {
             let _ = tx.send(Incoming::Closed(reason));
         });
         Conn { out, rx }
+    }
+
+    /// The first text message on a WebSocket, then it closes.
+    #[cfg(feature = "menu")]
+    pub fn fetch_text(url: &str) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+            runtime.block_on(async {
+                let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await else { return };
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let Message::Text(text) = msg {
+                        let _ = tx.send(text.to_string());
+                        return;
+                    }
+                }
+            });
+        });
+        rx
     }
 
     /// Returns why the connection ended.
@@ -338,6 +366,23 @@ mod transport {
         let location = web_sys::window().expect("browser window").location();
         let scheme = if location.protocol().is_ok_and(|p| p == "https:") { "wss" } else { "ws" };
         format!("{scheme}://{}/ws", location.host().unwrap_or_default())
+    }
+
+    /// The first text message on a WebSocket, then it closes.
+    #[cfg(feature = "menu")]
+    pub fn fetch_text(url: &str) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        let Ok(ws) = WebSocket::new(url) else { return rx };
+        let socket = ws.clone();
+        let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
+            if let Some(text) = e.data().as_string() {
+                let _ = tx.send(text);
+                let _ = socket.close();
+            }
+        });
+        ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+        onmessage.forget();
+        rx
     }
 
     pub fn open(url: &str, join: Vec<u8>) -> Conn {

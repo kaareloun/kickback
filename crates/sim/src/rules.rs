@@ -10,6 +10,8 @@ const BOT_NAMES: [&str; 10] = ["Viper", "Hawk", "Ghost", "Rook", "Jinx", "Talon"
 pub const MAX_PER_TEAM: usize = 16;
 pub const FREEZE_SECONDS: f32 = 7.0;
 pub const ROUND_SECONDS: f32 = 480.0;
+/// Round points that win the round. A team gains one a second for each FOB it holds more than the enemy.
+pub const ROUND_POINTS: f32 = 250.0;
 pub const ROUND_OVER_SECONDS: f32 = 9.0;
 /// Longer breaks so everyone can read the scores and see the side switch.
 pub const HALF_TIME_SECONDS: f32 = 14.0;
@@ -26,36 +28,33 @@ const MAX_CAPTURERS: i32 = 3;
 /// Paid to each soldier at a FOB when the team takes it.
 pub const KILL_SCORE: u32 = 1;
 /// Each soldier in the area when the FOB turns gets this many points.
-const CAPTURE_SCORE: u32 = 3;
+pub const CAPTURE_SCORE: u32 = 3;
 pub const FLAG_W: usize = 16;
 pub const FLAG_H: usize = 10;
 /// One bit per cell of a drawn flag, row by row from the top, the pole on the left.
 pub type FlagArt = [u8; FLAG_W * FLAG_H / 8];
-/// Longest team name or motto, the same as a player name.
+/// Longest team name, the same as a player name.
 pub const MAX_TEXT: usize = 16;
 
-/// What a team made of itself: its flag, name and motto. An empty part shows the default.
+/// What a team made of itself: its flag and name. An empty part shows the default.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Banner {
     pub flag: Option<FlagArt>,
     pub name: String,
-    pub motto: String,
 }
 
 /// The parts of a banner. The best player of the winning team draws the flag, the second names
-/// the team, the third writes the motto. With fewer players the best one makes the rest.
+/// the team. Alone, the best one makes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Flag,
     Name,
-    Motto,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
     Flag(FlagArt),
     Name(String),
-    Motto(String),
 }
 
 impl Edit {
@@ -63,7 +62,6 @@ impl Edit {
         match self {
             Edit::Flag(_) => Part::Flag,
             Edit::Name(_) => Part::Name,
-            Edit::Motto(_) => Part::Motto,
         }
     }
 }
@@ -78,7 +76,7 @@ const WALL_REACH: f32 = 25.0;
 /// Kill-spree points a soldier can hold. A kill or a capture adds one, death clears them.
 pub const MAX_SPREE: u32 = 10;
 /// Spree points an artillery strike costs.
-pub const STRIKE_COST: u32 = 4;
+pub const STRIKE_COST: u32 = 3;
 
 /// Match rules that run before anything moves: bots, sectors, round ends and spawns.
 pub fn update(world: &mut World) {
@@ -95,6 +93,7 @@ pub fn update(world: &mut World) {
     } else {
         world.round_left = (world.round_left - DT).max(0.0);
         capture(world);
+        hold(world);
         revive(world);
     }
     heal(world);
@@ -172,11 +171,6 @@ pub fn fob_at(map: &Map, pos: Vec2) -> Option<usize> {
 /// The team that holds the FOB, if one does.
 pub fn owner(world: &World, k: usize) -> Option<Team> {
     [Team::Red, Team::Blue].into_iter().find(|&t| world.territory[k] == sign(t))
-}
-
-/// How much a team holds, 0 to 1. FOBs that change hands count in part.
-pub fn ground(world: &World, team: Team) -> f32 {
-    world.territory.iter().map(|&c| (1.0 + c * sign(team)) * 0.5).sum::<f32>() / FOBS as f32
 }
 
 fn enemy_at(world: &World, k: usize, team: Team) -> bool {
@@ -300,7 +294,7 @@ fn revive(world: &mut World) {
         d.vel = Vec2::ZERO;
         d.bleed = 0.0;
         d.flashed = 0.0;
-        d.jet_fuel = 1.0;
+        d.on_stairs = false;
         let (id, pos) = (d.id, d.pos);
         if !d.has_primary()
             && let Some(j) = (0..world.drops.len())
@@ -324,18 +318,23 @@ fn heal(world: &mut World) {
     }
 }
 
-/// A team that holds every FOB wins at once. When the time is up, the team with more FOBs wins.
+/// The team that holds more FOBs gains round points: one a second for each FOB more than the enemy holds.
+fn hold(world: &mut World) {
+    let held = |team: Team| (0..FOBS).filter(|&k| owner(world, k) == Some(team)).count() as f32;
+    let lead = held(Team::Red) - held(Team::Blue);
+    let team = if lead > 0.0 { Team::Red } else { Team::Blue };
+    let points = &mut world.round_points[team.index()];
+    *points = (*points + lead.abs() * DT).min(ROUND_POINTS);
+}
+
+/// The first team to `ROUND_POINTS` wins. When the time is up, the team with more points wins.
 /// An exact tie plays on until one team is ahead.
 fn end_round_if_decided(world: &mut World) {
-    let all = |team: Team| (0..FOBS).all(|k| owner(world, k) == Some(team));
-    let (red, blue) = (ground(world, Team::Red), ground(world, Team::Blue));
-    let winner = match () {
-        _ if all(Team::Red) => Team::Red,
-        _ if all(Team::Blue) => Team::Blue,
-        _ if world.round_left > 0.0 || red == blue => return,
-        _ if red > blue => Team::Red,
-        _ => Team::Blue,
-    };
+    let [red, blue] = world.round_points;
+    if red.max(blue) < ROUND_POINTS && (world.round_left > 0.0 || red == blue) {
+        return;
+    }
+    let winner = if red > blue { Team::Red } else { Team::Blue };
     world.score[winner.index()] += 1;
     world.round_over_in = if match_decided(world) {
         MATCH_OVER_SECONDS
@@ -347,7 +346,7 @@ fn end_round_if_decided(world: &mut World) {
     // The winners' best humans make their banner. With no human on the team the old one stays.
     let mut best: Vec<&crate::Soldier> = world.soldiers.iter().filter(|s| s.team == winner && !s.is_bot).collect();
     best.sort_by_key(|s| std::cmp::Reverse(s.score));
-    world.makers = [0, 1, 2].map(|k| best.get(k).or(best.first()).map(|s| s.id));
+    world.makers = [0, 1].map(|k| best.get(k).or(best.first()).map(|s| s.id));
     world.events.push(Event::RoundOver { winner });
 }
 
@@ -358,7 +357,7 @@ pub fn making(world: &World, id: PlayerId, part: Part) -> bool {
 
 /// True while `id` makes any part of the banner.
 pub fn making_any(world: &World, id: PlayerId) -> bool {
-    [Part::Flag, Part::Name, Part::Motto].into_iter().any(|p| making(world, id, p))
+    [Part::Flag, Part::Name].into_iter().any(|p| making(world, id, p))
 }
 
 /// Applies a maker's edit to their team banner. False when `id` may not make that part now.
@@ -368,7 +367,6 @@ pub fn edit_banner(world: &mut World, id: PlayerId, edit: Edit) -> bool {
     match edit {
         Edit::Flag(art) => banner.flag = Some(art),
         Edit::Name(text) => banner.name = clean(&text),
-        Edit::Motto(text) => banner.motto = clean(&text),
     }
     true
 }
@@ -434,6 +432,7 @@ fn new_round(world: &mut World) {
     world.round_left = ROUND_SECONDS;
     world.round_over_in = 0.0;
     world.territory = [0.0; FOBS];
+    world.round_points = [0.0; 2];
     for i in 0..world.soldiers.len() {
         let s = &mut world.soldiers[i];
         if s.alive {
@@ -474,11 +473,22 @@ fn spawn(world: &mut World, i: usize) {
     s.bleed = 0.0;
     s.revive = 0.0;
     s.recoil = 0.0;
-    s.jet_fuel = 1.0;
-    s.using_secondary = !s.has_primary();
+    s.on_stairs = false;
     if s.is_bot {
         bot_buys(s, &mut world.rng);
+    } else {
+        let kit = s.kit;
+        if kit.primary != WeaponKind::Pistol && !s.has_primary() {
+            s.weapon = WeaponState::new(kit.primary);
+        }
+        if kit.secondary != s.secondary.kind && s.secondary.kind.price() == 0 {
+            s.secondary = WeaponState::new(kit.secondary);
+        }
+        for (have, want) in s.grenades.iter_mut().zip(kit.grenades) {
+            *have = (*have).max(want);
+        }
     }
+    s.using_secondary = !s.has_primary();
     world.events.push(Event::Spawned { id: s.id, pos: s.pos });
 }
 
@@ -521,6 +531,21 @@ mod tests {
     }
 
     /// A 1 v 1 after the freeze: A is Red on the left, D is Blue on the right.
+    #[test]
+    fn picked_gear_comes_back_after_death_and_can_be_changed_while_dead() {
+        let (mut world, a, _) = duel();
+        assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Ak), Ok(()));
+        let i = world.soldiers.iter().position(|s| s.id == a).unwrap();
+        crate::combat::kill(&mut world, i, None, None, None, Vec2::ZERO);
+        spawn(&mut world, i);
+        assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Ak, "the dropped gun comes back");
+        crate::combat::kill(&mut world, i, None, None, None, Vec2::ZERO);
+        assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Shotgun), Ok(()));
+        assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Minigun), Err(crate::shop::BuyError::NotBuyTime), "rewards only alive");
+        spawn(&mut world, i);
+        assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Shotgun);
+    }
+
     fn duel() -> (World, crate::PlayerId, crate::PlayerId) {
         let mut world = World::new(3);
         let a = world.add_player("A", false);
@@ -571,12 +596,12 @@ mod tests {
     }
 
     #[test]
-    fn when_time_is_up_more_ground_wins_and_a_tie_plays_on() {
+    fn when_time_is_up_more_round_points_win_and_a_tie_plays_on() {
         let (mut world, a, d) = duel();
         world.round_left = DT;
         update(&mut world);
-        assert_eq!(world.score, [0, 0], "even ground plays on");
-        world.territory[2] = -0.5;
+        assert_eq!(world.score, [0, 0], "even points play on");
+        world.round_points = [10.0, 40.0];
         update(&mut world);
         assert_eq!(world.score, [0, 1]);
         let art = [0b1010_0101; 20];
@@ -587,13 +612,16 @@ mod tests {
         assert_eq!((world.banners[team.index()].flag, team_name(&world, team).as_str()), (Some(art), "WOLVES 3"));
         world.round_over_in = 0.0;
         world.freeze_left = 0.0;
-        assert!(!edit_banner(&mut world, d, Edit::Motto("late".into())), "not once the next round is on");
+        assert!(!edit_banner(&mut world, d, Edit::Name("late".into())), "not once the next round is on");
     }
 
     #[test]
-    fn holding_every_fob_wins_at_once() {
+    fn holding_more_fobs_gains_round_points_and_the_first_to_the_goal_wins() {
         let (mut world, _, _) = duel();
-        world.territory = [1.0; FOBS];
+        world.territory = [1.0, 1.0, -1.0, 0.0, 0.0];
+        update(&mut world);
+        assert_eq!(world.round_points, [DT, 0.0], "one FOB more: one point a second");
+        world.round_points[0] = ROUND_POINTS - DT * 0.5;
         update(&mut world);
         assert_eq!(world.score, [1, 0]);
     }
@@ -650,7 +678,7 @@ mod tests {
         let middle = world.map.width / 2.0;
         assert!(world.soldier(a).unwrap().pos.x < middle && world.soldier(d).unwrap().pos.x > middle);
         world.score = [HALF_ROUNDS - 1, 0];
-        world.territory = [1.0; FOBS];
+        world.round_points = [ROUND_POINTS, 0.0];
         update(&mut world);
         assert!(half_time(&world));
         assert_eq!(world.round_over_in, HALF_TIME_SECONDS);

@@ -4,14 +4,40 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kickback</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <style>
-    html, body { margin: 0; height: 100%; overflow: hidden; background: #0d0f14; }
+    @font-face { font-family: "Geist"; font-weight: 700; font-display: block; src: url("/geist-700.woff2") format("woff2"); }
+    @font-face { font-family: "Geist Mono"; font-weight: 400; font-display: swap; src: url("/geist-mono-400.woff2") format("woff2"); }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #0e0b0d; }
     canvas { display: block; width: 100vw !important; height: 100vh !important; outline: none; touch-action: none; }
-    #loading { position: fixed; inset: 0; display: grid; place-items: center; color: #8a90a0; font: 16px system-ui, sans-serif; }
+    #loading { position: fixed; inset: 0; z-index: 1; overflow: hidden; transition: opacity 0.9s ease; background: linear-gradient(#0d1a26 0%, #293b43 34%, #514545 58%, #915438 78%, #bc6f3f 90%, #c9763f 100%); }
+    #loading.gone { opacity: 0; pointer-events: none; }
+    #sun { position: absolute; left: 62%; top: 64%; width: 70vmin; height: 70vmin; transform: translate(-50%, -50%); background: radial-gradient(circle, rgba(255, 196, 120, 0.85) 0 4%, rgba(242, 140, 70, 0.35) 9%, rgba(200, 90, 40, 0.12) 28%, transparent 60%); }
+    .layer { position: absolute; left: 0; bottom: 0; width: 200%; animation: drift linear infinite; }
+    .layer svg { display: block; width: 100%; height: 100%; }
+    @keyframes drift { to { transform: translateX(-50%); } }
+    #ash { position: absolute; inset: 0; width: 100% !important; height: 100% !important; pointer-events: none; }
+    #panel { position: absolute; left: 8vw; top: 22vh; color: #eeebe0; }
+    h1 { margin: 0; font: 700 clamp(56px, 11vw, 148px)/0.9 "Geist", sans-serif; letter-spacing: 0.06em; text-shadow: 0.05em 0.05em 0 #d6614a; }
+    #bar { margin-top: 34px; width: min(420px, 70vw); height: 3px; background: rgba(238, 235, 224, 0.16); }
+    #fill { height: 100%; width: 0; background: #d6614a; transition: width 0.3s ease; }
+    #status, #tip { margin: 14px 0 0; font: 400 13px/1.5 "Geist Mono", monospace; letter-spacing: 0.14em; text-transform: uppercase; }
+    #status { color: rgba(238, 235, 224, 0.75); }
+    #tip { max-width: min(420px, 70vw); color: rgba(238, 235, 224, 0.5); transition: opacity 0.5s ease; }
+    @media (prefers-reduced-motion: reduce) { .layer { animation: none; } }
   </style>
 </head>
 <body>
-  <div id="loading">Loading...</div>
+  <div id="loading">
+    <div id="sun"></div>
+    <canvas id="ash"></canvas>
+    <div id="panel">
+      <h1>KICKBACK</h1>
+      <div id="bar"><div id="fill"></div></div>
+      <p id="status">Loading</p>
+      <p id="tip"></p>
+    </div>
+  </div>
   <script type="module">
     // Browsers start audio suspended until a user gesture. Resume every context on the first input.
     const contexts = [];
@@ -19,25 +45,143 @@
     window.AudioContext = new Proxy(Audio, { construct(target, args) { const c = new target(...args); contexts.push(c); return c; } });
     const resume = () => contexts.forEach((c) => c.state === "suspended" && c.resume());
     for (const ev of ["pointerdown", "keydown", "touchstart"]) addEventListener(ev, resume, true);
-
     addEventListener("contextmenu", (e) => e.preventDefault());
+
+    const loading = document.getElementById("loading");
+    const fill = document.getElementById("fill");
+    const status = document.getElementById("status");
+    const tip = document.getElementById("tip");
+
+    // Parallax ridges, far to near. Each outline repeats over its width, so the layer can slide forever.
+    const W = 1600;
+    const ridge = (h, waves, seed) => (x) => h + waves.reduce((y, [n, a], i) => y + a * Math.sin((x / W) * n * 2 * Math.PI + seed * (i + 1)), 0);
+    const layers = [
+      { color: "#7c4a3c", height: 46, speed: 260, line: ridge(120, [[2, 30], [5, 14], [11, 5]], 1.3) },
+      { color: "#5a3430", height: 40, speed: 170, line: ridge(150, [[3, 22], [7, 10], [17, 4]], 2.1), pines: 0.5 },
+      { color: "#3a2427", height: 34, speed: 110, line: ridge(190, [[2, 14], [9, 6]], 0.4), town: true },
+      { color: "#241719", height: 22, speed: 60, line: ridge(250, [[4, 10], [13, 4]], 3.7), pines: 0.9 },
+      { color: "#0e0b0d", height: 12, speed: 34, line: ridge(270, [[3, 6], [19, 2]], 5.2) },
+    ];
+    let rand = 7;
+    const rnd = () => ((rand = (rand * 16807) % 2147483647) / 2147483647);
+    for (const layer of layers) {
+      let d = "M0 300";
+      for (let x = 0; x <= 2 * W; x += 8) d += `L${x} ${layer.line(x % W).toFixed(1)}`;
+      d += `L${2 * W} 300Z`;
+      let shapes = "";
+      for (let x = 0; x < W; x += 14) {
+        const y = layer.line(x);
+        for (const dx of [0, W]) {
+          if (layer.pines && rnd() < layer.pines * 0.35) {
+            const h = 14 + rnd() * 22;
+            shapes += `<path d="M${x + dx - h * 0.28} ${y + 2}L${x + dx} ${y - h}L${x + dx + h * 0.28} ${y + 2}Z"/>`;
+          }
+          if (layer.town && x % 210 < 14 && x > 0) {
+            for (let k = 0; k < 4; k++) {
+              const w = 20 + rnd() * 34, h = 24 + rnd() * 50, bx = x + dx + k * 38 - 40;
+              shapes += `<rect x="${bx}" y="${y - h}" width="${w}" height="${h + 8}"/>`;
+              if (rnd() < 0.3) shapes += `<rect x="${bx + w * 0.6}" y="${y - h - 30}" width="5" height="32"/>`;
+            }
+          }
+        }
+      }
+      const div = document.createElement("div");
+      div.className = "layer";
+      div.style.height = `${layer.height}vh`;
+      div.style.animationDuration = `${layer.speed}s`;
+      div.innerHTML = `<svg viewBox="0 0 ${2 * W} 300" preserveAspectRatio="none" fill="${layer.color}"><path d="${d}"/>${shapes}</svg>`;
+      loading.insertBefore(div, document.getElementById("ash"));
+    }
+
+    // A few specks of ash drifting up in the warm light. Few and faint, so they never fill the screen.
+    const ash = document.getElementById("ash");
+    const ctx = ash.getContext("2d");
+    const specks = Array.from({ length: 40 }, () => ({ x: Math.random(), y: Math.random(), r: 0.6 + Math.random() * 1.6, v: 0.01 + Math.random() * 0.025, a: 0.15 + Math.random() * 0.35 }));
+    let last = performance.now();
+    const draw = (now) => {
+      if (!loading.isConnected) return;
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      ash.width = ash.clientWidth;
+      ash.height = ash.clientHeight;
+      for (const s of specks) {
+        s.y -= s.v * dt;
+        s.x += (0.012 + 0.008 * Math.sin(now / 1700 + s.r * 9)) * dt;
+        if (s.y < -0.02) Object.assign(s, { y: 1.02, x: Math.random() });
+        ctx.fillStyle = `rgba(255, 190, 130, ${s.a})`;
+        ctx.beginPath();
+        ctx.arc((s.x % 1) * ash.width, s.y * ash.height, s.r, 0, 7);
+        ctx.fill();
+      }
+      requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
+
+    const tips = [
+      "Hold more outposts than the enemy. Every second it puts round points on your side.",
+      "A held outpost heals you and fills up your ammo.",
+      "Run and tap S to roll.",
+      "Run at a low wall to vault over it.",
+      "Press W at the foot of the stairs to go up.",
+      "Press E over a fallen teammate to bring them back.",
+      "B opens your loadout. Tab shows the scores.",
+    ];
+    let shownTip = Math.floor(Math.random() * tips.length);
+    tip.textContent = tips[shownTip];
+    const tipTimer = setInterval(() => {
+      tip.style.opacity = 0;
+      setTimeout(() => { shownTip = (shownTip + 1) % tips.length; tip.textContent = tips[shownTip]; tip.style.opacity = 1; }, 500);
+    }, 5000);
+
+    const show = (part, text) => {
+      fill.style.width = `${Math.round(part * 100)}%`;
+      status.textContent = text;
+    };
+
     new MutationObserver((_, observer) => {
-      const canvas = document.querySelector("canvas");
+      const canvas = document.querySelector("canvas:not(#ash)");
       if (!canvas) return;
       observer.disconnect();
-      document.getElementById("loading").remove();
       canvas.tabIndex = 0;
       canvas.focus();
       canvas.addEventListener("pointerdown", () => canvas.focus());
     }).observe(document.body, { childList: true });
 
+    // The first frames are black while the shaders compile, so the screen stays until the game says it drew.
+    const waitForGame = () => {
+      if (window.kickbackReady) {
+        show(1, "Ready");
+        clearInterval(tipTimer);
+        loading.classList.add("gone");
+        setTimeout(() => loading.remove(), 1000);
+        return;
+      }
+      requestAnimationFrame(waitForGame);
+    };
+
     import init from "./kickback.js";
-    init().catch((e) => {
+    try {
+      const response = await fetch("./kickback_bg.wasm");
+      const total = Number(response.headers.get("x-raw-length") || response.headers.get("content-length")) || 0;
+      const reader = response.body.getReader();
+      const chunks = [];
+      let received = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        if (total) show(0.85 * Math.min(1, received / total), `Loading ${Math.min(100, Math.round((100 * received) / total))}%`);
+      }
+      show(0.92, "Starting");
+      waitForGame();
+      await init({ module_or_path: new Response(new Blob(chunks), { headers: { "Content-Type": "application/wasm" } }) });
+    } catch (e) {
       if (!String(e).includes("Using exceptions for control flow")) {
-        document.getElementById("loading")?.replaceChildren("Failed to start: " + e);
+        status.textContent = "Failed to start: " + e;
         throw e;
       }
-    });
+    }
   </script>
 </body>
 </html>

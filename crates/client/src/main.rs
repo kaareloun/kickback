@@ -122,6 +122,15 @@ pub fn config_file(_: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// The page keeps its loading screen up until this: the first frames are black while the shaders compile.
+#[cfg(target_arch = "wasm32")]
+fn tell_page_ready(frames: Res<bevy::diagnostic::FrameCount>, mut told: Local<bool>) {
+    if !*told && frames.0 >= 30 {
+        *told = true;
+        let _ = js_sys::Reflect::set(&web_sys::window().expect("browser window"), &"kickbackReady".into(), &true.into());
+    }
+}
+
 /// How close over the head a bullet must pass to be heard whizzing by.
 const NEAR_MISS: f32 = 110.0;
 
@@ -239,6 +248,8 @@ fn main() {
         .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>)))
         .add_plugins(net_client::NetClientPlugin)
         .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin, water::WaterPlugin, paint::PaintPlugin));
+    #[cfg(target_arch = "wasm32")]
+    app.add_systems(Update, tell_page_ready);
     #[cfg(feature = "audio")]
     app.add_plugins(audio::AudioPlugin);
     #[cfg(feature = "background")]

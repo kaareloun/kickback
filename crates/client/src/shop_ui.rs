@@ -5,7 +5,7 @@ use bevy::{
     window::{CursorOptions, PrimaryWindow},
 };
 use kickback_sim::{
-    GRENADE_LIMIT, GrenadeKind, PlayerId, Soldier, Team, WeaponKind, World,
+    Event, GRENADE_LIMIT, GrenadeKind, PlayerId, Soldier, Team, WeaponKind, World,
     net::ClientMsg,
     rules::MAX_SPREE,
     shop::{self, Cosmetic, Loadout, Slot},
@@ -13,7 +13,7 @@ use kickback_sim::{
 };
 
 use crate::{
-    LocalPlayer, Sim,
+    LocalPlayer, Sim, SimEvent,
     net_client::{NetStatus, ToServer},
 };
 
@@ -79,7 +79,7 @@ enum Press {
 
 /// What a click does, the background while hovered and the background otherwise.
 #[derive(Component)]
-struct ShopButton(Press, Color, Color);
+pub struct ShopButton(Press, Color, Color);
 
 /// How far the menu has slid in, 0 to 1.
 #[derive(Component)]
@@ -149,9 +149,23 @@ fn setup(mut commands: Commands) {
     ));
 }
 
-/// B opens and closes it.
-fn toggle(keys: Res<ButtonInput<KeyCode>>, mut open: ResMut<ShopOpen>, cursor: Option<Single<&mut CursorOptions, With<PrimaryWindow>>>) {
+/// B opens and closes it. It also opens when the player dies, and closes again when the player is back up.
+fn toggle(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut open: ResMut<ShopOpen>,
+    mut events: MessageReader<SimEvent>,
+    me: Res<LocalPlayer>,
+    sim: Res<Sim>,
+    mut opened_on_death: Local<bool>,
+    cursor: Option<Single<&mut CursorOptions, With<PrimaryWindow>>>,
+) {
+    if events.read().any(|e| matches!(e.0, Event::Killed { victim, .. } if victim == me.0)) && !open.0 {
+        (open.0, *opened_on_death) = (true, true);
+    } else if *opened_on_death && sim.0.soldier(me.0).is_some_and(|s| s.alive) {
+        (open.0, *opened_on_death) = (false, false);
+    }
     if keys.just_pressed(KeyCode::KeyB) {
+        *opened_on_death = false;
         open.0 = !open.0;
     } else if open.0 && keys.just_pressed(KeyCode::Escape) {
         open.0 = false;
@@ -285,7 +299,11 @@ fn keys_pick(
 }
 
 fn buy_clock(sim: &World, s: &Soldier) -> &'static str {
-    if kickback_sim::rules::can_buy(sim, s) { "YOU CAN CHANGE GEAR HERE" } else { "CHANGE GEAR IN YOUR BASE OR AT A FOB YOU HOLD" }
+    match () {
+        _ if !s.alive => "PICK THE GEAR YOU COME BACK WITH",
+        _ if kickback_sim::rules::can_buy(sim, s) => "YOU CAN CHANGE GEAR HERE",
+        _ => "CHANGE GEAR IN YOUR BASE OR AT A FOB YOU HOLD",
+    }
 }
 
 /// What the loadout menu shows of a soldier. It is rebuilt when this changes.
@@ -296,6 +314,8 @@ struct Shown {
     spree: u32,
     team: Team,
     can_buy: bool,
+    /// Free gear can also be picked while dead, for the next spawn.
+    can_pick: bool,
     primary: Option<WeaponKind>,
     secondary: WeaponKind,
     grenades: [u8; 3],
@@ -309,9 +329,11 @@ impl Shown {
             spree: s.spree,
             team: s.team,
             can_buy,
-            primary: s.has_primary().then_some(s.weapon.kind),
-            secondary: s.secondary.kind,
-            grenades: s.grenades,
+            can_pick: can_buy || !s.alive,
+            // A dead soldier sees the gear of the next spawn.
+            primary: if s.alive { s.has_primary().then_some(s.weapon.kind) } else { (s.kit.primary != WeaponKind::Pistol).then_some(s.kit.primary) },
+            secondary: if s.alive { s.secondary.kind } else { s.kit.secondary },
+            grenades: if s.alive { s.grenades } else { s.kit.grenades },
         }
     }
 }
@@ -363,7 +385,7 @@ fn rebuild(mut commands: Commands, tab: Res<Tab>, sim: Res<Sim>, me: Res<LocalPl
                 });
 
             p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, ..default() }).with_children(|p| {
-                p.spawn(caps(buy_clock(&sim.0, s), 12.0, if shown.can_buy { GOLD } else { DIM }));
+                p.spawn(caps(buy_clock(&sim.0, s), 12.0, if shown.can_pick { GOLD } else { DIM }));
                 p.spawn(Node { align_items: AlignItems::Center, column_gap: px(8), ..default() }).with_children(|p| {
                     p.spawn(keycap("B", DIM));
                     p.spawn(caps("CLOSE", 12.0, DIM));
@@ -399,7 +421,7 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
         p.spawn(column()).with_children(|p| {
             section_head(p, "PRIMARY", "FREE   1 TO 9", accent, true);
             for (n, kind) in free(&WeaponKind::PRIMARIES).into_iter().enumerate() {
-                let pick = (shown.can_buy && !owned(kind)).then_some(Action::BuyWeapon(kind));
+                let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
                 weapon_row(p, kind, (n + 1).to_string(), owned(kind), pick, "FREE".into(), accent, top);
             }
         });
@@ -407,12 +429,12 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
             section_head(p, "SIDEARM", "FREE   SHIFT 1 TO 9", accent, true);
             let sidearms = free(&WeaponKind::SECONDARIES);
             for (n, &kind) in sidearms.iter().enumerate() {
-                let pick = (shown.can_buy && !owned(kind)).then_some(Action::BuyWeapon(kind));
+                let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
                 weapon_row(p, kind, format!("S{}", n + 1), owned(kind), pick, "FREE".into(), accent, top);
             }
             for (i, kind) in GrenadeKind::ALL.into_iter().enumerate() {
                 let count = shown.grenades[i];
-                let pick = (shown.can_buy && count < GRENADE_LIMIT).then_some(Action::BuyGrenade(kind));
+                let pick = (shown.can_pick && count < GRENADE_LIMIT).then_some(Action::BuyGrenade(kind));
                 grenade_row(p, kind, format!("S{}", sidearms.len() + i + 1), count, pick);
             }
             p.spawn(Node { height: px(22), ..default() });

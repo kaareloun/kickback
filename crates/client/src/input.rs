@@ -33,6 +33,7 @@ fn send_input(
     mut sim: ResMut<Sim>,
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
+    #[cfg(feature = "shop_ui")] shop_buttons: Query<&bevy::picking::hover::Hovered, With<crate::shop_ui::ShopButton>>,
     #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
 ) {
     #[cfg(feature = "menu")]
@@ -49,7 +50,9 @@ fn send_input(
     let mut overlay = false;
     #[cfg(feature = "shop_ui")]
     {
-        overlay |= shop.0;
+        // The loadout opens on death. A click that misses its buttons still respawns.
+        let dead = sim.0.soldier(me.0).is_some_and(|s| !s.alive);
+        overlay |= shop.0 && !(dead && !shop_buttons.iter().any(|h| h.get()));
     }
     #[cfg(feature = "scoreboard")]
     {
@@ -60,7 +63,6 @@ fn send_input(
     let input = Input {
         move_x: keys.pressed(KeyCode::KeyD) as i8 - keys.pressed(KeyCode::KeyA) as i8,
         jump: keys.pressed(KeyCode::KeyW),
-        jet: mouse.pressed(MouseButton::Right) && !overlay,
         crouch: any(&[KeyCode::KeyS, KeyCode::ControlLeft, KeyCode::ControlRight]),
         fire: mouse.pressed(MouseButton::Left) && !overlay,
         reload: keys.pressed(KeyCode::KeyR),

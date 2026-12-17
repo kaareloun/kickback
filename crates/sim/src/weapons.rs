@@ -88,18 +88,17 @@ impl WeaponKind {
 
     pub fn price(self) -> u32 {
         match self {
-            WeaponKind::GrenadeLauncher => 2,
-            WeaponKind::Lmg | WeaponKind::Rocket => 3,
-            WeaponKind::Minigun => 5,
+            WeaponKind::GrenadeLauncher | WeaponKind::Lmg | WeaponKind::Rocket => 2,
+            WeaponKind::Minigun => 3,
             _ => 0,
         }
     }
 
-    /// Spare rounds on spawn and after a resupply: three magazines, more for single-shot launchers. The LAW has one shot.
+    /// Spare rounds on spawn and after a resupply: three magazines, two for the grenade launcher. The LAW has one shot.
     pub fn full_spare(self) -> u16 {
         match self {
             WeaponKind::Rocket => 0,
-            WeaponKind::GrenadeLauncher => 5,
+            WeaponKind::GrenadeLauncher => 12,
             _ => self.stats().mag * 3,
         }
     }
@@ -208,15 +207,15 @@ impl WeaponKind {
                 name: "Grenade launcher",
                 damage: 0.0,
                 pellets: 1,
-                fire_interval: 0.9,
-                automatic: false,
-                mag: 1,
-                reload: 2.2,
+                fire_interval: 0.3,
+                automatic: true,
+                mag: 6,
+                reload: 3.2,
                 bullet_speed: 950.0,
-                spread: 0.01,
+                spread: 0.03,
                 kick: 0.0875,
                 barrel: 24.0,
-                blast: Some(Blast { radius: 130.0, damage: 120.0, gravity: 1.0 }),
+                blast: Some(Blast { radius: 115.0, damage: 95.0, gravity: 1.0 }),
             },
             WeaponKind::Rocket => WeaponStats {
                 name: "LAW",

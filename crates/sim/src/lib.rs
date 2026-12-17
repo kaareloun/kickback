@@ -28,8 +28,8 @@ pub type PlayerId = u32;
 pub struct Input {
     /// -1 left, 0 none, 1 right.
     pub move_x: i8,
+    /// W: jump, or step onto stairs at their foot.
     pub jump: bool,
-    pub jet: bool,
     pub crouch: bool,
     pub fire: bool,
     pub reload: bool,
@@ -147,8 +147,10 @@ pub struct Soldier {
     pub roll_left: f32,
     /// Seconds until the next roll may start.
     pub roll_cooldown: f32,
-    /// Seconds left of a backflip. 0 = not flipping.
-    pub flip_left: f32,
+    /// On the stairs along a back wall: no gravity and no walls, the feet follow the steps.
+    pub on_stairs: bool,
+    /// Seconds left of a vault over a low obstacle. 0 = not vaulting.
+    pub vault_left: f32,
     /// Seconds left in which a jump still works after leaving the ground.
     pub coyote_left: f32,
     /// Seconds left in which an early jump press fires on landing.
@@ -168,7 +170,6 @@ pub struct Soldier {
     /// The server has no input from this player for this tick. The soldier then waits instead of moving
     /// on an old input, so the client's prediction of its own soldier stays exact.
     pub input_missing: bool,
-    pub jet_fuel: f32,
     pub weapon: WeaponState,
     /// The pistol. `weapon` stays the primary. A soldier without a primary has a pistol kind there too.
     pub secondary: WeaponState,
@@ -178,6 +179,8 @@ pub struct Soldier {
     pub holding: Option<GrenadeKind>,
     /// Grenades carried, indexed by `GrenadeKind as usize`.
     pub grenades: [u8; 3],
+    /// The free gear the player last picked. Every spawn hands it out again.
+    pub kit: Kit,
     /// Seconds fire has been held with a grenade in hand, up to `grenades::WINDUP_SECONDS`.
     pub grenade_charge: f32,
     /// Seconds of blindness left from a flashbang.
@@ -193,8 +196,10 @@ pub struct Soldier {
     pub loadout: shop::Loadout,
     pub kills: u32,
     pub deaths: u32,
-    /// Points for the scoreboard: kills and FOB captures.
+    /// Points for the scoreboard: kills, FOB captures and suppressed enemies.
     pub score: u32,
+    /// How pinned down by near misses this soldier is. It pays the shooter at 1, then must fall below 1 to pay again.
+    pub pinned: f32,
     pub last_attacker: Option<PlayerId>,
     pub input: Input,
     /// Input of the last tick, to find new presses.
@@ -249,6 +254,14 @@ impl Soldier {
     }
 }
 
+/// Free gear to spawn with. A pistol as primary means no primary, as in `Soldier::weapon`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kit {
+    pub primary: WeaponKind,
+    pub secondary: WeaponKind,
+    pub grenades: [u8; 3],
+}
+
 #[derive(Clone, Debug)]
 pub struct Grenade {
     pub id: u32,
@@ -292,7 +305,8 @@ pub enum Event {
     Jumped { id: PlayerId },
     Landed { id: PlayerId, speed: f32 },
     Rolled { id: PlayerId },
-    Flipped { id: PlayerId },
+    /// A vault started. `hand` is where the hand goes down on the obstacle.
+    Vaulted { id: PlayerId, hand: Vec2 },
     WeaponSwitched { id: PlayerId, secondary: bool },
     GrenadeThrown { id: PlayerId, pos: Vec2 },
     GrenadeBounced { pos: Vec2, speed: f32 },
@@ -302,6 +316,8 @@ pub enum Event {
     GunPickedUp { id: PlayerId },
     /// A team took a FOB.
     Captured { fob: u8, team: Team },
+    /// Enough near misses from `by` pinned `victim` down.
+    Suppressed { by: PlayerId, victim: PlayerId },
     /// A spectator called artillery. It lands after `artillery::FALL_SECONDS`.
     StrikeCalled { pos: Vec2 },
     StrikeLanded { pos: Vec2 },
@@ -330,7 +346,7 @@ pub struct World {
     /// What each team made of itself after its round wins. By `Team::index`.
     pub banners: [rules::Banner; 2],
     /// Who may make each part of the banner now, by `rules::Part`: from a round win until the next round starts.
-    pub makers: [Option<PlayerId>; 3],
+    pub makers: [Option<PlayerId>; 2],
     pub soldiers: Vec<Soldier>,
     pub bullets: Vec<Bullet>,
     pub grenades: Vec<Grenade>,
@@ -346,8 +362,10 @@ pub struct World {
     pub attackers: Team,
     /// Seconds left of the round start, when nobody can move or shoot.
     pub freeze_left: f32,
-    /// Seconds left in the round. Then the team with more ground wins.
+    /// Seconds left in the round. Then the team with more round points wins.
     pub round_left: f32,
+    /// Red and Blue round points, from holding more FOBs than the enemy. `rules::ROUND_POINTS` wins the round.
+    pub round_points: [f32; 2],
     /// Who holds each FOB, left to right: 1 Red, -1 Blue, between while it changes hands.
     pub territory: [f32; rules::FOBS],
     /// Seconds left of the pause after a round. 0 = the round runs.
@@ -368,7 +386,7 @@ impl World {
             tick: 0,
             water: water::initial_depth(&map),
             banners: Default::default(),
-            makers: [None; 3],
+            makers: [None; 2],
             map,
             soldiers: Vec::new(),
             bullets: Vec::new(),
@@ -383,6 +401,7 @@ impl World {
             attackers: Team::Red,
             freeze_left: rules::FREEZE_SECONDS,
             round_left: rules::ROUND_SECONDS,
+            round_points: [0.0; 2],
             territory: [0.0; rules::FOBS],
             round_over_in: 0.0,
             rng,
@@ -421,7 +440,8 @@ impl World {
             prone: false,
             roll_left: 0.0,
             roll_cooldown: 0.0,
-            flip_left: 0.0,
+            on_stairs: false,
+            vault_left: 0.0,
             coyote_left: 0.0,
             jump_buffer: 0.0,
             facing: 1.0,
@@ -432,12 +452,12 @@ impl World {
             new_joiner: true,
             respawn_in: 0.0,
             input_missing: false,
-            jet_fuel: 1.0,
             weapon: pistol.clone(),
             secondary: pistol,
             using_secondary: true,
             holding: None,
             grenades: [0; 3],
+            kit: Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol, grenades: [0; 3] },
             grenade_charge: 0.0,
             flashed: 0.0,
             under_water: 0.0,
@@ -449,6 +469,7 @@ impl World {
             deaths: 0,
             score: 0,
             last_attacker: None,
+            pinned: 0.0,
             input: Input::default(),
             prev_input: Input::default(),
             view_delay_ticks: 0,

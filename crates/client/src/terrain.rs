@@ -58,7 +58,7 @@ fn rebuild_terrain(
     mut commands: Commands,
     sim: Res<Sim>,
     mut built: Local<Option<(u64, u32)>>,
-    mut live: Local<Option<[Handle<Mesh>; 4]>>,
+    mut live: Local<Option<[Handle<Mesh>; 5]>>,
     old: Query<Entity, With<Terrain>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -71,7 +71,7 @@ fn rebuild_terrain(
     }
     // A hit changes the ground, the crates and the walls of fallen houses. Writing into the meshes in place avoids
     // a frame without terrain. So the meshes stay in the main world too.
-    if let (Some((seed, _)), Some([ground, front, crates, back])) = (*built, live.as_ref())
+    if let (Some((seed, _)), Some([ground, front, crates, back, stairs])) = (*built, live.as_ref())
         && seed == map.seed
     {
         *built = Some(key);
@@ -87,6 +87,9 @@ fn rebuild_terrain(
         if let Some(mut mesh) = meshes.get_mut(back) {
             *mesh = back_mesh(map);
         }
+        if let Some(mut mesh) = meshes.get_mut(stairs) {
+            *mesh = stair_mesh(map);
+        }
         return;
     }
     *built = Some(key);
@@ -98,7 +101,14 @@ fn rebuild_terrain(
     let front = meshes.add(front_mesh(map));
     let crates = meshes.add(crate_mesh(map));
     let back = meshes.add(back_mesh(map));
-    *live = Some([ground.clone(), front.clone(), crates.clone(), back.clone()]);
+    let stairs = meshes.add(stair_mesh(map));
+    *live = Some([ground.clone(), front.clone(), crates.clone(), back.clone(), stairs.clone()]);
+    commands.spawn((
+        Terrain,
+        Mesh2d(stairs),
+        MeshMaterial2d(color_materials.add(ColorMaterial::default())),
+        Transform::from_xyz(0.0, 0.0, z::BACKDROPS + 1.0),
+    ));
     commands.spawn((
         Terrain,
         Mesh2d(crates),
@@ -256,6 +266,46 @@ fn crate_mesh(map: &Map) -> Mesh {
             let scuff = shade(body, 1.35).with_w(0.5);
             let (p, c) = rect(p, p + Vec2::new(3.0 + rng.f32() * 7.0, 0.8), scuff, scuff);
             quad(p, c);
+        }
+    }
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col);
+    mesh.asset_usage = RenderAssetUsages::default();
+    mesh
+}
+
+/// Steel stairs on the back wall: a stringer, open treads, and a handrail on posts. Drawn behind the soldiers
+/// and the floors, like the wall they stand against.
+fn stair_mesh(map: &Map) -> Mesh {
+    let mut pos: Vec<[f32; 3]> = Vec::new();
+    let mut col: Vec<[f32; 4]> = Vec::new();
+    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
+    let mut quad = |q: [Vec2; 4], c: Vec4| {
+        for i in [0, 1, 2, 0, 2, 3] {
+            pos.push(q[i].extend(0.0).to_array());
+            col.push(c.to_array());
+        }
+    };
+    let (stringer, tread, edge, rail) = (srgb(0.1, 0.1, 0.11), srgb(0.19, 0.19, 0.2), srgb(0.38, 0.38, 0.39), srgb(0.13, 0.13, 0.14));
+    let band = |a: Vec2, b: Vec2, lo: f32, hi: f32| [a + Vec2::Y * lo, b + Vec2::Y * lo, b + Vec2::Y * hi, a + Vec2::Y * hi];
+    let rect = |min: Vec2, max: Vec2| [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
+    for st in &map.stairs {
+        let (foot, top) = (st.foot, st.top);
+        quad(band(foot, top, -13.0, -1.0), stringer);
+        let steps = ((top.y - foot.y) / 20.0).round().max(1.0);
+        let run = (top.x - foot.x) / steps;
+        for i in 1..=steps as usize {
+            let nose = foot + (top - foot) * (i as f32 / steps);
+            let back = nose.x - run;
+            let (x0, x1) = (back.min(nose.x) - 3.0, back.max(nose.x) + 3.0);
+            quad(rect(Vec2::new(x0, nose.y - 6.0), Vec2::new(x1, nose.y)), tread);
+            quad(rect(Vec2::new(x0, nose.y - 1.5), Vec2::new(x1, nose.y)), edge);
+        }
+        // The rail follows the steps at hand height, with a post at each end and in the middle.
+        quad(band(foot, top, 34.0, 37.5), rail);
+        for p in [foot, (foot + top) * 0.5, top] {
+            quad(rect(Vec2::new(p.x - 1.5, p.y - 2.0), Vec2::new(p.x + 1.5, p.y + 37.0)), rail);
         }
     }
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())

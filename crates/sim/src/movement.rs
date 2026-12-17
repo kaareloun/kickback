@@ -3,7 +3,7 @@ use glam::Vec2;
 use crate::{BODY_RADIUS, CROUCH_HEIGHT, DT, Event, HEAD_RADIUS, Map, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, World};
 
 /// The whole game moves this much slower than Soldat. Speeds scale with it and accelerations with its
-/// square, so every jump arc and jet climb keeps its shape and only takes longer.
+/// square, so every jump arc keeps its shape and only takes longer.
 const PACE: f32 = 0.85;
 const GRAVITY: f32 = 1300.0 * PACE * PACE;
 const MAX_FALL: f32 = 1100.0 * PACE;
@@ -25,12 +25,24 @@ const JUMP_CUT: f32 = 0.6;
 const COYOTE_SECONDS: f32 = 0.1;
 /// A jump pressed this long before landing fires on landing.
 const JUMP_BUFFER_SECONDS: f32 = 0.12;
-const JET_ACCEL: f32 = 2300.0 * PACE * PACE;
-const JET_MAX_RISE: f32 = 320.0 * PACE;
-/// Jetting from the ground starts at this up speed, so the feet leave the ground at once.
-const JET_TAKEOFF: f32 = 140.0 * PACE;
-const JET_SECONDS: f32 = 1.4 / PACE;
-const JET_REFILL_SECONDS: f32 = 2.5;
+/// Sideways speed on the stairs. They are steep, so the climb is about twice as fast.
+const STAIR_SPEED: f32 = 110.0 * PACE;
+/// How far to the side, and how far above or below the feet, a step can be for a soldier to get onto the stairs.
+const STAIR_REACH: f32 = 24.0;
+const STAIR_RISE: f32 = 40.0;
+/// Most a soldier moves per tick to get from the floor onto the steps, so getting on is a quick step, not a jump cut.
+const STAIR_EASE: f32 = 8.0;
+/// A vault: a hand on a low obstacle ahead, the body lifted onto it, then pushed on over it.
+pub const VAULT_SECONDS: f32 = 0.45;
+/// The lift takes this long, straight up to the top of the obstacle, so the feet never catch its edge.
+const VAULT_RISE: f32 = 0.14;
+/// Lower ledges are walked up. Higher ones need a jump.
+const VAULT_MIN: f32 = STEP_UP + 2.0;
+const VAULT_MAX: f32 = 52.0;
+/// A full run vaults when the obstacle gets close. W vaults from further away.
+const VAULT_RUN_REACH: f32 = 36.0;
+const VAULT_JUMP_REACH: f32 = 48.0;
+const VAULT_HOP: f32 = 130.0;
 const ROLL_SPEED: f32 = 390.0 * PACE;
 const ROLL_EASE: f32 = 0.3;
 /// A roll needs at least this much speed along the move key.
@@ -38,8 +50,6 @@ const ROLL_MIN_SPEED: f32 = 100.0 * PACE;
 pub const ROLL_SECONDS: f32 = 0.4 / PACE;
 /// Counted from the start of a roll.
 const ROLL_COOLDOWN: f32 = 0.8 / PACE;
-const FLIP_SPEED: Vec2 = Vec2::new(230.0 * PACE, 500.0 * PACE);
-pub const FLIP_SECONDS: f32 = 0.55 / PACE;
 /// Ground with a flatter normal than this is a wall you slide down.
 const WALKABLE: f32 = 0.55;
 /// How far a running soldier sticks down to the ground on a downhill or over a crest.
@@ -53,7 +63,7 @@ const LANDED_EVENT_SPEED: f32 = 250.0 * PACE;
 /// Rising slower than this still lands on ground under the feet.
 const LAND_RISE_SPEED: f32 = 40.0;
 
-/// Moves every living soldier one tick: run, jump, jet, gravity and wall collision.
+/// Moves every living soldier one tick: run, jump, stairs, gravity and wall collision.
 pub fn step(world: &mut World) {
     for s in world.soldiers.iter_mut().filter(|s| s.alive && !s.input_missing) {
         move_soldier(&world.map, s, &mut world.events);
@@ -83,13 +93,15 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
 
     s.roll_left = (s.roll_left - DT).max(0.0);
     s.roll_cooldown = (s.roll_cooldown - DT).max(0.0);
-    s.flip_left = (s.flip_left - DT).max(0.0);
+    let was_lifting = s.vault_left > VAULT_SECONDS - VAULT_RISE;
+    s.vault_left = (s.vault_left - DT).max(0.0);
+    let lifting = s.vault_left > VAULT_SECONDS - VAULT_RISE;
 
     let was_grounded = s.grounded;
     let move_x = input.move_x.signum() as f32;
     let prone_pressed = input.prone && !s.prev_input.prone;
-    let get_up = prone_pressed || (input.jump && !s.prev_input.jump) || input.jet || !s.grounded;
-    if prone_pressed && !s.prone && s.grounded && s.roll_left == 0.0 {
+    let get_up = prone_pressed || (input.jump && !s.prev_input.jump) || !s.grounded;
+    if prone_pressed && !s.prone && s.grounded && s.roll_left == 0.0 && !s.on_stairs {
         s.prone = true;
         s.crouching = false;
     } else if s.prone && get_up && has_room(map, s.pos, CROUCH_HEIGHT) {
@@ -97,7 +109,7 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
         s.crouching = true;
     }
     let crouch_pressed = input.crouch && !s.prev_input.crouch;
-    if crouch_pressed && s.grounded && !s.prone && s.roll_cooldown == 0.0 && move_x != 0.0 && s.vel.x * move_x > ROLL_MIN_SPEED {
+    if crouch_pressed && s.grounded && !s.prone && !s.on_stairs && s.roll_cooldown == 0.0 && move_x != 0.0 && s.vel.x * move_x > ROLL_MIN_SPEED {
         s.roll_left = ROLL_SECONDS;
         s.roll_cooldown = ROLL_COOLDOWN;
         s.vel = s.vel.normalize() * s.vel.length().max(ROLL_SPEED);
@@ -113,6 +125,9 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
     s.jump_buffer = if jump_pressed { JUMP_BUFFER_SECONDS } else { (s.jump_buffer - DT).max(0.0) };
     s.coyote_left = if s.grounded { COYOTE_SECONDS } else { (s.coyote_left - DT).max(0.0) };
     let rolling = s.roll_left > 0.0;
+    if stairs(map, s, jump_pressed, crouch_pressed) {
+        return;
+    }
 
     if s.grounded {
         let n = s.ground_normal;
@@ -129,7 +144,13 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
             (move_x * speed, RUN_EASE)
         };
         s.vel = tangent * approach(along, target, ease);
-    } else {
+    } else if was_lifting && !lifting {
+        // On top of the obstacle: the hand pushes the body on over it.
+        s.vel.y = VAULT_HOP;
+        if move_x != 0.0 {
+            s.vel.x = move_x * s.vel.x.abs().max(RUN_SPEED);
+        }
+    } else if !lifting {
         let (target, ease) = if move_x == 0.0 {
             (0.0, AIR_DRIFT_EASE)
         } else if s.vel.x * move_x < RUN_SPEED {
@@ -142,33 +163,30 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
 
     let mut lifted = false;
     let can_jump = !s.prone && (s.grounded || s.coyote_left > 0.0 || wedged(map, s));
-    if can_jump && s.grounded && jump_pressed && move_x == -s.facing && s.flip_left == 0.0 {
-        s.vel = Vec2::new(move_x * FLIP_SPEED.x, FLIP_SPEED.y);
-        s.flip_left = FLIP_SECONDS;
-        events.push(Event::Flipped { id: s.id });
+    let vault_reach = if s.jump_buffer > 0.0 {
+        VAULT_JUMP_REACH
+    } else if s.vel.x * move_x > RUN_SPEED * 0.8 {
+        VAULT_RUN_REACH
+    } else {
+        0.0
+    };
+    let vault = if s.grounded && !s.crouching && !s.prone && move_x != 0.0 && vault_reach > 0.0 { vault_spot(map, s.pos, move_x, vault_reach) } else { None };
+    if let Some((d, h)) = vault {
+        s.vel = Vec2::new(move_x * ((d - BODY_RADIUS - 1.0).max(0.0) / VAULT_RISE).min(RUN_SPEED), (h + 4.0) / VAULT_RISE);
+        s.vault_left = VAULT_SECONDS;
+        events.push(Event::Vaulted { id: s.id, hand: s.pos + Vec2::new(move_x * (d + 4.0), h) });
         lifted = true;
     } else if can_jump && (s.jump_buffer > 0.0 || (input.jump && s.grounded)) {
         s.vel.y = JUMP_SPEED;
         events.push(Event::Jumped { id: s.id });
         lifted = true;
-    } else if !input.jump && s.prev_input.jump && !input.jet && s.vel.y > 0.0 && s.vel.y <= JUMP_SPEED {
+    } else if !input.jump && s.prev_input.jump && s.vel.y > 0.0 && s.vel.y <= JUMP_SPEED && s.vault_left == 0.0 {
         s.vel.y *= JUMP_CUT;
     }
     if lifted {
         (s.jump_buffer, s.coyote_left) = (0.0, 0.0);
     }
-
-    if input.jet && s.jet_fuel > 0.0 && !s.prone {
-        if s.grounded {
-            s.vel.y = s.vel.y.max(JET_TAKEOFF);
-        }
-        if s.vel.y < JET_MAX_RISE {
-            s.vel.y += JET_ACCEL * DT;
-        }
-        s.jet_fuel = (s.jet_fuel - DT / JET_SECONDS).max(0.0);
-        lifted = true;
-    }
-    if lifted || !s.grounded {
+    if (lifted || !s.grounded) && s.vault_left <= VAULT_SECONDS - VAULT_RISE {
         s.vel.y = (s.vel.y - GRAVITY * DT).max(-MAX_FALL);
     }
     let fall_speed = -s.vel.y;
@@ -195,7 +213,7 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
 
     let ground = if was_grounded && !lifted {
         find_ground(map, s.pos, SNAP)
-    // Sliding into a slope or a wall leaves a small upward speed. Only a real jump or jet skips landing.
+    // Sliding into a slope or a wall leaves a small upward speed. Only a real jump skips landing.
     } else if s.vel.y <= LAND_RISE_SPEED {
         find_ground(map, s.pos, 1.0)
     } else {
@@ -207,7 +225,6 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
             remove_into(&mut s.vel, n);
             s.grounded = true;
             s.ground_normal = n;
-            s.jet_fuel = (s.jet_fuel + DT / JET_REFILL_SECONDS).min(1.0);
             if !was_grounded && fall_speed > LANDED_EVENT_SPEED {
                 events.push(Event::Landed { id: s.id, speed: fall_speed });
             }
@@ -217,6 +234,66 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
             s.ground_normal = Vec2::Y;
         }
     }
+}
+
+/// The stairs along a back wall. W at the foot or S at the top steps on. On them W and S, or A and D, walk up
+/// and down. W stops at the top, so a held W does not jump on the floor above; A or D walks on off the stairs.
+/// The feet follow the steps and nothing collides. Returns true while on the stairs: this tick's move is done.
+fn stairs(map: &Map, s: &mut Soldier, jump_pressed: bool, crouch_pressed: bool) -> bool {
+    let input = s.input;
+    let move_x = input.move_x.signum() as f32;
+    let Some((st, step)) = map.stair_near(s.pos) else {
+        s.on_stairs = false;
+        return false;
+    };
+    let rise = step.y - s.pos.y;
+    let reach = (step.x - s.pos.x).abs() < STAIR_REACH;
+    if !s.on_stairs {
+        if s.prone || s.roll_left > 0.0 || !reach {
+            return false;
+        }
+        let on = if s.grounded {
+            (jump_pressed && (-6.0..STAIR_RISE).contains(&rise)) || (crouch_pressed && move_x == 0.0 && (-STAIR_RISE..6.0).contains(&rise))
+        } else {
+            // Falling past the steps with W or S held lands on them, so a jump next to the stairs still gets on.
+            (input.jump || input.crouch) && s.vel.y <= 0.0 && (s.vel.y * DT - 4.0..=2.0).contains(&rise)
+        };
+        if !on {
+            return false;
+        }
+        (s.on_stairs, s.grounded) = (true, true);
+    } else if !reach || rise.abs() > STAIR_RISE + STAIR_EASE {
+        // The building fell.
+        s.on_stairs = false;
+        return false;
+    }
+    (s.crouching, s.prone, s.jump_buffer) = (false, false, 0.0);
+    let up_x = (st.top.x - st.foot.x).signum();
+    let push = if move_x != 0.0 { move_x * up_x } else { input.jump as u8 as f32 - input.crouch as u8 as f32 };
+    let x = s.pos.x + push * up_x * STAIR_SPEED * DT;
+    let t = (x - st.foot.x) / (st.top.x - st.foot.x);
+    let off = if t <= 0.0 && push < 0.0 {
+        Some(st.foot)
+    } else if t >= 1.0 && push > 0.0 && move_x != 0.0 {
+        Some(st.top + Vec2::X * up_x * 4.0)
+    } else {
+        None
+    };
+    if let Some(at) = off {
+        s.on_stairs = false;
+        s.pos = at;
+        s.vel = Vec2::new(move_x * STAIR_SPEED, 0.0);
+        s.ground_normal = Vec2::Y;
+        return true;
+    }
+    let x = x.clamp(st.foot.x.min(st.top.x), st.foot.x.max(st.top.x));
+    let to = s.pos + (Vec2::new(x, st.height_at(x).unwrap()) - s.pos).clamp_length_max(STAIR_EASE);
+    s.vel = (to - s.pos) / DT;
+    s.pos = to;
+    // The steps' slope, so the legs stand on them.
+    let along = (st.top - st.foot).normalize();
+    s.ground_normal = Vec2::new(-along.y, along.x) * up_x;
+    true
 }
 
 /// Highest walkable ground under the feet, from `STEP_UP` above them to `max_drop` below. Returns its y and normal.
@@ -244,6 +321,29 @@ fn approach(value: f32, target: f32, ease: f32) -> f32 {
 }
 
 /// The ray catches a ceiling the head circle is already past: the circle only collides from outside.
+/// A low obstacle in the way of a soldier with feet at `pos` running toward `dir`: how far ahead its face is
+/// and how high its top is over the feet. None when it is too low, too high, or has no room above it.
+fn vault_spot(map: &Map, pos: Vec2, dir: f32, reach: f32) -> Option<(f32, f32)> {
+    let knee = pos + Vec2::new(0.0, VAULT_MIN);
+    let face = map.raycast(knee, knee + Vec2::new(dir * reach, 0.0))?;
+    if face.normal.y > WALKABLE {
+        return None;
+    }
+    let over = pos + Vec2::new(0.0, VAULT_MAX + 4.0);
+    if map.raycast(over, over + Vec2::new(dir * (reach + 30.0), 0.0)).is_some() {
+        return None;
+    }
+    // A few probes past the face, so a sloped face still finds the top behind it.
+    let (x, top) = [4.0, 14.0, 24.0]
+        .into_iter()
+        .filter_map(|ahead| {
+            let x = face.point.x + dir * ahead;
+            map.raycast(Vec2::new(x, over.y), Vec2::new(x, knee.y)).map(|hit| (x, hit.point.y))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    has_room(map, Vec2::new(x, top), CROUCH_HEIGHT).then_some(((face.point.x - pos.x).abs(), top - pos.y))
+}
+
 fn has_room(map: &Map, pos: Vec2, height: f32) -> bool {
     map.raycast(pos + Vec2::new(0.0, PRONE_HEIGHT * 0.5), pos + Vec2::new(0.0, height + 1.0)).is_none()
         && map.push_out_circle(pos + Vec2::new(0.0, height - HEAD_RADIUS), HEAD_RADIUS).is_none()
@@ -374,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn crouch_while_running_rolls_and_jump_while_backing_off_flips() {
+    fn crouch_while_running_rolls_and_jump_while_backing_off_is_a_plain_jump() {
         let mut world = World::new(7);
         world.map = crate::Map::flat(2000.0, 0.0);
         let i = spawn(&mut world, Vec2::new(1000.0, 2.0));
@@ -389,8 +489,29 @@ mod tests {
         run(&mut world, 60);
         world.soldiers[i].input.jump = true;
         run(&mut world, 1);
-        assert!(world.events.iter().any(|e| matches!(e, Event::Flipped { .. })));
-        assert!(!world.events.iter().any(|e| matches!(e, Event::Jumped { .. })));
+        assert!(world.events.iter().any(|e| matches!(e, Event::Jumped { .. })));
+    }
+
+    #[test]
+    fn a_jump_beside_the_stairs_gets_on_and_they_lead_to_the_roof() {
+        let mut world = World::new(7);
+        let st = *world.map.stairs.iter().find(|st| st.building == Some(0)).unwrap();
+        // Under the stairs, where the step is higher than a stair can be stepped on from the floor.
+        let i = spawn(&mut world, Vec2::new(st.foot.x + (st.top.x - st.foot.x).signum() * 30.0, st.foot.y + 2.0));
+        run(&mut world, 20);
+        world.soldiers[i].input.jump = true;
+        run(&mut world, 300);
+        let s = &world.soldiers[i];
+        assert!(s.on_stairs, "held W stops at the top");
+        assert!(s.pos.distance(st.top) < 1.0);
+        world.soldiers[i].input.jump = false;
+        world.soldiers[i].input.move_x = (st.top.x - st.foot.x).signum() as i8;
+        run(&mut world, 20);
+        world.soldiers[i].input.move_x = 0;
+        run(&mut world, 30);
+        let s = &world.soldiers[i];
+        assert!(s.grounded && !s.on_stairs);
+        assert!((s.pos.y - st.top.y).abs() < 2.0, "on the roof, not fallen through the hatch: {}", s.pos.y);
     }
 
     #[test]
@@ -411,6 +532,22 @@ mod tests {
             run(&mut world, 30);
             assert!(!world.soldiers[i].prone);
         }
+    }
+
+    #[test]
+    fn a_full_run_vaults_over_a_waist_high_block_without_stopping() {
+        let mut world = World::new(7);
+        let mut map = crate::Map::flat(2000.0, 0.0);
+        for h in &mut map.ground[50..=52] {
+            *h = 40.0;
+        }
+        map.build_segments();
+        world.map = map;
+        let i = spawn(&mut world, Vec2::new(700.0, 2.0));
+        world.soldiers[i].input = Input { move_x: 1, aim: Vec2::new(2000.0, 30.0), ..Input::default() };
+        run(&mut world, 110);
+        assert!(world.soldiers[i].pos.x > 1100.0, "stuck at {}", world.soldiers[i].pos);
+        assert!(world.soldiers[i].vel.x > RUN_SPEED * 0.9);
     }
 
     #[test]

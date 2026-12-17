@@ -21,7 +21,8 @@ const OUT_QUEUE: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRE_RELEASE: Duration = Duration::from_millis(100);
 const STATUS_EVERY: Duration = Duration::from_secs(30);
-const BOARD_SAVE_EVERY: Duration = Duration::from_secs(60);
+/// Short, so a deploy that stops the server loses at most a few seconds of points.
+const BOARD_SAVE_EVERY: Duration = Duration::from_secs(10);
 /// Inputs waiting for their tick. More than this adds lag, so the oldest are dropped.
 /// The landing page. style.css is built from input.css and the classes in index.html with the Tailwind CLI:
 /// `tailwindcss -i input.css -o style.css --minify`.
@@ -82,8 +83,8 @@ async fn main() {
     serve(listener, seed).await;
 }
 
-/// The leaderboard as JSON, made by the game loop and served to the landing page.
-type BoardJson = Arc<Mutex<String>>;
+/// The leaderboard made by the game loop: JSON for the landing page, tab-separated lines for the game's menu.
+type BoardJson = Arc<Mutex<(String, String)>>;
 
 async fn serve(listener: TcpListener, seed: u64) {
     let (game_tx, game_rx) = mpsc::channel(4096);
@@ -107,14 +108,24 @@ async fn serve(listener: TcpListener, seed: u64) {
 async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, game: mpsc::Sender<ToGame>, board: BoardJson) {
     let _ = stream.set_nodelay(true);
     // The same port serves the landing page, so one domain carries both the page and the game.
-    if !matches!(timeout(IDLE_TIMEOUT, is_websocket(&stream)).await, Ok(true)) {
+    let Ok(Some(path)) = timeout(IDLE_TIMEOUT, websocket_path(&stream)).await else {
         let _ = timeout(IDLE_TIMEOUT, serve_page(&mut stream, &board)).await;
         return;
-    }
+    };
     let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE_BYTES)).max_frame_size(Some(MAX_MESSAGE_BYTES));
-    let Ok(Ok(ws)) = timeout(IDLE_TIMEOUT, tokio_tungstenite::accept_async_with_config(stream, Some(config))).await else {
+    let Ok(Ok(mut ws)) = timeout(IDLE_TIMEOUT, tokio_tungstenite::accept_async_with_config(stream, Some(config))).await else {
         return;
     };
+    // The game reads the leaderboard over a WebSocket: the desktop build has no HTTP client, only this one.
+    if path.starts_with("/leaderboard") {
+        let lines = board.lock().unwrap().1.clone();
+        let _ = timeout(IDLE_TIMEOUT, async {
+            let _ = ws.send(Message::Text(lines.into())).await;
+            let _ = ws.close(None).await;
+        })
+        .await;
+        return;
+    }
     let (mut sink, mut stream) = ws.split();
     let (out, mut out_rx) = mpsc::channel(OUT_QUEUE);
     if game.send(ToGame::Open { conn, addr, out }).await.is_err() {
@@ -156,14 +167,15 @@ async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, game: mp
     let _ = game.send(ToGame::Close { conn }).await;
 }
 
-/// Peeks at the request head without reading it, so the WebSocket handshake still sees all of it.
-async fn is_websocket(stream: &TcpStream) -> bool {
+/// The path of a WebSocket request, or None for a plain page request. Peeks at the request head without
+/// reading it, so the WebSocket handshake still sees all of it.
+async fn websocket_path(stream: &TcpStream) -> Option<String> {
     let mut buf = [0u8; 4096];
     loop {
-        let Ok(n) = stream.peek(&mut buf).await else { return false };
+        let n = stream.peek(&mut buf).await.ok()?;
         let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
         if head.contains("\r\n\r\n") || n == buf.len() || n == 0 {
-            return head.contains("upgrade: websocket");
+            return head.contains("upgrade: websocket").then(|| head.split_whitespace().nth(1).unwrap_or("/").to_string());
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -176,7 +188,7 @@ async fn serve_page(stream: &mut TcpStream, board: &BoardJson) {
     let path = request.split_whitespace().nth(1).unwrap_or("/");
     let path = path.split('?').next().unwrap_or("/");
     if path == "/leaderboard.json" {
-        let body = board.lock().unwrap().clone();
+        let body = board.lock().unwrap().0.clone();
         let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
         let _ = stream.write_all(head.as_bytes()).await;
         let _ = stream.write_all(body.as_bytes()).await;
@@ -188,11 +200,12 @@ async fn serve_page(stream: &mut TcpStream, board: &BoardJson) {
         return;
     }
     let web = path.strip_prefix("/play/").and_then(|name| web_file(name, &request));
-    let mut encoding = "";
+    let mut encoding = String::new();
     let (mut status, kind, mut body) = match (&web, LANDING.iter().find(|(p, ..)| *p == path)) {
-        (Some((kind, gzip, bytes)), _) => {
-            if *gzip {
-                encoding = "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n";
+        (Some((kind, raw, bytes)), _) => {
+            if let Some(raw) = raw {
+                // The loading screen shows download progress. It counts unzipped bytes, so it needs the unzipped size.
+                encoding = format!("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nX-Raw-Length: {raw}\r\n");
             }
             ("200 OK", *kind, &bytes[..])
         }
@@ -217,7 +230,8 @@ async fn serve_page(stream: &mut TcpStream, board: &BoardJson) {
 
 /// The browser build, read from `KICKBACK_WEB` (default `dist`). Only these files, so a path cannot leave the folder.
 /// A `.gz` next to a file is sent instead when the browser takes gzip: the game is 35 MB raw.
-fn web_file(name: &str, request: &str) -> Option<(&'static str, bool, Vec<u8>)> {
+/// Returns the kind, the unzipped size when it sends the `.gz`, and the bytes.
+fn web_file(name: &str, request: &str) -> Option<(&'static str, Option<u64>, Vec<u8>)> {
     let name = if name.is_empty() { "index.html" } else { name };
     let kind = match name {
         "index.html" => "text/html; charset=utf-8",
@@ -227,10 +241,13 @@ fn web_file(name: &str, request: &str) -> Option<(&'static str, bool, Vec<u8>)> 
     };
     let dir = std::path::PathBuf::from(std::env::var("KICKBACK_WEB").unwrap_or_else(|_| "dist".into()));
     let gzip = request.lines().any(|l| l.to_ascii_lowercase().starts_with("accept-encoding:") && l.contains("gzip"));
-    if gzip && let Ok(bytes) = std::fs::read(dir.join(format!("{name}.gz"))) {
-        return Some((kind, true, bytes));
+    if gzip
+        && let Ok(bytes) = std::fs::read(dir.join(format!("{name}.gz")))
+        && let Ok(raw) = std::fs::metadata(dir.join(name))
+    {
+        return Some((kind, Some(raw.len()), bytes));
     }
-    std::fs::read(dir.join(name)).ok().map(|bytes| (kind, false, bytes))
+    std::fs::read(dir.join(name)).ok().map(|bytes| (kind, None, bytes))
 }
 
 /// The first range of a `Range: bytes=a-b` header, clamped to the body. Open ends are allowed.
@@ -249,7 +266,7 @@ fn byte_range(request: &str, len: usize) -> Option<(usize, usize)> {
 
 async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJson) {
     let mut world = World::new(seed);
-    let mut board = leaderboard::Leaderboard::load(std::env::var_os("KICKBACK_DATA").map(|d| std::path::PathBuf::from(d).join("leaderboard.tsv")));
+    let mut board = leaderboard::Leaderboard::load(leaderboard::data_dir().map(|d| d.join("leaderboard.tsv")));
     let mut saved_at = Instant::now();
     let mut clients: HashMap<u64, Client> = HashMap::new();
     let mut last_list: Vec<PlayerInfo> = Vec::new();
@@ -377,7 +394,7 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJ
         if ticks % TICK_HZ as u64 == 0 {
             let day = leaderboard::day_of(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
             board.observe(&world, day);
-            *board_json.lock().unwrap() = board.json(day);
+            *board_json.lock().unwrap() = (board.json(day), board.lines(day));
             if board.dirty && saved_at.elapsed() >= BOARD_SAVE_EVERY {
                 board.save();
                 saved_at = Instant::now();
@@ -403,8 +420,8 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
         (ClientMsg::Ping { t }, _) => {
             let _ = client.out.try_send(Message::binary(net::encode_server(&ServerMsg::Pong { t })));
         }
-        (ClientMsg::Join { name }, None) => return join(world, client, &name, false, seed, now),
-        (ClientMsg::Spectate { name }, None) => return join(world, client, &name, true, seed, now),
+        (ClientMsg::Join { name, protocol }, None) => return join(world, client, &name, protocol, false, seed, now),
+        (ClientMsg::Spectate { name, protocol }, None) => return join(world, client, &name, protocol, true, seed, now),
         (ClientMsg::Inputs { first_tick, inputs }, Some(_)) => {
             let newest = client.queued_inputs.back().map(|(tick, _)| *tick).or(client.last_input_tick);
             for (tick, input) in (first_tick..).zip(inputs) {
@@ -445,7 +462,13 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
 }
 
 /// Adds a soldier, or a spectator, for a new client. Returns false when the client must be dropped.
-fn join(world: &mut World, client: &mut Client, name: &str, spectate: bool, seed: u64, now: Instant) -> bool {
+fn join(world: &mut World, client: &mut Client, name: &str, protocol: u16, spectate: bool, seed: u64, now: Instant) -> bool {
+    // A client of another version would read the world wrong and show an empty map.
+    if protocol != net::PROTOCOL {
+        let reason = CloseFrame { code: CloseCode::Policy, reason: "This Kickback is out of date. Download the new version.".into() };
+        let _ = client.out.try_send(Message::Close(Some(reason)));
+        return false;
+    }
     if !spectate && !rules::can_join(world) {
         let reason = CloseFrame { code: CloseCode::Again, reason: "Server is full, try again soon".into() };
         let _ = client.out.try_send(Message::Close(Some(reason)));
@@ -503,9 +526,25 @@ mod tests {
 
     async fn join(addr: SocketAddr, name: &str) -> (Ws, PlayerId) {
         let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
-        send(&mut ws, ClientMsg::Join { name: name.into() }).await;
+        send(&mut ws, ClientMsg::Join { name: name.into(), protocol: net::PROTOCOL }).await;
         let ServerMsg::Welcome { your_id, .. } = recv(&mut ws).await else { panic!("first message must be Welcome") };
         (ws, your_id)
+    }
+
+    #[tokio::test]
+    async fn an_old_client_is_told_to_update() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, 7));
+        let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        send(&mut ws, ClientMsg::Join { name: "old".into(), protocol: net::PROTOCOL - 1 }).await;
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => break assert!(frame.reason.contains("out of date")),
+                Some(Ok(Message::Binary(_) | Message::Ping(_))) => {}
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

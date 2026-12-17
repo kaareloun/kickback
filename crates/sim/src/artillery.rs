@@ -95,16 +95,8 @@ fn land(world: &mut World, pos: Vec2) {
             crate::combat::kill(world, i, None, None, None, ((center - pos).normalize_or(Vec2::Y) + Vec2::Y * 0.5) * 1700.0 * near);
         }
     }
-    // The shock wave runs out along the ground and brings down every house it reaches.
-    // The ring hits sit above the ground, so they wreck walls without digging more crater.
-    let mut hits = vec![TerrainHit { pos, radius: CRATER, power: POWER }];
-    for k in 1..=4 {
-        for side in [-1.0, 1.0] {
-            let x = pos.x + side * k as f32 * 160.0;
-            hits.push(TerrainHit { pos: Vec2::new(x, world.map.ground_height(x) + 50.0), radius: 110.0, power: POWER });
-        }
-    }
-    world.map.hit(&hits);
+    // It breaks what is near the hit: a shell on a roof takes the top floors, not the whole house.
+    world.map.hit(&[TerrainHit { pos, radius: CRATER, power: POWER }]);
 }
 
 #[cfg(test)]
@@ -136,12 +128,14 @@ mod tests {
     }
 
     #[test]
-    fn a_strike_on_the_roof_of_the_tallest_house_brings_it_all_down() {
+    fn a_strike_on_the_roof_of_the_tallest_house_takes_the_top_and_leaves_the_ground_floor() {
         let mut w = World::new(7);
         let tall = (0..w.map.buildings.len()).max_by(|&a, &b| w.map.buildings[a].backdrop.1.y.total_cmp(&w.map.buildings[b].backdrop.1.y)).unwrap();
-        let x = w.map.buildings[tall].middle;
-        let pos = w.map.raycast(Vec2::new(x, 10000.0), Vec2::new(x, 0.0)).unwrap().point;
-        land(&mut w, pos);
-        assert!(w.map.platforms.iter().all(|p| p.building != Some(tall as u16)), "no block of the house still stands");
+        let (min, max) = w.map.buildings[tall].backdrop;
+        let roof = w.map.platforms.iter().filter(|p| p.building == Some(tall as u16)).map(|p| p.bounds()).max_by(|a, b| a.1.y.total_cmp(&b.1.y)).unwrap();
+        land(&mut w, Vec2::new((roof.0.x + roof.1.x) * 0.5, roof.1.y));
+        let blocks: Vec<_> = w.map.platforms.iter().filter(|p| p.building == Some(tall as u16)).map(|p| p.bounds()).collect();
+        assert!(blocks.iter().all(|b| b.1.y < max.y - 100.0), "the roof is gone");
+        assert!(blocks.iter().any(|b| b.0.y < min.y + 150.0), "the ground floor stands");
     }
 }

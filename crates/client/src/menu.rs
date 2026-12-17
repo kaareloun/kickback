@@ -34,10 +34,12 @@ impl Plugin for MenuPlugin {
         app.insert_resource(MenuOpen(open))
             .insert_resource(PlayerName(load_name()))
             .init_resource::<MenuNotice>()
+            .insert_resource(Board { rows: Vec::new(), table: 1 })
             .add_systems(PostStartup, setup)
             .add_systems(PreUpdate, swallow_input.after(InputSystems).run_if(menu_open))
             .add_systems(Update, (reopen, type_name, show).chain())
             .add_systems(Update, (hover, blink, graphics_options, slide_in, show_zoom.run_if(resource_changed::<ViewWidth>)))
+            .add_systems(Update, (fetch_board, show_board.run_if(resource_changed::<Board>)).chain())
             .add_systems(PostUpdate, pan_camera.before(TransformSystems::Propagate).run_if(menu_open))
             .add_observer(on_click);
     }
@@ -54,6 +56,23 @@ pub struct JoinRequest {
     /// Watch and call artillery instead of fighting.
     pub spectate: bool,
 }
+
+/// The leaderboard panel: the rows of all tables, fetched each time the menu opens, and which table shows.
+#[derive(Resource)]
+struct Board {
+    /// (table, points, kills, name).
+    rows: Vec<(String, u32, u32, String)>,
+    table: usize,
+}
+
+const TABLES: [(&str, &str); 3] = [("today", "TODAY"), ("week", "WEEK"), ("all", "ALL TIME")];
+const BOARD_ROWS: usize = 8;
+
+#[derive(Component)]
+struct BoardTab(usize);
+
+#[derive(Component)]
+struct BoardRows;
 
 /// One line shown under the buttons the next time the menu opens, e.g. why joining failed.
 #[derive(Resource, Default)]
@@ -218,6 +237,28 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                 Node {
                     position_type: PositionType::Absolute,
                     right: px(64),
+                    top: px(56),
+                    width: px(460),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(10),
+                    padding: UiRect::new(px(20), px(20), px(14), px(16)),
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+            ))
+            .with_children(|p| {
+                p.spawn(Node { column_gap: px(16), align_items: AlignItems::Center, ..default() }).with_children(|p| {
+                    p.spawn((Node { flex_grow: 1.0, ..default() }, text("LEADERBOARD", 12.0, INK), LetterSpacing::Px(3.0)));
+                    for (i, (_, label)) in TABLES.into_iter().enumerate() {
+                        p.spawn((BoardTab(i), Hovered::default(), Node { padding: UiRect::vertical(px(3)), ..default() })).with_child(caps(label, 10.0, DIM));
+                    }
+                });
+                p.spawn((BoardRows, Node { flex_direction: FlexDirection::Column, row_gap: px(5), ..default() }));
+            });
+            p.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(64),
                     bottom: px(56),
                     width: px(460),
                     flex_direction: FlexDirection::Column,
@@ -236,7 +277,7 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                         let controls = [
                             ("A D", "MOVE"),
                             ("W", "JUMP"),
-                            ("RMB", "JETPACK"),
+                            ("W / S AT STAIRS", "UP / DOWN"),
                             ("S", "CROUCH"),
                             ("X", "PRONE"),
                             ("1 TO 5", "GUNS AND GRENADES"),
@@ -245,7 +286,6 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                             ("1 TO 5 DOWN", "PICK RESPAWN FOB"),
                             ("R", "RELOAD"),
                             ("RUN + S", "ROLL"),
-                            ("BACK + W", "BACKFLIP"),
                             ("B", "LOADOUT"),
                             ("T", "ARTILLERY"),
                             ("TAB", "SCORES"),
@@ -393,6 +433,8 @@ fn on_click(
     click: On<PointerClick>,
     buttons: Query<&MenuButton>,
     options: Query<&GraphicsOption>,
+    tabs: Query<&BoardTab>,
+    mut board: ResMut<Board>,
     mut graphics: ResMut<Graphics>,
     mut commands: Commands,
     mut open: ResMut<MenuOpen>,
@@ -403,6 +445,9 @@ fn on_click(
     if let Ok(option) = options.get(click.entity) {
         *graphics = option.0;
         graphics.save();
+    }
+    if let Ok(tab) = tabs.get(click.entity) {
+        board.table = tab.0;
     }
     if let Ok(button) = buttons.get(click.entity) {
         leave(&mut commands, &mut open, &name.0, &mut sim, me.0, button.spectate);
@@ -435,6 +480,49 @@ fn show(
     if let Some(mut cursor) = cursor {
         cursor.visible = open.0;
     }
+}
+
+fn fetch_board(open: Res<MenuOpen>, mut rx: Local<Option<std::sync::mpsc::Receiver<String>>>, mut board: ResMut<Board>) {
+    if open.is_changed() && open.0 {
+        *rx = Some(crate::net_client::fetch_board());
+    }
+    let Some(text) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+    board.rows = text
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.splitn(4, '\t');
+            Some((f.next()?.to_string(), f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.to_string()))
+        })
+        .collect();
+}
+
+fn show_board(
+    board: Res<Board>,
+    rows: Single<Entity, With<BoardRows>>,
+    tabs: Query<(&BoardTab, &Children)>,
+    mut labels: Query<&mut TextColor>,
+    mut commands: Commands,
+) {
+    for (tab, children) in &tabs {
+        if let Ok(mut color) = labels.get_mut(children[0]) {
+            color.0 = if tab.0 == board.table { RUST } else { DIM };
+        }
+    }
+    let table = TABLES[board.table].0;
+    let shown: Vec<_> = board.rows.iter().filter(|r| r.0 == table).take(BOARD_ROWS).collect();
+    commands.entity(*rows).despawn_related::<Children>().with_children(|p| {
+        if shown.is_empty() {
+            p.spawn(caps("NO SCORES YET. BOTS DO NOT COUNT.", 10.0, DIM));
+        }
+        for (rank, (_, points, kills, name)) in shown.into_iter().enumerate() {
+            p.spawn(Node { column_gap: px(12), align_items: AlignItems::Center, ..default() }).with_children(|p| {
+                p.spawn((Node { width: px(18), ..default() }, caps(format!("{}", rank + 1), 11.0, DIM)));
+                p.spawn((Node { flex_grow: 1.0, ..default() }, text(name.clone(), 15.0, INK), TextLayout::no_wrap()));
+                p.spawn(caps(format!("{kills} KILLS"), 10.0, DIM));
+                p.spawn((Node { width: px(64), justify_content: JustifyContent::End, ..default() }, text(format!("{points}"), 15.0, INK)));
+            });
+        }
+    });
 }
 
 fn set_zoom(bar: Single<&RelativeCursorPosition, With<ZoomBar>>, mut view: ResMut<ViewWidth>) {

@@ -1,5 +1,5 @@
 //! The banner panel. After a round win the best players of the winning team make their team's banner:
-//! the first draws the flag, the second names the team, the third writes the motto.
+//! the first draws the flag, the second names the team.
 
 use bevy::{
     input::keyboard::{Key, KeyboardInput},
@@ -47,7 +47,6 @@ struct Draft {
     open: bool,
     art: FlagArt,
     name: String,
-    motto: String,
     /// The text field that takes the keys.
     typing: Option<Part>,
     unsent: bool,
@@ -129,10 +128,6 @@ fn setup(mut commands: Commands) {
                 p.spawn(caps("NAME THE TEAM", 18.0, INK));
                 p.spawn(field(Part::Name));
             });
-            p.spawn(section(Part::Motto)).with_children(|p| {
-                p.spawn(caps("WRITE THE MOTTO", 18.0, INK));
-                p.spawn(field(Part::Motto));
-            });
         });
 }
 
@@ -159,8 +154,7 @@ fn show(
         let banner = &world.banners[team.index()];
         draft.art = banner.flag.unwrap_or_default();
         draft.name.clone_from(&banner.name);
-        draft.motto.clone_from(&banner.motto);
-        draft.typing = [Part::Name, Part::Motto].into_iter().find(|&p| rules::making(world, me.0, p));
+        draft.typing = rules::making(world, me.0, Part::Name).then_some(Part::Name);
         draft.open = true;
     }
 }
@@ -233,7 +227,7 @@ fn type_text(
     mut texts: Query<&mut Text>,
 ) {
     let mine = |p| rules::making(&sim.0, me.0, p);
-    if !draft.open || !(mine(Part::Name) || mine(Part::Motto)) {
+    if !draft.open || !mine(Part::Name) {
         keys.clear();
         return;
     }
@@ -244,20 +238,15 @@ fn type_text(
     }
     let mut edits = Vec::new();
     for key in keys.read().filter(|k| k.state.is_pressed()) {
-        let Some(part) = draft.typing else { break };
-        let text = if part == Part::Name { &mut draft.name } else { &mut draft.motto };
+        if draft.typing.is_none() {
+            break;
+        }
+        let text = &mut draft.name;
         match &key.logical_key {
             Key::Character(c) => text.push_str(c),
             Key::Space => text.push(' '),
             Key::Backspace => {
                 text.pop();
-            }
-            Key::Enter => {
-                let other = if part == Part::Name { Part::Motto } else { Part::Name };
-                if mine(other) {
-                    draft.typing = Some(other);
-                }
-                continue;
             }
             _ => continue,
         }
@@ -267,7 +256,7 @@ fn type_text(
         if ends_in_space && text.len() < MAX_TEXT && !text.is_empty() {
             text.push(' ');
         }
-        edits.push(if part == Part::Name { Edit::Name(text.clone()) } else { Edit::Motto(text.clone()) });
+        edits.push(Edit::Name(text.clone()));
     }
     for edit in edits {
         rules::edit_banner(&mut sim.0, me.0, edit.clone());
@@ -278,7 +267,7 @@ fn type_text(
     for (field, _, children, mut edge) in &mut fields {
         edge.set_if_neq(BorderColor::all(if draft.typing == Some(field.0) { INK } else { DIM.with_alpha(0.25) }));
         if let Some(mut text) = children.first().and_then(|&c| texts.get_mut(c).ok()) {
-            let value = if field.0 == Part::Name { &draft.name } else { &draft.motto };
+            let value = &draft.name;
             let caret = if draft.typing == Some(field.0) { "_" } else { "" };
             text.0 = format!("{value}{caret}");
         }

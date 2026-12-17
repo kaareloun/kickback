@@ -20,6 +20,8 @@ use kickback_sim::{
     rules,
 };
 
+/// Landing speed of a fall from about a storey up. Harder landings shake the view.
+const BIG_DROP: f32 = 650.0;
 const ROCKET_SMOKE_EVERY: f32 = 0.012;
 
 use crate::{LocalPlayer, Scatter, ScatterKind, Sim, SimEvent, camera::{CursorWorld, Shake}, graphics::Graphics, lighting::LightFlash, sight::Seen, weather::Weather, z};
@@ -452,8 +454,9 @@ fn spawn_from_events(
                 fx.glows.push(glow(GlowKind::Ring, 320.0, 0.25));
             }
             Event::Landed { id, speed } if speed > 280.0 => {
-                if id == me.0 {
-                    shake.punch(Vec2::new(0.0, -(speed * 0.03).min(24.0)));
+                // Only a drop from more than a storey shakes the view. A plain jump lands at about 410.
+                if id == me.0 && speed > BIG_DROP {
+                    shake.punch(Vec2::new(0.0, -((speed - BIG_DROP) * 0.06).min(24.0)));
                 }
                 if let Some(s) = sim.0.soldier(id) {
                     let k = ((speed - 280.0) / 500.0).clamp(0.2, 1.0);
@@ -1322,8 +1325,15 @@ fn draw(
                 glow.sprite(g.pos, g.scale * 3.0, Vec4::new(3.0, 1.2, 0.3, 0.5 * f));
             }
             GlowKind::Fire => {
+                // Tongues that lick upward and flicker. A round sprite alone read as a red disc.
                 let heat = f * f;
-                glow.sprite(g.pos, g.scale * (1.8 - f * 0.8), Vec4::new(4.0 * f + 0.6, 1.4 * heat + 0.15, 0.25 * heat, f));
+                let color = Vec4::new(4.0 * f + 0.6, 1.4 * heat + 0.15, 0.25 * heat, f);
+                let size = g.scale * (1.8 - f * 0.8);
+                let sway = (time.elapsed_secs() * 11.0 + g.pos.x * 0.13).sin() * 0.35;
+                let up = (Vec2::new(sway, 1.0) + g.vel.normalize_or_zero() * 0.5).normalize();
+                glow.spike(g.pos - up * size * 0.25, up, size * 1.3, size * 0.55, color);
+                glow.spike(g.pos, (up + Vec2::new(-sway, 0.0)).normalize(), size * 0.8, size * 0.4, color * Vec4::new(1.2, 1.3, 1.0, 0.8));
+                glow.sprite(g.pos, size * 0.5, color.with_w(f * 0.5));
             }
             GlowKind::Ember => {
                 let tail = g.pos - g.vel * 0.03;
@@ -1425,8 +1435,10 @@ fn draw(
         if heat > 0.55
             && let Some(s) = sim.0.soldier(id).filter(|s| s.alive && seen.shows(s.id))
         {
-            let glow_at = s.muzzle() - s.aim_dir() * 6.0;
-            glow.sprite(glow_at, 14.0, Vec4::new(2.2, 0.6, 0.15, (heat - 0.55).min(0.5)));
+            // The barrel itself glows, hottest at the muzzle, instead of a red dot hanging in front of it.
+            let a = (heat - 0.55).min(0.5) * 1.6;
+            let hot = Vec4::new(2.6, 0.7, 0.12, a);
+            glow.streak(s.muzzle() - s.aim_dir() * 2.0, s.muzzle() - s.aim_dir() * 16.0, 1.4, hot, hot * Vec4::new(0.6, 0.4, 0.3, 0.0));
         }
     }
     smoke_clouds(&sim.0.smokes, now, &mut solid);
@@ -1582,6 +1594,85 @@ fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Bat
         let fly = ground + 52.0 + (crate::FOB_POLE - 70.0) * control.abs();
         let art = world.banners[holder.index()].flag.as_ref();
         flag(solid, Vec2::new(fob.x + 2.5, fly), tint, control.abs(), holder == world.attackers, art, wind, now + k as f32 * 1.9);
+        supply_post(map, fob, control.abs(), team, now + k as f32, glow, solid);
+    }
+}
+
+/// A field post at a FOB, so it reads as the place to heal and rearm: sandbags, a timber hut with a tin roof,
+/// an ammo crate and a first-aid case. It goes up piece by piece while a team takes the FOB and comes
+/// down again while it is lost. `p` is how far the take has got, 0 to 1.
+fn supply_post(map: &kickback_sim::Map, fob: Vec2, p: f32, team: Vec4, now: f32, glow: &mut Batch, solid: &mut Batch) {
+    let stage = |a: f32, b: f32| ((p - a) / (b - a)).clamp(0.0, 1.0);
+    let hx = fob.x + 80.0;
+    let g = map.ground_height(hx - 32.0).min(map.ground_height(hx + 32.0));
+    let wood = Vec4::new(0.15, 0.1, 0.06, 1.0);
+    let wall_wood = Vec4::new(0.1, 0.07, 0.045, 1.0);
+    let seam = Vec4::new(0.05, 0.035, 0.025, 1.0);
+
+    let wall = stage(0.4, 0.7);
+    if wall > 0.0 {
+        let h = 58.0 * wall;
+        solid.solid(Vec2::new(hx, g + h * 0.5), Vec2::new(60.0, h), 0.0, wall_wood);
+        let mut y = g + 8.0;
+        while y < g + h {
+            solid.solid(Vec2::new(hx, y), Vec2::new(60.0, 1.0), 0.0, seam);
+            y += 8.0;
+        }
+        if wall >= 1.0 {
+            solid.solid(Vec2::new(hx - 8.0, g + 20.0), Vec2::new(16.0, 40.0), 0.0, Vec4::new(0.02, 0.015, 0.012, 1.0));
+        }
+    }
+    let posts = stage(0.2, 0.45);
+    if posts > 0.0 {
+        for x in [hx - 31.0, hx + 31.0] {
+            let h = 64.0 * posts;
+            solid.solid(Vec2::new(x, g + h * 0.5), Vec2::new(5.0, h), 0.0, wood);
+        }
+    }
+    // The tin roof drops onto the posts.
+    let roof = stage(0.7, 0.9);
+    if roof > 0.0 {
+        let y = g + 66.0 + (1.0 - roof).powi(2) * 50.0;
+        solid.solid(Vec2::new(hx, y), Vec2::new(80.0, 5.0), 0.0, Vec4::new(0.16, 0.17, 0.17, 1.0));
+        for i in 0..9 {
+            solid.solid(Vec2::new(hx - 36.0 + i as f32 * 9.0, y), Vec2::new(1.2, 5.0), 0.0, Vec4::new(0.09, 0.095, 0.095, 1.0));
+        }
+    }
+    // Sandbags along the front, the first thing to go down.
+    let bags = (stage(0.0, 0.25) * 9.0).round() as usize;
+    for i in 0..bags {
+        let (row, col) = ((i / 5) as f32, (i % 5) as f32);
+        let shade = 0.85 + 0.15 * ((i * 7 % 5) as f32 / 4.0);
+        let bag = Vec4::new(0.26 * shade, 0.23 * shade, 0.16 * shade, 1.0);
+        solid.solid(Vec2::new(hx - 30.0 + col * 15.0 + row * 7.5, g + 4.5 + row * 8.0), Vec2::new(14.5, 8.5), 0.0, bag);
+    }
+    if p >= 1.0 {
+        // A lantern under the eave and the team's pennant on the roof.
+        let flicker = 0.85 + 0.15 * (now * 9.0).sin() * (now * 3.7).sin();
+        solid.solid(Vec2::new(hx + 22.0, g + 54.0), Vec2::new(3.5, 5.0), 0.0, Vec4::new(1.0, 0.82, 0.45, 1.0));
+        glow.sprite(Vec2::new(hx + 22.0, g + 54.0), 22.0, Vec4::new(2.4, 1.5, 0.6, 0.7 * flicker));
+        let mast = Vec2::new(hx - 34.0, g + 68.0);
+        solid.solid(mast + Vec2::Y * 12.0, Vec2::new(1.5, 24.0), 0.0, seam);
+        let wave = (now * 4.0).sin() * 2.0;
+        solid.quad([mast + Vec2::new(0.0, 24.0), mast + Vec2::new(16.0, 20.0 + wave), mast + Vec2::new(0.0, 15.0), mast + Vec2::new(0.0, 15.0)], [[0.5, 0.5]; 4], [team; 4]);
+    }
+    // Supplies on the other side of the pole drop in once the hut stands.
+    let supplies = stage(0.55, 0.85);
+    if supplies > 0.0 {
+        let drop = (1.0 - supplies).powi(2) * 70.0;
+        let cx = fob.x - 72.0;
+        let cg = map.ground_height(cx - 16.0).min(map.ground_height(cx + 30.0));
+        let ammo = Vec2::new(cx, cg + 9.0 + drop);
+        solid.solid(ammo, Vec2::new(30.0, 18.0), 0.0, Vec4::new(0.24, 0.27, 0.16, 1.0));
+        solid.solid(ammo, Vec2::new(30.0, 3.0), 0.0, Vec4::new(0.74, 0.58, 0.2, 1.0));
+        for dx in [-8.0, -4.0, 0.0] {
+            solid.solid(ammo + Vec2::new(dx + 8.0, 5.0), Vec2::new(2.0, 5.0), 0.0, Vec4::new(0.7, 0.55, 0.25, 1.0));
+        }
+        // First aid: a white cross on green, the sign for it everywhere.
+        let aid = Vec2::new(cx + 26.0, cg + 8.0 + drop * 1.4);
+        solid.solid(aid, Vec2::new(20.0, 16.0), 0.0, Vec4::new(0.09, 0.32, 0.2, 1.0));
+        solid.solid(aid, Vec2::new(10.0, 3.0), 0.0, Vec4::new(0.92, 0.92, 0.88, 1.0));
+        solid.solid(aid, Vec2::new(3.0, 10.0), 0.0, Vec4::new(0.92, 0.92, 0.88, 1.0));
     }
 }
 

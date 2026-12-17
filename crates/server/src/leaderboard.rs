@@ -1,5 +1,5 @@
 //! Points of human players by name and day, for the daily, weekly and all-time tables on the landing page.
-//! Kept in `$KICKBACK_DATA/leaderboard.tsv` when that is set, else only until the server stops.
+//! Kept in `leaderboard.tsv` in `$KICKBACK_DATA`, else in `$XDG_DATA_HOME/kickback` or `~/.local/share/kickback`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +24,11 @@ pub struct Leaderboard {
     seen: HashMap<PlayerId, (u32, u32)>,
     path: Option<PathBuf>,
     pub dirty: bool,
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    let env = |k| std::env::var_os(k).map(PathBuf::from);
+    env("KICKBACK_DATA").or_else(|| env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))).map(|d| d.join("kickback")))
 }
 
 pub fn day_of(unix_secs: u64) -> u64 {
@@ -69,7 +74,7 @@ impl Leaderboard {
         let text: String = self.days.iter().map(|((day, name), t)| format!("{day}\t{}\t{}\t{name}\n", t.points, t.kills)).collect();
         // Written beside it first, so a crash mid-write leaves the old file whole.
         let fresh = path.with_extension("tsv.new");
-        if let Err(e) = std::fs::write(&fresh, text).and_then(|_| std::fs::rename(&fresh, path)) {
+        if let Err(e) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&fresh, text)).and_then(|_| std::fs::rename(&fresh, path)) {
             eprintln!("leaderboard save failed: {e}");
         }
     }
@@ -97,6 +102,14 @@ impl Leaderboard {
             rows.join(",")
         };
         format!("{{\"today\":[{}],\"week\":[{}],\"all\":[{}]}}", rows(Some(1)), rows(Some(7)), rows(None))
+    }
+
+    /// One `table\tpoints\tkills\tname` line per row, table `today`, `week` or `all`. Names hold no tabs or newlines.
+    pub fn lines(&self, today: u64) -> String {
+        [("today", Some(1)), ("week", Some(7)), ("all", None)]
+            .into_iter()
+            .flat_map(|(table, days)| self.table(today, days).into_iter().map(move |(name, t)| format!("{table}\t{}\t{}\t{name}\n", t.points, t.kills)))
+            .collect()
     }
 }
 
@@ -137,6 +150,7 @@ mod tests {
         assert_eq!(board.table(20, Some(7))[0].1.points, 3, "day 10 is out of the week");
         assert_eq!(board.table(20, None)[0].1.points, 8);
         assert!(board.json(20).starts_with("{\"today\":[[\"Ann\",3,0]]"));
+        assert!(board.lines(20).starts_with("today\t3\t0\tAnn\nweek\t3\t0\tAnn\nall\t8\t2\tAnn\n"));
     }
 
     #[test]

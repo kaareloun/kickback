@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
-use kickback_sim::movement::{FLIP_SECONDS, ROLL_SECONDS};
+use kickback_sim::movement::{ROLL_SECONDS, VAULT_SECONDS};
 use kickback_sim::{DT, Event, PlayerId, Soldier, WeaponKind};
 
 use crate::anim::{Clip, Pose};
@@ -16,6 +16,8 @@ use crate::{LocalPlayer, PrevPositions, Sim, SimEvent, lerp_pos, sight::Seen, z}
 /// How long the throw takes from the drawn-back hand to the hand back on the gun.
 const THROW_SECONDS: f32 = 0.5;
 const LAND_SECONDS: f32 = 0.45;
+/// Seconds a whole turn takes when a cut-short roll finishes on its own.
+const SPIN_FINISH: f32 = 0.22;
 
 pub struct SoldierViewPlugin;
 
@@ -63,11 +65,21 @@ pub struct SoldierRig {
     crouch: f32,
     prone: f32,
     air: f32,
-    jet: f32,
     reload: f32,
     kick: f32,
     squash: f32,
+    /// What the squash springs toward: set by a jump or a landing, then it fades.
+    squash_goal: f32,
     tuck: f32,
+    /// Shown progress of a roll, 0..1. It finishes the turn when the sim cuts a spin short.
+    spin: f32,
+    /// Turn direction and drawn facing, fixed when a spin starts, so steering in the air cannot reverse it.
+    spin_dir: f32,
+    spin_face: f32,
+    /// Seconds left of the sim's spin last frame. More than before means a new spin.
+    spin_left: f32,
+    /// Ground slope under the feet, eased so takeoff and landing on a hill do not snap the feet.
+    slope: f32,
     windup: f32,
     throw: f32,
     /// 0..1 through the landing clip, 1 when done.
@@ -83,14 +95,14 @@ pub struct SoldierRig {
     switch: f32,
     /// Seconds standing still.
     still: f32,
-    /// Drawn facing, eased from -1 to 1 so a turn is a quick pivot, not a mirror flip.
-    turn: f32,
     /// Seconds since the last hit, and which way it pushed (+1 toward the back) and how hard.
     hit_age: f32,
     hit_push: f32,
     /// Speed last frame and a smoothed acceleration, for leaning into starts and stops.
     last_vx: f32,
     accel: f32,
+    /// Where the hand goes down in the last vault, in world space.
+    vault_hand: Vec2,
 }
 
 /// World-space joints of a soldier, updated every frame while alive and frozen at the last
@@ -122,7 +134,6 @@ pub struct SoldierArt {
     pub teams: [TeamArt; 2],
     pub boot: Handle<Mesh>,
     pub hand: Handle<Mesh>,
-    pub flame: Handle<Mesh>,
     pub shadow: Handle<Mesh>,
     /// Grenades by `GrenadeKind as usize`, then the reload items: magazine, shell, big round.
     pub in_hand: [Handle<Mesh>; 6],
@@ -132,7 +143,6 @@ pub struct SoldierArt {
     pub lit: Handle<SoldierMaterial>,
     /// Darker tint for the far limbs.
     pub shade: Handle<SoldierMaterial>,
-    pub flame_material: Handle<ColorMaterial>,
     pub shadow_material: Handle<ColorMaterial>,
 }
 
@@ -151,21 +161,20 @@ const BACK_SHIN: usize = 1;
 const BACK_BOOT: usize = 2;
 const BACK_UPPER: usize = 3;
 const BACK_FORE: usize = 4;
-const FLAME: usize = 5;
-const TORSO: usize = 6;
-const HEAD: usize = 7;
-const FRONT_THIGH: usize = 8;
-const FRONT_SHIN: usize = 9;
-const FRONT_BOOT: usize = 10;
-const GUN: usize = 11;
-const BACK_HAND: usize = 12;
+const TORSO: usize = 5;
+const HEAD: usize = 6;
+const FRONT_THIGH: usize = 7;
+const FRONT_SHIN: usize = 8;
+const FRONT_BOOT: usize = 9;
+const GUN: usize = 10;
+const BACK_HAND: usize = 11;
 /// The grenade in the throwing hand.
-const NADE: usize = 13;
-const FRONT_UPPER: usize = 14;
-const FRONT_FORE: usize = 15;
-const FRONT_HAND: usize = 16;
-const SHADOW: usize = 17;
-const PARTS: usize = 18;
+const NADE: usize = 12;
+const FRONT_UPPER: usize = 13;
+const FRONT_FORE: usize = 14;
+const FRONT_HAND: usize = 15;
+const SHADOW: usize = 16;
+const PARTS: usize = 17;
 /// A new gun comes up from low ready over this time.
 const SWITCH_SECONDS: f32 = 0.35;
 /// Standing still this long starts the idle moves.
@@ -230,9 +239,8 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
             SHADOW => &art.shadow,
             NADE => &art.in_hand[0],
             TORSO => &team.torso,
-            HEAD => &team.head,
             GUN => &art.guns[s.held().kind as usize],
-            _ => &art.flame,
+            _ => &team.head,
         };
         let mut part = commands.spawn((
             Mesh2d(mesh.clone()),
@@ -241,7 +249,6 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
         ));
         match i {
             BACK_THIGH | BACK_SHIN | BACK_BOOT | BACK_UPPER | BACK_FORE | BACK_HAND => part.insert(MeshMaterial2d(art.shade.clone())),
-            FLAME => part.insert(MeshMaterial2d(art.flame_material.clone())),
             SHADOW => part.insert(MeshMaterial2d(art.shadow_material.clone())),
             _ => part.insert(MeshMaterial2d(art.lit.clone())),
         };
@@ -271,11 +278,16 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
         crouch: 0.0,
         prone: 0.0,
         air: 0.0,
-        jet: 0.0,
         reload: 0.0,
         kick: 0.0,
         squash: 0.0,
+        squash_goal: 0.0,
         tuck: 0.0,
+        spin: 0.0,
+        spin_dir: 1.0,
+        spin_face: s.facing.signum(),
+        spin_left: 0.0,
+        slope: 0.0,
         windup: 0.0,
         throw: 0.0,
         land: 1.0,
@@ -285,10 +297,10 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
         kneel: 0.0,
         switch: 0.0,
         still: 0.0,
-        turn: s.facing.signum(),
         hit_age: 10.0,
         hit_push: 0.0,
         last_vx: 0.0,
+        vault_hand: Vec2::ZERO,
         accel: 0.0,
     });
 }
@@ -351,11 +363,13 @@ fn animate(
     let mut jumps = Vec::new();
     let mut throws = Vec::new();
     let mut hits = Vec::new();
+    let mut vaults = Vec::new();
     for SimEvent(event) in events.read() {
         match event {
             Event::Shot { shooter, .. } => shots.push(*shooter),
             Event::Landed { id, speed } => landings.push((*id, *speed)),
             Event::Jumped { id } => jumps.push(*id),
+            Event::Vaulted { id, hand } => vaults.push((*id, *hand)),
             Event::GrenadeThrown { id, .. } => throws.push(*id),
             Event::Hit { victim, dir, zone, damage, .. } => hits.push((*victim, *dir, *zone == kickback_sim::HitZone::Head, *damage)),
             _ => {}
@@ -409,7 +423,6 @@ fn animate(
         ease(&mut rig.crouch, s.crouching as u8 as f32, 14.0);
         ease(&mut rig.prone, s.prone as u8 as f32, 9.0);
         ease(&mut rig.air, !s.grounded as u8 as f32, if s.grounded { 20.0 } else { 7.0 });
-        ease(&mut rig.jet, (s.input.jet && !s.grounded && s.jet_fuel > 0.0) as u8 as f32, 14.0);
         ease(&mut rig.reload, (s.held().reload_left > 0.0) as u8 as f32, 12.0);
         ease(&mut rig.kneel, work.is_some() as u8 as f32, 8.0);
         // Grenade: fire held with a grenade out draws the hand back, letting go throws.
@@ -423,26 +436,45 @@ fn animate(
             rig.land_hard = (v / 800.0).clamp(0.25, 1.0);
         }
         rig.land = (rig.land + dt / LAND_SECONDS).min(1.0);
-        rig.squash = match landed {
+        rig.squash_goal = match landed {
             Some(v) => (v / 1800.0).clamp(0.1, 0.5),
             None if jumps.contains(&s.id) => -0.7,
-            None => rig.squash * (-9.0 * dt).exp(),
+            None => rig.squash_goal * (-9.0 * dt).exp(),
         };
-        // Roll and backflip: the body turns once around its middle with the legs tucked.
-        let spin_time = if s.roll_left > 0.0 {
-            Some((s.roll_left, ROLL_SECONDS))
-        } else if s.flip_left > 0.0 {
-            Some((s.flip_left, FLIP_SECONDS))
-        } else {
-            None
-        };
+        let goal = rig.squash_goal;
+        ease(&mut rig.squash, goal, 45.0);
+        // Roll: the body turns once around its middle with the legs tucked.
+        let spin_time = (s.roll_left > 0.0).then_some((s.roll_left, ROLL_SECONDS));
+        let left_now = spin_time.map_or(0.0, |(left, _)| left);
+        if left_now > rig.spin_left {
+            rig.spin_dir = if s.vel.x.abs() > 1.0 { s.vel.x.signum() } else { f };
+            rig.spin_face = f;
+            rig.spin = 0.0;
+        }
+        rig.spin_left = left_now;
         // Near-constant turn speed reads as momentum; a full ease in and out looked robotic.
-        let spin = spin_time.map_or(0.0, |(left, total)| {
-            let p = (1.0 - (left - alpha * DT).max(0.0) / total).clamp(0.0, 1.0);
-            lerp(p, smooth(p), 0.3)
-        });
-        let turn_angle = -s.vel.x.signum() * TAU * spin;
-        ease(&mut rig.tuck, spin_time.is_some() as u8 as f32, 30.0);
+        rig.spin = match spin_time {
+            Some((left, total)) => {
+                let p = (1.0 - (left - alpha * DT).max(0.0) / total).clamp(0.0, 1.0);
+                lerp(p, smooth(p), 0.3).max(rig.spin)
+            }
+            // Cut short by a landing or a new move: finish the turn fast instead of snapping upright.
+            None if rig.spin > 0.0 => {
+                let p = rig.spin + dt / SPIN_FINISH;
+                if p >= 1.0 { 0.0 } else { p }
+            }
+            None => 0.0,
+        };
+        let spin = rig.spin;
+        let spinning = spin > 0.0;
+        let turn_angle = -rig.spin_dir * TAU * spin;
+        ease(&mut rig.tuck, spinning as u8 as f32, 22.0);
+        // Vault: the off hand goes down on the obstacle, the knees tuck and the body leans over it.
+        if let Some(&(_, hand)) = vaults.iter().find(|v| v.0 == s.id) {
+            rig.vault_hand = hand;
+        }
+        let vault_p = 1.0 - (s.vault_left - alpha * DT).max(0.0) / VAULT_SECONDS;
+        let vault_w = if s.vault_left > 0.0 { smooth((vault_p / 0.12).min(1.0)) * (1.0 - smooth(((vault_p - 0.55) / 0.45).clamp(0.0, 1.0))) } else { 0.0 };
         let c = rig.crouch;
         let p = rig.prone;
         // Idle: weight shifts, then now and then a look over the gun and a glance up.
@@ -506,10 +538,9 @@ fn animate(
         let ground_hip = lerp(lerp(23.0, clip_hip, rig.run), lerp(12.5, 15.0 - load, rig.run), c);
         let hip = vec2(-c + 0.8 * (t * 0.9).sin() * idle_on, lerp(ground_hip, 23.0, rig.air) - 5.0 * rig.squash).lerp(vec2(0.0, 15.0), rig.tuck).lerp(vec2(-3.0, 6.0), p);
         let hip = body(hip.lerp(land.hip, land_w).lerp(throw.hip, throw_legs), |p| p.hip);
-        // Under the jetpack the legs hang.
-        let jet_legs = [(vec2(0.5, -19.5), -0.5), (vec2(-4.5, -18.5), -0.7)];
         let n = s.ground_normal;
-        let slope = if s.grounded { -n.x / n.y.max(0.3) * f } else { 0.0 };
+        ease(&mut rig.slope, if s.grounded { -n.x / n.y.max(0.3) * f } else { 0.0 }, 12.0);
+        let slope = rig.slope;
         let mut ankles = [Vec2::ZERO; 2];
         let mut boot_angles = [0.0; 2];
         for i in 0..2 {
@@ -520,12 +551,12 @@ fn animate(
             let ground = ground.lerp(land.ankles[i], land_w).lerp(throw.ankles[i], throw_legs);
             let ground_angle = lerp(idle[i].1, lerp(clip_boot, gait[i].1, c), rig.run) + slope.atan();
             let ground_angle = lerp(lerp(ground_angle, land.boots[i], land_w), throw.boots[i], throw_legs);
-            let air_at = (in_air.ankles[i] - in_air.hip).lerp(jet_legs[i].0, rig.jet);
-            let air_angle = lerp(in_air.boots[i], jet_legs[i].1, rig.jet);
+            let air_at = in_air.ankles[i] - in_air.hip;
+            let air_angle = in_air.boots[i];
             let tucked = hip + [vec2(5.0, -7.0), vec2(1.0, -8.5)][i];
             let lying = vec2(-25.0, [2.5, 4.0][i] + slope * -25.0);
             ankles[i] = ground.lerp(hip + air_at, rig.air).lerp(tucked, rig.tuck).lerp(lying, p);
-            ankles[i] = ankles[i].lerp(crawl.ankles[i], crawl_w).lerp(work.ankles[i], kneel_w);
+            ankles[i] = ankles[i].lerp(crawl.ankles[i], crawl_w).lerp(work.ankles[i], kneel_w).lerp(hip + [vec2(8.0, -4.0), vec2(2.0, -8.0)][i], vault_w);
             boot_angles[i] = lerp(lerp(lerp(ground_angle, air_angle, rig.air), -0.4, rig.tuck), -1.3, p);
             boot_angles[i] = lerp(lerp(boot_angles[i], crawl.boots[i], crawl_w), work.boots[i], kneel_w);
         }
@@ -535,16 +566,15 @@ fn animate(
 
         // Upper body leans with the aim, the run and the crouch.
         let lean = aim * 0.22 - rig.run * (0.1 + 0.12 * speed) * (1.0 - rig.air) - c * 0.5 + c * aim * 0.15
-            - rig.jet * 0.15
             + kick * 0.06
             + flinch * 0.22
             - surge * 0.16
             + breath * 0.01;
-        // Curled up in a roll or flip: chest over the knees, chin down, gun pulled in along the back.
+        // Curled up in a roll: chest over the knees, chin down, gun pulled in along the back.
         let lean = lerp(lerp(lean, -1.0, rig.tuck), -FRAC_PI_2 + 0.12 + aim.clamp(-0.4, 0.6) * 0.15 + slope.atan(), p);
-        let lean = lean + in_air.lean * rig.air * (1.0 - rig.jet);
+        let lean = lean + in_air.lean * rig.air;
         let lean = lerp(lerp(lean, land.lean + aim * 0.1, land_w), throw.lean + aim * 0.1, throw_w);
-        let lean = body_f(lean, |p| p.lean);
+        let lean = lerp(body_f(lean, |p| p.lean), -0.45, vault_w);
         let rot = Vec2::from_angle(lean);
         // Recoil pushes the shoulder back, not just the gun.
         let shoulder = hip + rot.rotate(vec2(-0.5 - 1.2 * kick, 8.0)) + vec2(0.0, 0.25 * breath);
@@ -568,6 +598,7 @@ fn animate(
         let off_hand = shoulder + body(off_hand - shoulder, |p| p.hands[1]);
         // Grenade: the free hand draws back behind the head while fire is held with a grenade out, then whips forward over the shoulder.
         let off_hand = shoulder + (off_hand - shoulder).lerp(throw.hands[1], throw_w);
+        let off_hand = off_hand.lerp(vec2((rig.vault_hand.x - pos.x) * f, rig.vault_hand.y - pos.y), vault_w);
         let shoulders = [shoulder + vec2(0.4, 0.0), shoulder + vec2(-0.4, 0.4)];
         // The grip hand stays on the gun, except in a crawl or a kneel, where the clip moves it.
         let targets = [shoulder + body(on_gun(grip) - shoulder, |p| p.hands[0]), off_hand];
@@ -612,16 +643,12 @@ fn animate(
         // A smaller head than the hitbox: adult proportions instead of a doll.
         place(&mut parts, HEAD, neck, head_angle, Vec2::splat(0.84));
         place(&mut parts, GUN, gun, gun_angle, vec2(lerp(1.0, 0.6, rig.tuck), 1.0));
-        let flicker = 1.0 + 0.5 * fastrand::f32();
-        let flame_size = vec2(rig.jet * (1.1 + 0.2 * fastrand::f32()), rig.jet * flicker);
         place(&mut parts, SHADOW, vec2(hip.x, 0.0), slope.atan(), vec2(1.0 - 0.5 * c + 1.4 * p, 1.0) * (1.0 - rig.air));
-        place(&mut parts, FLAME, hip + rot.rotate(vec2(-8.0, -1.0)), lean - 0.3, flame_size);
 
         let slot = if s.id == me.0 { 32 } else { slot % 32 };
-        ease(&mut rig.turn, f, 24.0);
-        // Never thinner than a third: a sliver for one frame reads as a glitch.
-        let turn_x = rig.turn.signum() * rig.turn.abs().max(0.35);
-        let scale = vec2(turn_x * (1.0 + 0.05 * rig.squash), 1.0 - 0.06 * rig.squash);
+        // A turn is an instant mirror. Easing the width through zero showed the soldier as a flat cutout.
+        let face = if spinning { rig.spin_face } else { f };
+        let scale = vec2(face * (1.0 + 0.05 * rig.squash), 1.0 - 0.06 * rig.squash);
         let turn = Vec2::from_angle(turn_angle);
         let pivot = vec2(0.0, 15.0);
         let origin = pos + pivot - turn.rotate(pivot) + vec2(0.0, 3.0 * (spin * PI).sin());
@@ -956,17 +983,6 @@ fn make_art(
     hand.inked(&arc(Vec2::ZERO, 1.7, 0.0, TAU, 10), side(glove, 1.7));
     hand.fill(&rrect(0.2, -1.2, 1.7, 0.7, 0.5), flat(tone(glove, 1.25)));
 
-    let mut flame = Shape::default();
-    let fire = |p: Vec2| {
-        let t = (-p.y / 14.0).clamp(0.0, 1.0);
-        let hot = LinearRgba::new(1.0, 0.75, 0.4, 1.0);
-        let mid = LinearRgba::new(1.0, 0.32, 0.07, 0.85);
-        let tip = LinearRgba::new(0.5, 0.1, 0.02, 0.0);
-        if t < 0.4 { hot.mix(&mid, t / 0.4) } else { mid.mix(&tip, (t - 0.4) / 0.6) }
-    };
-    flame.fill(&poly(&[(-1.6, 0.0), (1.6, 0.0), (2.4, -3.0), (1.3, -9.0), (0.0, -14.0), (-1.3, -9.0), (-2.4, -3.0)]), fire);
-    flame.fill(&poly(&[(-0.8, 0.0), (0.8, 0.0), (1.1, -2.2), (0.0, -6.0), (-1.1, -2.2)]), flat(LinearRgba::new(1.0, 0.85, 0.55, 1.0)));
-
     let mut shadow = Shape::default();
     let ellipse: Vec<Vec2> = arc(Vec2::ZERO, 1.0, 0.0, TAU, 16).iter().map(|p| *p * vec2(11.0, 2.2)).collect();
     shadow.fill(&ellipse, |p| LinearRgba::new(0.0, 0.0, 0.0, if p == Vec2::ZERO { 0.5 } else { 0.0 }));
@@ -1074,6 +1090,11 @@ fn make_art(
     launcher.inked(&poly(&[(-3.0, -4.2), (4.0, -1.6), (4.0, 1.4), (-3.0, 0.6)]), gg(wood));
     launcher.inked(&poly(&[(5.0, -2.0), (7.6, -2.0), (7.0, -6.4), (4.8, -6.2)]), gg(wood));
     launcher.inked(&rrect(3.5, -2.8, 9.0, 2.2, 0.6), gg(metal));
+    // The drum that holds six rounds.
+    launcher.inked(&rrect(7.0, -6.8, 15.5, 3.2, 2.2), gg(metal));
+    for x in [9.6, 12.4] {
+        launcher.fill(&rrect(x, -6.0, x + 0.7, 2.4, 0.3), flat(rgb(0.05, 0.05, 0.05)));
+    }
     launcher.inked(&rrect(8.5, -3.2, 24.0, 2.6, 1.2), gg(olive));
     launcher.fill(&rrect(23.0, -2.8, 24.0, 2.2, 0.3), flat(rgb(0.05, 0.05, 0.05)));
 
@@ -1163,7 +1184,6 @@ fn make_art(
         ],
         boot: add(boot),
         hand: add(hand),
-        flame: add(flame),
         shadow: add(shadow),
         guns: [
             add(rifle),
@@ -1185,7 +1205,6 @@ fn make_art(
         ],
         lit: soldier_materials.add(SoldierMaterial { tint: LinearRgba::WHITE, wet: Vec4::ZERO }),
         shade: soldier_materials.add(SoldierMaterial { tint: Color::srgba(0.6, 0.6, 0.65, 0.5).into(), wet: Vec4::ZERO }),
-        flame_material: materials.add(ColorMaterial::from_color(LinearRgba::new(3.0, 3.0, 3.0, 1.0))),
         shadow_material: materials.add(ColorMaterial::default()),
     };
     commands.insert_resource(art);

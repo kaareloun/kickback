@@ -43,6 +43,43 @@ pub fn step(world: &mut World) {
     fire(world);
     move_bullets(world);
     bleed(world);
+    for s in &mut world.soldiers {
+        s.pinned = (s.pinned - PIN_FADE * DT).max(0.0);
+    }
+}
+
+/// Near misses within this of an enemy's head pin the enemy down. Closer ones pin more.
+const PIN_REACH: f32 = 90.0;
+const PIN_PER_MISS: f32 = 0.2;
+const PIN_FADE: f32 = 0.35;
+/// Paid to the shooter who pins an enemy down.
+pub const SUPPRESS_SCORE: u32 = 1;
+
+/// Pins down the living enemies a bullet passes close to on its way from `from` to `to`.
+fn near_misses(world: &mut World, b: &Bullet, from: Vec2, to: Vec2) {
+    let path = to - from;
+    let mut paid = None;
+    for s in world.soldiers.iter_mut().filter(|s| s.alive && s.team != b.team) {
+        let head = s.head_center();
+        let t = ((head - from).dot(path) / path.length_squared().max(1.0)).clamp(0.0, 1.0);
+        let d = (from + path * t).distance(head);
+        if d >= PIN_REACH {
+            continue;
+        }
+        let before = s.pinned;
+        s.pinned = (s.pinned + PIN_PER_MISS * (1.0 - d / PIN_REACH)).min(2.0);
+        if before < 1.0 && s.pinned >= 1.0 {
+            // Held above 1 until it fades, so steady fire pays once.
+            s.pinned = 2.0;
+            paid = Some(s.id);
+        }
+    }
+    if let Some(victim) = paid
+        && let Some(by) = world.soldiers.iter_mut().find(|s| s.id == b.owner)
+    {
+        by.score += SUPPRESS_SCORE;
+        world.events.push(Event::Suppressed { by: b.owner, victim });
+    }
 }
 
 fn record_history(world: &mut World) {
@@ -201,6 +238,7 @@ fn move_bullets(world: &mut World) {
             hit(world, i, b, zone, from + (to - from) * t);
             return false;
         }
+        near_misses(world, b, from, wall.map_or(to, |h| h.point));
         if let Some(h) = wall {
             world.events.push(Event::Impact { pos: h.point, normal: h.normal, weapon: b.kind });
             world.map.hit(&[TerrainHit { pos: h.point, radius: BULLET_DENT, power: b.damage }]);
@@ -428,6 +466,23 @@ mod tests {
         assert_eq!(w.soldiers[1].deaths, 1);
         assert_eq!(w.soldiers[0].kills, 1);
         assert_eq!((w.soldiers[0].spree, w.soldiers[1].spree), (1, 0));
+    }
+
+    #[test]
+    fn steady_fire_just_over_an_enemy_pins_them_down_and_pays_once() {
+        let mut w = duel();
+        let over = w.soldiers[1].head_center() + Vec2::Y * 40.0;
+        let mut pinned = 0;
+        for _ in 0..90 {
+            let s = &mut w.soldiers[0];
+            s.recoil = 0.0;
+            s.aim_angle = (over - s.shoulder()).to_angle();
+            s.input.fire = true;
+            step(&mut w);
+            pinned += w.events.drain(..).filter(|e| matches!(e, Event::Suppressed { .. })).count();
+        }
+        assert!(w.soldiers[1].alive);
+        assert_eq!((pinned, w.soldiers[0].score), (1, SUPPRESS_SCORE));
     }
 
     #[test]

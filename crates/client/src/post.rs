@@ -12,7 +12,7 @@ use bevy::shader::ShaderRef;
 use kickback_sim::Event;
 use kickback_sim::grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS};
 
-use crate::{LocalPlayer, Sim, SimEvent, camera::MainCamera, graphics::Graphics, weather::Weather};
+use crate::{LocalPlayer, NearMiss, Sim, SimEvent, camera::MainCamera, graphics::Graphics};
 
 const DAMAGE_DECAY: f32 = 2.2;
 const DEATH_RATE: f32 = 6.0;
@@ -39,6 +39,8 @@ pub struct PostFx {
     pub smoke: f32,
     /// 1 at an artillery strike, fading: the screen burns out white.
     pub whiteout: f32,
+    /// 0..1, how pinned down by near misses: the colour drains and the view tunnels.
+    pub pinned: f32,
     /// Recent blasts: world position and age.
     heat: Vec<(Vec2, f32, f32)>,
 }
@@ -59,8 +61,7 @@ struct PostSettings {
     sun: Vec2,
     /// x / y of the screen.
     aspect: f32,
-    /// 0..1, drops on the lens.
-    rain: f32,
+    pinned: f32,
     /// Up to four hot spots: uv, radius in uv height, strength.
     heat: [Vec4; 4],
 }
@@ -94,12 +95,17 @@ impl Plugin for PostPlugin {
 fn update_fx(
     mut fx: ResMut<PostFx>,
     mut events: MessageReader<SimEvent>,
+    mut near_misses: MessageReader<NearMiss>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     time: Res<Time>,
 ) {
     let dt = time.delta_secs();
     fx.damage = (fx.damage - DAMAGE_DECAY * dt).max(0.0);
+    fx.pinned = (fx.pinned - 0.6 * dt).max(0.0);
+    for miss in near_misses.read() {
+        fx.pinned = (fx.pinned + 0.3 * miss.closeness).min(1.0);
+    }
     fx.whiteout = (fx.whiteout - dt / 1.6).max(0.0);
     for h in &mut fx.heat {
         h.1 += dt;
@@ -147,7 +153,6 @@ fn sync(
     fx: Res<PostFx>,
     time: Res<Time>,
     graphics: Res<Graphics>,
-    weather: Res<Weather>,
     camera: Single<(&Transform, &Projection), With<MainCamera>>,
     mut settings: Query<&mut PostSettings>,
 ) {
@@ -167,7 +172,6 @@ fn sync(
         s.whiteout = fx.whiteout;
         s.sun = to_uv(sun);
         s.aspect = size.x / size.y;
-        s.rain = ((weather.0.rain - 0.2) / 0.8).clamp(0.0, 1.0);
         s.heat = heat;
         s.time = time.elapsed_secs_wrapped();
         s.damage = fx.damage;
@@ -175,5 +179,6 @@ fn sync(
         s.low_health = fx.low_health;
         s.hit_dir = fx.hit_dir;
         s.smoke = fx.smoke;
+        s.pinned = fx.pinned;
     }
 }

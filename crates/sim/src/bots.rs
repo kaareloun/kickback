@@ -25,7 +25,6 @@ pub struct Brain {
     strafe_for: f32,
     progress_x: f32,
     stuck_for: f32,
-    jet_for: f32,
     /// Seconds left walking away from a spot the bot could not get past.
     detour_for: f32,
     detour_dir: i8,
@@ -134,15 +133,14 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
     }
 
     if input.move_x != 0 {
-        let knee = me.pos + Vec2::new(0.0, 14.0);
-        if map.raycast(knee, knee + Vec2::new(input.move_x as f32 * 30.0, 0.0)).is_some() {
-            // A climb starts only on a full tank, then jets until the knee is over the edge.
-            if me.grounded {
-                input.jump = me.jet_fuel > 0.9;
-            } else if me.jet_fuel > 0.0 {
-                input.jet = true;
-                input.jump = me.vel.y > 0.0;
-            }
+        // Knee and chest: a crate on a slope can hang over the knee.
+        let blocked = [14.0, 34.0].iter().any(|&h| {
+            let from = me.pos + Vec2::new(0.0, h);
+            map.raycast(from, from + Vec2::new(input.move_x as f32 * 30.0, 0.0)).is_some()
+        });
+        // Jump held through the rise: a tap is a short hop that never clears a crate.
+        if (me.grounded || me.vel.y > 0.0) && blocked {
+            input.jump = true;
         }
         if (me.pos.x - b.progress_x).abs() > 24.0 {
             b.progress_x = me.pos.x;
@@ -150,11 +148,10 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
         } else {
             b.stuck_for += DT;
         }
-        if b.stuck_for > 1.0 && b.jet_for <= 0.0 && me.jet_fuel > 0.9 {
-            b.jet_for = 0.6;
+        if b.stuck_for > 1.0 && (me.grounded || me.vel.y > 0.0) {
             input.jump = true;
         }
-        // Jumping in place never ends on its own. Back off, let the tank refill, then try again.
+        // Jumping in place never ends on its own. Back off, then try again.
         if b.stuck_for > 3.0 {
             b.stuck_for = 0.0;
             b.detour_dir = -input.move_x;
@@ -164,17 +161,11 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
         b.progress_x = me.pos.x;
         b.stuck_for = 0.0;
     }
-    if b.jet_for > 0.0 {
-        b.jet_for -= DT;
-        input.jet = true;
-    }
     if b.detour_for > 0.0 {
         b.detour_for -= DT;
-        b.jet_for = 0.0;
         b.progress_x = me.pos.x;
         input.move_x = b.detour_dir;
         input.jump = false;
-        input.jet = false;
         input.use_key = false;
     }
 
@@ -183,10 +174,6 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
     if w.reload_left <= 0.0 && w.ammo < mag && (w.ammo == 0 || (b.target.is_none() && w.ammo * 5 < mag * 2)) {
         input.reload = true;
         input.fire = false;
-    }
-    // Jet drains fuel on the ground too. Let it refill first, else the bot is stuck in any pit.
-    if me.grounded && me.jet_fuel < 0.5 {
-        input.jet = false;
     }
     input
 }
@@ -250,7 +237,7 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     } else {
         b.strafe
     };
-    // A jump while backing off is a backflip. A tap of crouch while running is a roll.
+    // Now and then a jump, or a tap of crouch while running, which is a roll.
     if me.grounded && !input.crouch && rng.f32() < 0.004 {
         input.jump = true;
     } else if me.grounded && input.move_x != 0 && rng.f32() < 0.006 {
@@ -287,7 +274,6 @@ fn cover_fire(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, i: usize
     b.cover_for -= DT;
     input.move_x = 0;
     input.jump = false;
-    input.jet = false;
     let facing = b.cover_dir.x.signum();
     let angle = b.cover_dir.to_angle() - me.recoil * facing * 0.6 + (rng.f32() - 0.5) * 0.01;
     input.aim = me.shoulder() + Vec2::from_angle(angle) * 400.0;
@@ -336,23 +322,23 @@ fn roam(me: &Soldier, map: &Map, b: &mut Brain, objective: Vec2, input: &mut Inp
         input.move_x = dx.signum() as i8;
         input.aim = me.shoulder() + Vec2::new(dx.signum() * 200.0, 0.0);
     }
-    // Once in the air, keep climbing until level with the goal.
-    let climb = if me.grounded { 90.0 } else { 0.0 };
-    if goal.y > me.pos.y + climb && dx.abs() < 250.0 {
-        // Jetting into a ceiling only bounces. Walk to the nearest gap above first.
-        let head = me.pos + Vec2::Y * 40.0;
-        let up = Vec2::Y * (goal.y - me.pos.y);
-        if map.raycast(head, head + up).is_none() {
-            // A climb from the ground starts on a full tank, else the bot falls short and tries again forever.
-            input.jet = if me.grounded { me.jet_fuel > 0.9 } else { me.jet_fuel > 0.0 && me.vel.y > -50.0 };
-            input.jump = me.grounded && input.jet;
-        } else if let Some(side) = (1..=16)
-            .flat_map(|k| [1.0, -1.0].map(|side| (side, head + Vec2::X * side * k as f32 * 40.0)))
-            .find(|&(_, p)| map.raycast(head, p).is_none() && map.raycast(p, p + up).is_none())
-            .map(|(side, _)| side)
-        {
-            input.move_x = side as i8;
-            input.aim = me.shoulder() + Vec2::new(side * 200.0, 0.0);
+    // On the stairs: walk up while the goal is higher, else back down.
+    if me.on_stairs {
+        if let Some((st, _)) = map.stair_near(me.pos) {
+            let up_x = (st.top.x - st.foot.x).signum() as i8;
+            input.move_x = if goal.y > st.top.y - 60.0 { up_x } else { -up_x };
+        }
+        input.jump = false;
+        return;
+    }
+    // A goal up on a floor or a roof: walk to the foot of the nearest stairs that lead up from here.
+    if me.grounded && goal.y > me.pos.y + 90.0 && dx.abs() < 250.0 {
+        let stairs = map.stairs.iter().filter(|st| (st.foot.y - me.pos.y).abs() < 30.0 && st.top.y > me.pos.y + 60.0).min_by(|a, c| (a.foot.x - me.pos.x).abs().total_cmp(&(c.foot.x - me.pos.x).abs()));
+        if let Some(st) = stairs {
+            let to = st.foot.x - me.pos.x;
+            input.move_x = if to.abs() < 10.0 { 0 } else { to.signum() as i8 };
+            // A fresh press steps onto them.
+            input.jump = input.move_x == 0 && !me.prev_input.jump;
         }
     }
 }

@@ -150,10 +150,6 @@ fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team,
         .with_children(|p| {
             p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(4), ..default() }).with_children(|p| {
                 p.spawn(caps(name, 22.0, accent, 3.0));
-                let motto = &world.banners[team.index()].motto;
-                if !motto.is_empty() {
-                    p.spawn(caps(format!("\"{motto}\""), 12.0, INK, 1.6));
-                }
                 p.spawn(caps(format!("{} / {MAX_PER_TEAM}", players.len()), 12.0, DIM, 1.6));
             });
             p.spawn(text(score.to_string(), 56.0, INK));

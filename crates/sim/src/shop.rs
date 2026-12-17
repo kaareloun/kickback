@@ -88,12 +88,20 @@ pub fn buy(world: &mut World, id: PlayerId, c: Cosmetic) -> Result<(), BuyError>
 }
 
 /// Puts the weapon in hand at once, in place of the primary or the pistol. Only alive and on safe ground.
+/// A free weapon is also kept in the kit for every later spawn. A dead player can pick free gear for the next life.
 pub fn buy_weapon(world: &mut World, id: PlayerId, kind: WeaponKind) -> Result<(), BuyError> {
     let s = world.soldier(id).ok_or(BuyError::NoPlayer)?;
-    if !crate::rules::can_buy(world, s) {
+    let picking = !s.alive && kind.price() == 0;
+    if !picking && !crate::rules::can_buy(world, s) {
         return Err(BuyError::NotBuyTime);
     }
     let s = world.soldier_mut(id).unwrap();
+    if kind.price() == 0 {
+        *if kind.is_secondary() { &mut s.kit.secondary } else { &mut s.kit.primary } = kind;
+    }
+    if picking {
+        return Ok(());
+    }
     let owned = if kind.is_secondary() { s.secondary.kind } else { s.weapon.kind };
     if owned == kind {
         return Err(BuyError::AlreadyOwned);
@@ -114,15 +122,16 @@ pub fn buy_weapon(world: &mut World, id: PlayerId, kind: WeaponKind) -> Result<(
 
 pub fn buy_grenade(world: &mut World, id: PlayerId, kind: GrenadeKind) -> Result<(), BuyError> {
     let s = world.soldier(id).ok_or(BuyError::NoPlayer)?;
-    if !crate::rules::can_buy(world, s) {
+    if s.alive && !crate::rules::can_buy(world, s) {
         return Err(BuyError::NotBuyTime);
     }
     let s = world.soldier_mut(id).unwrap();
-    let count = &mut s.grenades[kind as usize];
+    let count = if s.alive { &mut s.grenades[kind as usize] } else { &mut s.kit.grenades[kind as usize] };
     if *count >= GRENADE_LIMIT {
         return Err(BuyError::AlreadyOwned);
     }
     *count += 1;
+    s.kit.grenades[kind as usize] = s.kit.grenades[kind as usize].max(s.grenades[kind as usize]);
     Ok(())
 }
 
@@ -162,9 +171,9 @@ mod tests {
         let s = world.soldier(id).unwrap();
         assert_eq!((s.held().kind, s.spree), (WeaponKind::Ak, 4));
         assert_eq!(buy_weapon(&mut world, id, WeaponKind::Ak), Err(BuyError::AlreadyOwned));
-        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Minigun), Err(BuyError::NotEnoughSpree));
         assert_eq!(buy_weapon(&mut world, id, WeaponKind::Lmg), Ok(()));
-        assert_eq!(world.soldier(id).unwrap().spree, 1);
+        assert_eq!(world.soldier(id).unwrap().spree, 2);
+        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Minigun), Err(BuyError::NotEnoughSpree));
         assert!(!crate::artillery::call(&mut world, id, 900.0), "a strike costs more than what is left");
         world.soldier_mut(id).unwrap().spree = crate::rules::STRIKE_COST;
         assert!(crate::artillery::call(&mut world, id, 900.0));

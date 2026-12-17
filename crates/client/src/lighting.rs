@@ -12,7 +12,7 @@ use bevy::{
 };
 use kickback_sim::{Event, Team, WeaponKind, map::Map};
 
-use crate::{PrevPositions, Sim, SimEvent, camera::MainCamera, graphics::Graphics, lerp_pos, weather::Weather, z};
+use crate::{Sim, SimEvent, camera::MainCamera, graphics::Graphics, weather::Weather, z};
 
 const MAX_LIGHTS: usize = 64;
 /// Ground heights around the camera that the shader gets, so light does not shine deep into the earth.
@@ -23,6 +23,9 @@ const OCC_H: usize = 128;
 const OCC_CELL: f32 = 16.0;
 /// Low evening sun up to the right, so houses throw long shadows to the left.
 const SUN_DIR: Vec2 = Vec2::new(0.86, 0.5);
+/// A parachute flare burns this long, and the next one goes up this long after.
+const FLARE_LIFE: f32 = 14.0;
+const FLARE_GAP: f32 = 6.0;
 
 pub struct LightingPlugin;
 
@@ -106,12 +109,17 @@ impl Material2d for LightMaterial {
 #[derive(Component)]
 struct LightLayer;
 
+/// The burning flare itself. Bloom makes the small hot square a round glow.
+#[derive(Component)]
+struct FlareDot;
+
 fn spawn_light_layer(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<LightMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    commands.spawn((FlareDot, Sprite::from_color(Color::linear_rgb(9.0, 7.5, 5.0), Vec2::splat(5.0)), Transform::from_xyz(0.0, 0.0, z::LIGHTS + 1.0), Visibility::Hidden));
     let data = LightData {
         lights: [Vec4::ZERO; MAX_LIGHTS * 2],
         ground: [Vec4::ZERO; GROUND_SAMPLES / 4],
@@ -175,8 +183,6 @@ fn collect_flashes(
 fn draw_lights(
     sim: Res<Sim>,
     graphics: Res<Graphics>,
-    prev: Res<PrevPositions>,
-    fixed: Res<Time<Fixed>>,
     flashes: Res<Flashes>,
     weather: Res<Weather>,
     time: Res<Time>,
@@ -186,18 +192,41 @@ fn draw_lights(
     mut images: ResMut<Assets<Image>>,
     mut built: Local<Option<(Vec2, u64, u32)>>,
     mut night: Local<Option<f32>>,
+    mut flare: Local<Option<(Vec2, f32)>>,
+    dot: Single<(&mut Transform, &mut Visibility), (With<FlareDot>, Without<MainCamera>, Without<LightLayer>)>,
 ) {
     let (mut transform, material) = layer.into_inner();
     let center = camera.translation.truncate();
     transform.translation = center.extend(z::LIGHTS - 0.5);
+    // Each round plays at another time of day: dusk, night, then dawn.
+    let round = (sim.0.score[0] + sim.0.score[1]) as usize;
+    let dark = [0.0, 0.62, 0.28][round % 3];
+    let night = night.get_or_insert(dark);
+    night.smooth_nudge(&dark, 0.8, time.delta_secs());
 
     // (pos, radius, colour, casts shadows)
     let mut lights: Vec<(Vec2, f32, LinearRgba, bool)> = Vec::new();
-    let alpha = fixed.overstep_fraction();
-    for s in sim.0.soldiers.iter().filter(|s| s.alive && !s.grounded && s.input.jet && s.jet_fuel > 0.0) {
-        let pos = lerp_pos(&prev, s.id, s.pos, alpha) + Vec2::new(-s.facing * 8.0, 14.0);
-        let flicker = fastrand::f32().mul_add(0.4, 0.8);
-        lights.push((pos, 150.0, LinearRgba::rgb(1.0, 0.48, 0.16) * 2.5 * flicker, true));
+    // At night a parachute flare now and then drifts down over the fight. Its shadows swing with it.
+    let fresh = || (center + Vec2::new(fastrand::f32() * 1000.0 - 500.0, 340.0), 0.0);
+    let (launch, age) = flare.get_or_insert_with(fresh);
+    *age += time.delta_secs();
+    if *age > FLARE_LIFE + FLARE_GAP {
+        (*launch, *age) = fresh();
+    }
+    let (launch, age) = (*launch, *age);
+    let (mut dot_at, mut dot_shown) = dot.into_inner();
+    let burning = *night > 0.45 && age < FLARE_LIFE;
+    dot_shown.set_if_neq(if burning { Visibility::Inherited } else { Visibility::Hidden });
+    if burning {
+        let pos = launch + Vec2::new(14.0 * age + 30.0 * (age * 0.9).sin(), -32.0 * age);
+        // Over the roofs: in a side view a flare inside a house would light it from within.
+        let roof = sim.0.map.raycast(pos + Vec2::Y * 3000.0, Vec2::new(pos.x, -2000.0)).map_or(f32::MIN, |h| h.point.y);
+        let pos = Vec2::new(pos.x, pos.y.max(roof + 90.0));
+        let burn = (age * 3.0).min(1.0) * ((FLARE_LIFE - age) / 1.5).min(1.0);
+        let flicker = 0.85 + 0.15 * fastrand::f32();
+        lights.push((pos, 1500.0, LinearRgba::rgb(1.0, 0.86, 0.62) * 2.2 * burn * flicker, true));
+        dot_at.translation = pos.extend(z::LIGHTS + 1.0);
+        dot_at.scale = Vec3::splat(burn * flicker);
     }
     // A lamp on each FOB flag in the colour of the team that holds it.
     for (fob, &control) in sim.0.map.fobs.iter().zip(&sim.0.territory) {
@@ -237,11 +266,6 @@ fn draw_lights(
         data.lights[i * 2] = pos.extend(*radius).extend(0.0);
         data.lights[i * 2 + 1] = color.to_vec4().with_w(0.0);
     }
-    // Each round plays at another time of day: dusk, night, then dawn.
-    let round = (sim.0.score[0] + sim.0.score[1]) as usize;
-    let dark = [0.0, 0.62, 0.28][round % 3];
-    let night = night.get_or_insert(dark);
-    night.smooth_nudge(&dark, 0.8, time.delta_secs());
     let w = weather.0;
     let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - *night);
     data.solid = corner.extend(OCC_W as f32 * OCC_CELL).extend(OCC_H as f32 * OCC_CELL);

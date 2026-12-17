@@ -88,9 +88,41 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
         c = mix(c, c * 0.55 + vec3(0.03, 0.012, 0.008), streak_a * 0.7);
     }
 
+    // A battle far off: now and then a shell flash low behind the hills lights the clouds from below.
+    var flash = 0.0;
+    let slot = floor(t / 1.7);
+    for (var k = 0; k < 2; k++) {
+        let s = slot - f32(k);
+        if hash(vec2(s, 4.1)) > 0.45 {
+            let age = t - (s + 0.6 * hash(vec2(s, 9.7))) * 1.7;
+            // A bright pop, then a second weaker one: the shell, then what it hit.
+            let env = select(0.0, exp(-age * 6.0) + 0.5 * exp(-max(age - 0.14, 0.0) * 7.0) * step(0.14, age), age >= 0.0);
+            let at = vec2((hash(vec2(s, 2.3)) - 0.5) * 3600.0, 290.0);
+            let d = vec2(x, y) - at;
+            flash += env * exp(-length(d * vec2(0.45, 1.0)) / 230.0) * (0.5 + 0.5 * hash(vec2(s, 6.6)));
+        }
+    }
+    c += vec3(1.0, 0.55, 0.25) * flash * 0.3;
+    // Each of those shells leaves a dark column of smoke that climbs and leans with the wind, then thins out.
+    for (var k = 0; k < 6; k++) {
+        let s = slot - f32(k);
+        let age = t - (s + 0.6 * hash(vec2(s, 9.7))) * 1.7;
+        let up = y - 290.0;
+        if hash(vec2(s, 4.1)) > 0.45 && age > 0.0 && up > 0.0 {
+            let rise = 40.0 + age * 26.0;
+            let cx = (hash(vec2(s, 2.3)) - 0.5) * 3600.0 + up * 0.4 + sin(up * 0.03 + s) * 6.0;
+            let w = 10.0 + up * 0.3;
+            let body = (1.0 - smoothstep(w * 0.5, w, abs(x - cx))) * (1.0 - smoothstep(rise * 0.6, rise, up)) * exp(-age / 8.0);
+            if body > 0.0 {
+                let puff = 0.55 + 0.45 * fbm(vec2(x / 38.0, (y - t * 14.0) / 38.0), 2);
+                c = mix(c, vec3(0.08, 0.065, 0.06), body * puff * 0.5);
+            }
+        }
+    }
+
     // Cloud and smoke bands, lit from below near the sun.
     let band = smoothstep(260.0, 420.0, y) * (1.0 - smoothstep(820.0, 1150.0, y));
-    let lit = clamp(exp(-length(sun) / 520.0) * 1.2 + (1.0 - smoothstep(300.0, 650.0, y)) * 0.35, 0.0, 1.0);
+    let lit = clamp(exp(-length(sun) / 520.0) * 1.2 + (1.0 - smoothstep(300.0, 650.0, y)) * 0.35 + flash * 1.6, 0.0, 1.0);
     if band > 0.0 {
         let cp = vec2(x / 850.0 + t * 0.004, y / 120.0);
         let warp = noise(cp * vec2(0.6, 1.0) + vec2(t * 0.002, 3.7)) * 0.5;
