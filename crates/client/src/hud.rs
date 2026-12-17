@@ -8,7 +8,7 @@ use kickback_sim::{Event, GRENADE_LIMIT, GrenadeKind, HitZone, MAX_HEALTH, Team,
 
 use crate::{
     LocalPlayer, NearMiss, Sim, SimEvent,
-    camera::MainCamera,
+    camera::{FreeLook, MainCamera},
     input::SpawnChoice,
 };
 
@@ -848,7 +848,8 @@ fn objective(
 #[allow(clippy::type_complexity)]
 fn fob_strip(
     sim: Res<Sim>,
-    me: Res<LocalPlayer>,
+    local: Res<LocalPlayer>,
+    free: Res<FreeLook>,
     choice: Res<SpawnChoice>,
     time: Res<Time>,
     mut badges: Query<(&FobBadge, &mut Node, &mut BackgroundColor, &mut BorderColor), (Without<FobFill>, Without<YouMarker>)>,
@@ -857,7 +858,7 @@ fn fob_strip(
 ) {
     let w = &sim.0;
     let along = |x: f32| (x / w.map.width).clamp(0.0, 1.0) * STRIP_WIDTH;
-    let me = w.soldier(me.0);
+    let me = w.soldier(local.0);
     let holder_color = |c: f32| team_color(w, if c > 0.0 { Team::Red } else { Team::Blue });
     let blink = (time.elapsed_secs() * 6.0).sin() > 0.0;
     for (badge, mut node, mut bg, mut border) in &mut badges {
@@ -876,9 +877,11 @@ fn fob_strip(
         bg.0 = holder_color(c);
     }
     let (mut node, mut vis) = you.into_inner();
-    match me.filter(|s| s.alive) {
-        Some(s) => {
-            node.left = px(along(s.pos.x) - 1.0);
+    // A spectator is where the camera looks.
+    let at = me.filter(|s| s.alive).map(|s| s.pos.x).or(free.0.filter(|_| w.spectator(local.0).is_some()).map(|p| p.x));
+    match at {
+        Some(x) => {
+            node.left = px(along(x) - 1.0);
             vis.set_if_neq(Visibility::Inherited);
         }
         None => {

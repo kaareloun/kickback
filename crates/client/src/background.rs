@@ -72,11 +72,17 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
         Transform::from_xyz(0.0, 0.0, z::SKY),
     ));
 
-    let layers: [(f32, f32, [f32; 3], f32); 4] = [
-        (0.08, 0.55, [0.05, 0.035, 0.04], 260.0),
-        (0.22, 0.36, [0.02, 0.016, 0.02], 200.0),
-        (0.42, 0.2, [0.012, 0.01, 0.012], 180.0),
-        (0.62, 0.1, [0.009, 0.008, 0.008], 150.0),
+    // Far to near. Each layer is darker and less hazy than the one behind it, so the ranges read as separate bands.
+    let layers: [(f32, f32, [f32; 3], f32); 9] = [
+        (0.03, 0.72, [0.06, 0.04, 0.045], 290.0),
+        (0.07, 0.56, [0.05, 0.035, 0.04], 260.0),
+        (0.12, 0.46, [0.035, 0.026, 0.03], 240.0),
+        (0.18, 0.38, [0.02, 0.016, 0.02], 200.0),
+        (0.25, 0.3, [0.016, 0.013, 0.015], 200.0),
+        (0.33, 0.22, [0.012, 0.01, 0.012], 180.0),
+        (0.42, 0.15, [0.01, 0.009, 0.01], 165.0),
+        (0.52, 0.09, [0.009, 0.008, 0.008], 150.0),
+        (0.64, 0.04, [0.006, 0.005, 0.005], 110.0),
     ];
     for (i, (parallax, haze, color, ground)) in layers.into_iter().enumerate() {
         let x0 = -2500.0;
@@ -84,10 +90,15 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
         let mut shape = Shape::default();
         let mut fires = Vec::new();
         match i {
-            0 => mountains(&mut shape, &mut rng, x0, x1),
-            1 => city(&mut shape, &mut fires, &mut rng, x0, x1),
-            2 => hills(&mut shape, &mut fires, &mut rng, x0, x1),
-            _ => near(&mut shape, &mut rng, x0, x1),
+            0 => ridge(&mut shape, &mut rng, x0, x1, 290.0, 170.0, 700.0, None),
+            1 => mountains(&mut shape, &mut rng, x0, x1),
+            2 => ridge(&mut shape, &mut rng, x0, x1, 245.0, 130.0, 520.0, Some((14.0, 26.0, 0.5))),
+            3 => city(&mut shape, &mut fires, &mut rng, x0, x1),
+            4 => ridge(&mut shape, &mut rng, x0, x1, 205.0, 95.0, 460.0, Some((24.0, 42.0, 0.6))),
+            5 => hills(&mut shape, &mut fires, &mut rng, x0, x1),
+            6 => ridge(&mut shape, &mut rng, x0, x1, 170.0, 70.0, 380.0, Some((40.0, 70.0, 0.35))),
+            7 => near(&mut shape, &mut rng, x0, x1),
+            _ => ridge(&mut shape, &mut rng, x0, x1, 95.0, 55.0, 300.0, Some((45.0, 85.0, 0.15))),
         }
         let z = z::PARALLAX + i as f32 * 2.0;
         commands
@@ -148,6 +159,39 @@ fn mountains(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
     };
     let pts: Vec<Vec2> = (0..=((x1 - x0) / 10.0) as i32).map(|i| x0 + i as f32 * 10.0).map(|x| Vec2::new(x, height(x))).collect();
     shape.profile(&pts, BOTTOM);
+}
+
+/// A rolling ridge. With `pines` (min height, max height, share of ground covered) it carries a fir line.
+fn ridge(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32, base: f32, rise: f32, scale: f32, pines: Option<(f32, f32, f32)>) {
+    let t = table(rng);
+    let height = |x: f32| base + rise * fbm(&t, x / scale, 5);
+    let pts: Vec<Vec2> = (0..=((x1 - x0) / 10.0) as i32).map(|i| x0 + i as f32 * 10.0).map(|x| Vec2::new(x, height(x))).collect();
+    shape.profile(&pts, BOTTOM);
+    let Some((lo, hi, cover)) = pines else { return };
+    let mut x = x0;
+    while x < x1 {
+        // Firs grow in stands with gaps between them.
+        if fbm(&t, x / 900.0 + 70.0, 2) < cover + 0.25 {
+            let h = lo + rng.f32() * (hi - lo);
+            pine(shape, rng, Vec2::new(x, height(x) - 3.0), h);
+            x += h * (0.18 + rng.f32() * 0.3);
+        } else {
+            x += hi;
+        }
+    }
+}
+
+fn pine(shape: &mut Shape, rng: &mut fastrand::Rng, base: Vec2, h: f32) {
+    let w = h * (0.32 + rng.f32() * 0.1);
+    shape.line(base, base + Vec2::new(0.0, h * 0.3), w * 0.12);
+    let tiers = 4;
+    for k in 0..tiers {
+        let f = k as f32 / tiers as f32;
+        let y = base.y + h * (0.15 + 0.62 * f);
+        let half = w * 0.5 * (1.0 - f * 0.7);
+        let top = base.y + h * (0.42 + 0.58 * (k + 1) as f32 / tiers as f32);
+        shape.tri(Vec2::new(base.x - half, y), Vec2::new(base.x + half, y), Vec2::new(base.x, top));
+    }
 }
 
 fn city(shape: &mut Shape, fires: &mut Vec<(Vec2, Vec2)>, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
@@ -452,6 +496,10 @@ impl Shape {
         let i = self.positions.len() as u32;
         self.positions.extend([a, b, c, d].map(|p| [p.x, p.y, 0.0]));
         self.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+    }
+
+    fn tri(&mut self, a: Vec2, b: Vec2, c: Vec2) {
+        self.quad(a, b, c, c);
     }
 
     fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {

@@ -427,8 +427,10 @@ impl Map {
             self.rubble.push(Rubble { pos: Vec2::new((lo.x + hi.x) * 0.5, lo.y), width: hi.x - lo.x, material: p.material });
         }
         self.platforms.retain(|p| p.hp > 0.0);
-        if blast && (broke || before.0 != self.platforms.len()) {
-            self.collapse(center, radius);
+        // A bullet that breaks the crate under another one drops the top one too.
+        // A blast also finishes a building whose footings bullets already shot out.
+        if blast || broke || before.0 != self.platforms.len() {
+            self.collapse(center, radius, blast);
         }
         if blast && power >= COVER_POWER {
             for &(min, max) in self.covers.iter().filter(|&&c| reach(c)) {
@@ -444,9 +446,13 @@ impl Map {
         changed
     }
 
-    /// A building falls in when too few of its blocks still stand or both its walls lost their footing.
-    /// A breakable piece that touches nothing falls too. What falls lies as rubble on the ground below it.
-    fn collapse(&mut self, center: Vec2, radius: f32) {
+    /// After a blast, a building falls in when too few of its blocks still stand or both its walls lost their footing.
+    /// A breakable piece near the hit that touches nothing falls too. What falls lies as rubble on the ground below it.
+    fn collapse(&mut self, center: Vec2, radius: f32, blast: bool) {
+        if !blast {
+            self.drop_loose(&[], center, radius);
+            return;
+        }
         let fallen: Vec<u16> = (0..self.buildings.len() as u16)
             .filter(|&b| {
                 let Building { blocks, footing, middle, backdrop } = self.buildings[b as usize];
@@ -470,6 +476,12 @@ impl Map {
                 spot.y = min.y;
             }
         }
+        self.drop_loose(&fallen, center, radius);
+    }
+
+    /// Takes out the pieces of fallen buildings and the breakable pieces near the hit that touch nothing, as rubble.
+    /// Only pieces near the hit can have lost their support, and checking all of them on every bullet costs too much.
+    fn drop_loose(&mut self, fallen: &[u16], center: Vec2, radius: f32) {
         let bounds: Vec<(Vec2, Vec2)> = self.platforms.iter().map(Platform::bounds).collect();
         let touches = |(a0, a1): (Vec2, Vec2), (b0, b1): (Vec2, Vec2)| a0.x <= b1.x + 0.5 && b0.x <= a1.x + 0.5 && a0.y <= b1.y + 0.5 && b0.y <= a1.y + 0.5;
         let loose: Vec<bool> = (0..bounds.len())
@@ -482,7 +494,10 @@ impl Map {
                     return true;
                 }
                 let (lo, hi) = bounds[i];
-                let on_ground = lo.y <= self.ground_height((lo.x + hi.x) * 0.5) + 1.0;
+                if center.clamp(lo, hi).distance(center) > radius + 2.0 * BLOCK {
+                    return false;
+                }
+                let on_ground = [lo.x, (lo.x + hi.x) * 0.5, hi.x].into_iter().any(|x| lo.y <= self.ground_height(x) + 1.0);
                 !on_ground && !(0..bounds.len()).any(|j| j != i && touches(bounds[i], bounds[j]))
             })
             .collect();
@@ -895,6 +910,17 @@ mod tests {
     }
 
     #[test]
+    fn a_crate_falls_when_a_bullet_breaks_the_crate_under_it() {
+        let mut map = (0..20).map(Map::generate).find(|m| m.platforms.iter().filter(|p| p.material == Material::Wood).any(|p| p.bounds().0.y > m.ground_height(p.bounds().0.x) + 20.0)).unwrap();
+        let wood = |m: &Map| m.platforms.iter().filter(|p| p.material == Material::Wood).map(Platform::bounds).collect::<Vec<_>>();
+        let (top_lo, _) = *wood(&map).iter().find(|(lo, _)| lo.y > map.ground_height(lo.x) + 20.0).unwrap();
+        let (lo, hi) = *wood(&map).iter().find(|(lo, hi)| (hi.y - top_lo.y).abs() < 0.5 && lo.x <= top_lo.x && hi.x >= top_lo.x).unwrap();
+        map.hit(&[TerrainHit { pos: (lo + hi) * 0.5, radius: 4.0, power: 70.0 }]);
+        assert!(!wood(&map).iter().any(|&(l, _)| l == top_lo), "the top crate floats");
+        assert!(wood(&map).iter().any(|&(l, _)| l == lo), "the stub of the lower crate stays");
+    }
+
+    #[test]
     fn spawn_points_are_never_inside_solids() {
         let mut rng = fastrand::Rng::with_seed(9);
         for seed in 0..20 {
@@ -926,7 +952,8 @@ mod tests {
         for _ in 0..50 {
             map.hit(&[TerrainHit { pos: feet[0], radius: 4.0, power: 40.0 }, TerrainHit { pos: feet[1], radius: 4.0, power: 40.0 }]);
         }
-        assert_eq!(blocks(&map), total, "bullets never bring a building down");
+        // The footings hang over the doors: their broken stubs touch nothing and drop.
+        assert_eq!(blocks(&map), total - feet.len(), "bullets never bring a building down");
         map.hit(&[TerrainHit { pos: feet[0], radius: 12.0, power: 1000.0 }]);
         assert_eq!(blocks(&map), 0, "a blast at the shot-out footings does");
         assert!(map.rubble.len() >= total);
