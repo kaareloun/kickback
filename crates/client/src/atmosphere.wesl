@@ -176,10 +176,10 @@ fn particles(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
         let pp = paper(rel, cam, 260.0, 1.05, 4.0, 0.05, 37.0);
         out = vec4(ASH * a * (1.0 - pp) + PAPER * pp, clamp(a + pp, 0.0, 1.0));
     }
-    let wet = rain(rel, cam, 8.0, 1.0, 0.3 * weather.x, 71.0) * 0.4 + rain(rel, cam, 15.0, 1.35, 0.25 * weather.x, 91.0) * 0.3;
-    out = over(out, vec3(0.55, 0.58, 0.63), wet);
-    // Fog closes in from the edges of the view: the middle stays clear.
+    // Fog and near rain close in from the edges of the view: the middle stays clear for the fight.
     let far = smoothstep(150.0, 1100.0, length(rel * vec2(1.0, 1.7)));
+    let wet = rain(rel, cam, 8.0, 1.0, 0.2 * weather.x, 71.0) * 0.25 + rain(rel, cam, 15.0, 1.35, 0.12 * weather.x, 91.0) * 0.15;
+    out = over(out, vec3(0.55, 0.58, 0.63), wet * (0.4 + 0.6 * far));
     out = over(out, vec3(0.3, 0.29, 0.28) * (1.0 - 0.5 * weather.z), weather.y * (0.15 + 0.6 * far));
     out = over(out, vec3(0.02, 0.025, 0.035), weather.z * 0.4);
     return over(out, vec3(0.8, 0.86, 1.0), weather.w * 0.18);

@@ -77,7 +77,9 @@ fn fire(world: &mut World) {
                 w.reload_left -= DT;
                 if w.reload_left <= 0.0 {
                     w.reload_left = 0.0;
-                    w.ammo = stats.mag;
+                    let take = (stats.mag - w.ammo).min(w.spare);
+                    w.ammo += take;
+                    w.spare -= take;
                 }
             }
         }
@@ -130,7 +132,7 @@ fn fire(world: &mut World) {
             s.recoil = (s.recoil - RECOIL_RECOVERY * DT).max(0.0);
         }
         let spent_law = fired && w.kind == WeaponKind::Rocket;
-        if !spent_law && w.reload_left <= 0.0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
+        if !spent_law && w.reload_left <= 0.0 && w.spare > 0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
             w.reload_left = stats.reload;
             events.push(Event::ReloadStarted { id: s.id });
         }
@@ -170,6 +172,10 @@ fn select(s: &mut Soldier, events: &mut Vec<Event>) {
     if s.input.switch_weapon && !s.prev_input.switch_weapon {
         let secondary = if s.holding.is_some() { s.using_secondary } else { !s.using_secondary || !s.has_primary() };
         gun(s, secondary, events);
+    }
+    let dry = s.weapon.ammo == 0 && s.weapon.spare == 0 && s.weapon.reload_left <= 0.0;
+    if !s.using_secondary && s.holding.is_none() && s.has_primary() && dry {
+        gun(s, true, events);
     }
 }
 
@@ -436,6 +442,21 @@ mod tests {
         assert!(w.events.iter().any(|e| matches!(e, Event::Shot { weapon: WeaponKind::Rocket, .. })));
         assert!(!w.events.iter().any(|e| matches!(e, Event::ReloadStarted { .. })));
         assert_eq!(w.soldiers[0].secondary.kind, WeaponKind::Pistol);
+    }
+
+    #[test]
+    fn a_reload_takes_rounds_from_the_spares_and_a_dry_gun_gives_way_to_the_pistol() {
+        let mut w = duel();
+        let s = &mut w.soldiers[0];
+        s.weapon = crate::WeaponState { ammo: 0, spare: 10, ..crate::WeaponState::new(WeaponKind::Ak) };
+        s.using_secondary = false;
+        for _ in 0..(WeaponKind::Ak.stats().reload / DT) as u32 + 10 {
+            step(&mut w);
+        }
+        assert_eq!((w.soldiers[0].weapon.ammo, w.soldiers[0].weapon.spare), (10, 0));
+        w.soldiers[0].weapon.ammo = 0;
+        step(&mut w);
+        assert!(w.soldiers[0].using_secondary && w.soldiers[0].weapon.reload_left == 0.0);
     }
 
     #[test]

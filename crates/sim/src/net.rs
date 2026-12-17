@@ -110,6 +110,8 @@ pub struct SoldierState {
     pub using_secondary: bool,
     pub secondary: WeaponKind,
     pub secondary_ammo: u16,
+    pub spare: u16,
+    pub secondary_spare: u16,
     /// Revive progress of a dead soldier, 0..1.
     pub revive: f32,
     /// Seconds until a dead soldier may respawn.
@@ -202,6 +204,8 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 revive: s.revive,
                 respawn_in: s.respawn_in,
                 secondary_ammo: s.secondary.ammo,
+                spare: s.weapon.spare,
+                secondary_spare: s.secondary.spare,
                 secondary_reload_left: s.secondary.reload_left,
                 grenades: s.grenades,
                 holding: s.holding,
@@ -282,6 +286,8 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.revive = st.revive;
         s.respawn_in = st.respawn_in;
         s.secondary.ammo = st.secondary_ammo;
+        s.weapon.spare = st.spare;
+        s.secondary.spare = st.secondary_spare;
         s.secondary.reload_left = st.secondary_reload_left;
         s.grenades = st.grenades;
         s.holding = st.holding;
@@ -615,6 +621,8 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.weapon(s.secondary);
         w.var(s.ammo as u32);
         w.var(s.secondary_ammo as u32);
+        w.var(s.spare as u32);
+        w.var(s.secondary_spare as u32);
         for t in [roll, flip, reload, secondary_reload] {
             if t > 0 {
                 w.var(t);
@@ -656,6 +664,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.pos(d.pos);
         w.weapon(d.weapon.kind);
         w.u16(d.weapon.ammo);
+        w.u16(d.weapon.spare);
     }
     let n = w.len(snap.strikes.len(), MAX_STRIKES);
     for strike in &snap.strikes[..n] {
@@ -740,6 +749,8 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             secondary: r.weapon()?,
             ammo: r.ammo()?,
             secondary_ammo: r.ammo()?,
+            spare: r.ammo()?,
+            secondary_spare: r.ammo()?,
             roll_left: r.secs_if(more & ROLLING)?,
             flip_left: r.secs_if(more & FLIPPING)?,
             reload_left: r.secs_if(more & RELOADING)?,
@@ -778,8 +789,8 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
     for _ in 0..n {
         let pos = r.pos()?;
         let kind = r.weapon()?;
-        let ammo = r.u16()?;
-        drops.push(DroppedGun { pos, vel: Vec2::ZERO, weapon: crate::WeaponState { ammo, ..crate::WeaponState::new(kind) } });
+        let (ammo, spare) = (r.u16()?, r.u16()?);
+        drops.push(DroppedGun { pos, vel: Vec2::ZERO, weapon: crate::WeaponState { ammo, spare, ..crate::WeaponState::new(kind) } });
     }
     let n = r.len(MAX_STRIKES)?;
     let mut strikes = Vec::with_capacity(n);

@@ -105,7 +105,7 @@ fn result(p: &mut ChildSpawnerCommands, world: &kickback_sim::World) {
 }
 
 fn role(world: &kickback_sim::World, team: Team) -> (Color, &'static str) {
-    if team == world.attackers { (RUST, "TERRORISTS") } else { (SLATE, "COUNTER-TERRORISTS") }
+    if team == world.attackers { (RUST, "RED TEAM") } else { (SLATE, "BLUE TEAM") }
 }
 
 fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team, players: &[&Soldier], me: u32) {

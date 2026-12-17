@@ -197,7 +197,7 @@ fn sync_rigs(
     }
 }
 
-/// 0 for the attackers (terrorists), 1 for the defenders. The teams swap sides at half time.
+/// 0 for the attackers (red team), 1 for the defenders (blue team). The teams swap sides at half time.
 fn role(world: &kickback_sim::World, s: &Soldier) -> usize {
     (s.team != world.attackers) as usize
 }
@@ -808,7 +808,7 @@ fn side(c: LinearRgba, r: f32) -> impl Fn(Vec2) -> LinearRgba {
 struct Kit {
     fatigue: LinearRgba,
     trousers: LinearRgba,
-    /// Helmet colour for counter-terrorists, the balaclava colour for terrorists.
+    /// Helmet colour for the blue team, the balaclava colour for the red team.
     headgear: LinearRgba,
     mask: bool,
     armband: LinearRgba,
@@ -825,7 +825,7 @@ fn make_art(
     let strap = rgb(0.11, 0.11, 0.09);
     let metal = rgb(0.12, 0.12, 0.13);
     let skin = rgb(0.64, 0.47, 0.37);
-    // Index 0 attacks (terrorists), 1 defends (counter-terrorists), as in `role`.
+    // Index 0 attacks (red team), 1 defends (blue team), as in `role`.
     let kits = [
         Kit {
             fatigue: rgb(0.40, 0.36, 0.25),

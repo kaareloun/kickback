@@ -9,7 +9,6 @@ use kickback_sim::{Event, GRENADE_LIMIT, GrenadeKind, HitZone, MAX_HEALTH, Team,
 use crate::{
     LocalPlayer, NearMiss, Sim, SimEvent,
     camera::{FreeLook, MainCamera},
-    input::SpawnChoice,
 };
 
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
@@ -76,7 +75,7 @@ struct ReloadFill;
 #[derive(Component)]
 struct ScoreText(Team);
 
-/// "T" or "CT" next to a team's score, and its colour bar. Teams swap sides at half time.
+/// "RED" or "BLUE" next to a team's score, and its colour bar. Teams swap sides at half time.
 #[derive(Component)]
 struct SideLabel(Team);
 
@@ -159,13 +158,13 @@ fn fill(color: Color) -> impl Bundle {
     (Node { width: percent(100), height: percent(100), ..default() }, BackgroundColor(color))
 }
 
-/// Terrorists are warm, counter-terrorists blue, whichever team is on that side.
+/// The attackers are the red team, the defenders the blue team, whichever players are on that side.
 fn team_color(world: &kickback_sim::World, team: Team) -> Color {
     if team == world.attackers { RUST } else { SLATE }
 }
 
 fn side_name(world: &kickback_sim::World, team: Team) -> &'static str {
-    if team == world.attackers { "T" } else { "CT" }
+    if team == world.attackers { "RED" } else { "BLUE" }
 }
 
 fn full_screen() -> Node {
@@ -500,7 +499,7 @@ fn weapon(
     let stats = held.kind.stats();
     let reloading = held.reload_left > 0.0;
     writer.text(*ammo, 0).set_if_neq(format!("{}", held.ammo));
-    writer.text(*ammo, 1).set_if_neq(format!(" / {}", stats.mag));
+    writer.text(*ammo, 1).set_if_neq(format!(" / {}", held.spare));
     let empty = held.ammo == 0 || reloading;
     writer.color(*ammo, 0).set_if_neq(TextColor(if empty { DIM } else { INK }));
     let name_caps = stats.name.to_uppercase();
@@ -508,6 +507,8 @@ fn weapon(
         format!("{name_caps}   RELOADING")
     } else if held.overheated {
         format!("{name_caps}   OVERHEATED")
+    } else if held.ammo == 0 && held.spare == 0 {
+        format!("{name_caps}   REARM AT A FOB")
     } else {
         name_caps
     };
@@ -689,7 +690,6 @@ fn soldier_only(sim: Res<Sim>, me: Res<LocalPlayer>, mut panels: Query<&mut Visi
 fn overlay(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
-    choice: Res<SpawnChoice>,
     flash: Res<Flash>,
     mut vignette: Single<&mut BackgroundGradient, With<Vignette>>,
     mut shade: Single<&mut Visibility, With<DeathShade>>,
@@ -717,8 +717,7 @@ fn overlay(
     } else if s.respawn_in > 0.0 {
         ("YOU ARE DOWN".to_string(), format!("RESPAWN IN {:.0}", s.respawn_in.ceil()))
     } else {
-        let at = rules::spawn_fob(w, s.team, (choice.0 as usize).checked_sub(1)).map_or("BASE", |k| FOB_NAMES[k]);
-        ("1 TO 5 PICK A FOB".to_string(), format!("CLICK TO RESPAWN AT {at}"))
+        ("HELD FOBS HEAL AND REARM".to_string(), "CLICK TO RESPAWN AT BASE".to_string())
     };
     label.set_if_neq(Text::new(top));
     respawn.set_if_neq(Text::new(big));
@@ -754,7 +753,7 @@ fn banner(
     let mine = w.soldier(me.0).map(|s| s.team);
     shown.set_if_neq(if winner.is_some() || (switched && mine.is_some()) { Visibility::Inherited } else { Visibility::Hidden });
     if let Some(winner) = winner {
-        let side = if winner == w.attackers { "TERRORISTS" } else { "COUNTER-TERRORISTS" };
+        let side = if winner == w.attackers { "RED TEAM" } else { "BLUE TEAM" };
         title.0.set_if_neq(Text::new(format!("{side} WIN THE ROUND")));
         title.1.0 = team_color(w, winner);
         title.2.font_size = FontSize::Px(34.0);
@@ -763,7 +762,7 @@ fn banner(
         let next = if rules::half_time(w) { "HALF TIME   SIDES SWITCH" } else { "NEXT ROUND" };
         reason.set_if_neq(Text::new(format!("{why}   {next} IN {:.0}", w.round_over_in.ceil())));
     } else if let Some(team) = mine.filter(|_| switched) {
-        let role = if team == w.attackers { "TERRORISTS" } else { "COUNTER-TERRORISTS" };
+        let role = if team == w.attackers { "RED TEAM" } else { "BLUE TEAM" };
         let base = if team == w.attackers { "LEFT" } else { "RIGHT" };
         title.0.set_if_neq(Text::new("SIDES SWITCHED"));
         title.1.0 = team_color(w, team);
@@ -850,7 +849,6 @@ fn fob_strip(
     sim: Res<Sim>,
     local: Res<LocalPlayer>,
     free: Res<FreeLook>,
-    choice: Res<SpawnChoice>,
     time: Res<Time>,
     mut badges: Query<(&FobBadge, &mut Node, &mut BackgroundColor, &mut BorderColor), (Without<FobFill>, Without<YouMarker>)>,
     mut fills: Query<(&FobFill, &mut Node, &mut BackgroundColor), (Without<FobBadge>, Without<YouMarker>)>,
@@ -868,8 +866,7 @@ fn fob_strip(
         bg.0 = if c.abs() >= 1.0 { holder_color(c).with_alpha(0.9) } else { TRACK.mix(&holder_color(c).with_alpha(0.5), c.abs()) };
         let teams: Vec<Team> = w.soldiers.iter().filter(|s| s.alive && rules::fob_at(&w.map, s.pos) == Some(k)).map(|s| s.team).collect();
         let fought = teams.contains(&Team::Red) && teams.contains(&Team::Blue);
-        let picked = me.is_some_and(|s| !s.alive) && choice.0 as usize == k + 1;
-        *border = BorderColor::all(if fought && blink { BLOOD } else if picked { INK } else { Color::NONE });
+        *border = BorderColor::all(if fought && blink { BLOOD } else { Color::NONE });
     }
     for (f, mut node, mut bg) in &mut fills {
         let c = w.territory[f.0];

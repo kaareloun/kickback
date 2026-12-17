@@ -73,6 +73,8 @@ pub enum HitZone {
 pub struct WeaponState {
     pub kind: WeaponKind,
     pub ammo: u16,
+    /// Rounds carried outside the magazine. Supply points fill them up.
+    pub spare: u16,
     /// Seconds left in the reload. 0 = not reloading.
     pub reload_left: f32,
     /// Seconds until the next shot.
@@ -85,7 +87,7 @@ pub struct WeaponState {
 
 impl WeaponState {
     pub fn new(kind: WeaponKind) -> Self {
-        WeaponState { kind, ammo: kind.stats().mag, reload_left: 0.0, cooldown: 0.0, heat: 0.0, overheated: false }
+        WeaponState { kind, ammo: kind.stats().mag, spare: kind.full_spare(), reload_left: 0.0, cooldown: 0.0, heat: 0.0, overheated: false }
     }
 }
 

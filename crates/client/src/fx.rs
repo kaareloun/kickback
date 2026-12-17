@@ -1275,6 +1275,7 @@ fn smoke_clouds(smokes: &[kickback_sim::Smoke], now: f32, solid: &mut Batch) {
 /// with a low haze along the ground that marks the capture area.
 fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Batch) {
     let map = &world.map;
+    let wind = kickback_sim::weather::at(world.tick as f32 / kickback_sim::TICK_HZ as f32, map.width).wind;
     for (k, (&fob, &control)) in map.fobs.iter().zip(&world.territory).enumerate() {
         let holder = if control > 0.0 { kickback_sim::Team::Red } else { kickback_sim::Team::Blue };
         let team = if holder == world.attackers { Vec4::new(0.62, 0.07, 0.02, 1.0) } else { Vec4::new(0.05, 0.16, 0.62, 1.0) };
@@ -1285,8 +1286,11 @@ fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Bat
             let w = 24.0f32.min(right - x);
             let (g0, g1) = (map.ground_height(x), map.ground_height(x + w));
             let edge = ((x - left).min(right - x - w) / 60.0).clamp(0.0, 1.0);
-            let line = tint.with_w(0.5);
-            solid.quad([Vec2::new(x, g0 - 2.0), Vec2::new(x + w, g1 - 2.0), Vec2::new(x + w, g1 + 2.0), Vec2::new(x, g0 + 2.0)], [[0.5, 0.5]; 4], [line; 4]);
+            // A dashed line, so it reads as a marked area and not as part of the ground.
+            if ((x - left) / 24.0) as i32 % 2 == 0 {
+                let line = tint.with_w(0.45);
+                solid.quad([Vec2::new(x, g0 - 1.5), Vec2::new(x + w, g1 - 1.5), Vec2::new(x + w, g1 + 1.5), Vec2::new(x, g0 + 1.5)], [[0.5, 0.5]; 4], [line; 4]);
+            }
             let haze = (tint * 0.35).with_w(0.35 * edge * (0.3 + 0.7 * control.abs()));
             glow.quad([Vec2::new(x, g0), Vec2::new(x + w, g1), Vec2::new(x + w, g1 + 160.0), Vec2::new(x, g0 + 160.0)], [[0.5, 0.5]; 4], [haze, haze, haze.with_w(0.0), haze.with_w(0.0)]);
             x += w;
@@ -1299,22 +1303,91 @@ fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Bat
         }
         let ground = map.ground_height(fob.x);
         let top = ground + crate::FOB_POLE;
-        solid.solid(Vec2::new(fob.x, ground + crate::FOB_POLE * 0.5), Vec2::new(5.0, crate::FOB_POLE), 0.0, Vec4::new(0.16, 0.15, 0.14, 1.0));
-        solid.solid(Vec2::new(fob.x, top + 2.0), Vec2::new(9.0, 6.0), 0.0, Vec4::new(0.2, 0.19, 0.17, 1.0));
+        for edge in [left, right] {
+            bunting(solid, Vec2::new(fob.x, ground + crate::FOB_POLE * 0.62), Vec2::new(edge, map.ground_height(edge) + 80.0), tint, wind, now + k as f32);
+        }
+        let steel = Vec4::new(0.16, 0.15, 0.14, 1.0);
+        solid.solid(Vec2::new(fob.x, ground + crate::FOB_POLE * 0.5), Vec2::new(5.0, crate::FOB_POLE), 0.0, steel);
+        // The lit side of the pole and a brass cap.
+        solid.solid(Vec2::new(fob.x + 1.4, ground + crate::FOB_POLE * 0.5), Vec2::new(1.4, crate::FOB_POLE), 0.0, Vec4::new(0.42, 0.33, 0.24, 1.0));
+        solid.sprite(Vec2::new(fob.x, top + 4.0), 11.0, Vec4::new(0.72, 0.52, 0.24, 1.0));
+        glow.sprite(Vec2::new(fob.x + 1.5, top + 5.5), 5.0, Vec4::new(1.6, 1.2, 0.7, 0.5));
         // The flag hangs low on a neutral FOB and reaches the top once a team holds it.
-        let fly = ground + 40.0 + (crate::FOB_POLE - 52.0) * control.abs();
-        let wave = |u: f32| (now * 5.0 + k as f32 + u * 4.0).sin() * 4.0 * u;
-        let (w, h) = (58.0, 34.0);
-        solid.quad(
-            [
-                Vec2::new(fob.x + 2.0, fly - h * 0.5),
-                Vec2::new(fob.x + 2.0 + w, fly - h * 0.5 + wave(1.0)),
-                Vec2::new(fob.x + 2.0 + w, fly + h * 0.5 + wave(1.0)),
-                Vec2::new(fob.x + 2.0, fly + h * 0.5),
-            ],
-            [[0.5, 0.5]; 4],
-            [tint, tint * 0.8, tint * 0.8, tint],
-        );
+        let fly = ground + 52.0 + (crate::FOB_POLE - 70.0) * control.abs();
+        flag(solid, Vec2::new(fob.x + 2.5, fly), tint, control.abs(), holder == world.attackers, wind, now + k as f32 * 1.9);
+    }
+}
+
+/// A sagging rope from the flagpole to an edge stake, hung with small pennants that flutter in the wind.
+fn bunting(solid: &mut Batch, from: Vec2, to: Vec2, tint: Vec4, wind: f32, t: f32) {
+    let rope = Vec4::new(0.1, 0.09, 0.08, 1.0);
+    let sag = from.distance(to) * 0.1;
+    let at = |f: f32| from.lerp(to, f) - Vec2::Y * sag * 4.0 * f * (1.0 - f);
+    let links = 16;
+    for i in 0..links {
+        let (a, b) = (at(i as f32 / links as f32), at((i + 1) as f32 / links as f32));
+        solid.streak(a, b, 0.7, rope, rope);
+    }
+    let count = (from.distance(to) / 30.0) as usize;
+    let pale = Vec4::new(0.92, 0.88, 0.8, 1.0);
+    for i in 1..count {
+        let f = i as f32 / count as f32;
+        let (a, b) = (at(f - 0.24 / count as f32), at(f + 0.24 / count as f32));
+        let swing = (t * (3.0 + 3.0 * wind) + i as f32 * 1.3).sin() * (1.5 + 4.0 * wind);
+        let tip = (a + b) * 0.5 + Vec2::new(swing + 4.0 * wind, -11.0);
+        let c = if i % 2 == 0 { tint } else { tint.lerp(pale, 0.35) } * 0.8;
+        let shade = (c * (0.85 + 0.15 * (swing * 0.4).cos())).with_w(0.9);
+        solid.quad([a, b, tip, tip], [[0.5, 0.5]; 4], [shade, shade * Vec4::new(0.8, 0.8, 0.8, 1.0), shade, shade]);
+    }
+}
+
+/// A cloth flag on its pole at `hoist` (the top corner). Waves run out to the forked end; folds facing
+/// the light are brighter. Once a team holds the FOB its pale sign shows: a chevron for the attackers, a ring for the defenders.
+fn flag(solid: &mut Batch, hoist: Vec2, tint: Vec4, held: f32, attackers: bool, wind: f32, t: f32) {
+    const COLS: usize = 18;
+    const ROWS: usize = 6;
+    let (w, h) = (66.0, 40.0);
+    let strength = 0.35 + 0.65 * wind;
+    let phase = |u: f32| t * (4.0 + 4.0 * wind) - u * 7.0;
+    // Where a point of the cloth is: `u` from the pole out, `v` from the top down.
+    let at = |u: f32, v: f32| {
+        let fork = 9.0 * (1.0 - (2.0 * v - 1.0).abs()) * u.powi(4);
+        let ripple = phase(u).sin() * (1.5 + 3.0 * strength) * u.powf(1.5) + (phase(u) * 1.7 + v * 2.0).sin() * 0.8 * u;
+        let droop = (1.0 - strength) * 14.0 * u * u;
+        let shrink = 1.0 - 0.05 * (phase(u) * 2.0).cos().abs() * u;
+        hoist + Vec2::new((u * w - fork) * shrink * (0.82 + 0.18 * strength), -v * h + ripple - droop)
+    };
+    let light = |u: f32| 0.86 + 0.26 * (phase(u) + 0.6).cos() * u.sqrt();
+    let pale = Vec4::new(0.92, 0.88, 0.8, 1.0);
+    for c in 0..COLS {
+        let (u0, u1) = (c as f32 / COLS as f32, (c + 1) as f32 / COLS as f32);
+        for r in 0..ROWS {
+            let (v0, v1) = (r as f32 / ROWS as f32, (r + 1) as f32 / ROWS as f32);
+            // A darker hem along the pole and a darker band along the top and bottom edges.
+            let hem = if c == 0 { 0.6 } else if r == 0 || r == ROWS - 1 { 0.85 } else { 1.0 };
+            let base = tint * hem;
+            let (a, b) = ((base * light(u0)).with_w(1.0), (base * light(u1)).with_w(1.0));
+            solid.quad([at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)], [[0.5, 0.5]; 4], [a, b, b, a]);
+        }
+    }
+    if held < 0.05 {
+        return;
+    }
+    // The sign as a line in cloth space, drawn as short strips that bend with the folds.
+    let sign = tint.lerp(pale, 0.8);
+    let path: Vec<Vec2> = if attackers {
+        vec![Vec2::new(0.3, 0.2), Vec2::new(0.42, 0.35), Vec2::new(0.54, 0.5), Vec2::new(0.42, 0.65), Vec2::new(0.3, 0.8)]
+    } else {
+        (0..=16).map(|i| Vec2::new(0.42, 0.5) + Vec2::from_angle(i as f32 / 16.0 * TAU) * Vec2::new(0.13, 0.22)).collect()
+    };
+    let thick = 0.07;
+    for pair in path.windows(2) {
+        let dir = (pair[1] - pair[0]).normalize();
+        // Each strip runs on past its ends, so the corners of the sign close up.
+        let (a, b) = (pair[0] - dir * thick * 0.5, pair[1] + dir * thick * 0.5);
+        let side = dir.perp() * Vec2::new(thick * h / w, thick);
+        let (ua, ub) = ((sign * light(a.x)).with_w(held), (sign * light(b.x)).with_w(held));
+        solid.quad([at(a.x + side.x, a.y + side.y), at(b.x + side.x, b.y + side.y), at(b.x - side.x, b.y - side.y), at(a.x - side.x, a.y - side.y)], [[0.5, 0.5]; 4], [ua, ub, ub, ua]);
     }
 }
 

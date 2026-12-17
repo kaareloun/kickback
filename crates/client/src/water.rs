@@ -329,14 +329,22 @@ fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, view: Option<(V
         let x0 = i as f32 * step;
         let parts = (step / STEP).ceil() as usize;
         for k in 0..parts {
-            let (x, nx) = (x0 + step * k as f32 / parts as f32, x0 + step * (k + 1) as f32 / parts as f32);
+            let (mut x, mut nx) = (x0 + step * k as f32 / parts as f32, x0 + step * (k + 1) as f32 / parts as f32);
             let f = |x: f32| (x - x0) / step;
             let ground = |x: f32| h0 + (h1 - h0) * f(x);
             let level = |x: f32| s0 + (s1 - s0) * f(x);
-            let (dep0, dep1) = (level(x) - ground(x), level(nx) - ground(nx));
-            if dep0.max(dep1) <= 0.3 {
+            let (da, db) = (level(x) - ground(x), level(nx) - ground(nx));
+            if da.max(db) <= 0.3 {
                 continue;
             }
+            // Ends the slice where the ground comes up out of the water, so every layer meets the bank there.
+            let shore = x + (nx - x) * da / (da - db);
+            if da < 0.0 {
+                x = shore;
+            } else if db < 0.0 {
+                nx = shore;
+            }
+            let (dep0, dep1) = ((level(x) - ground(x)).max(0.0), (level(nx) - ground(nx)).max(0.0));
             // Waves need depth: calm in the shallows and at the shores.
             let wave = |x: f32, d: f32| surface(x, t, rough, &ripples) * (d / 12.0).clamp(0.0, 1.0);
             let (y0, y1) = (level(x) + wave(x, dep0), level(nx) + wave(nx, dep1));
@@ -344,21 +352,21 @@ fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, view: Option<(V
             let (b0, b1) = (ground(x).min(y0), ground(nx).min(y1));
             let shade = |b: f32, y: f32| deep.lerp(top, 1.0 - ((y - b) / 40.0).clamp(0.0, 1.0));
             quad([Vec2::new(x, b0), Vec2::new(nx, b1), Vec2::new(nx, y1), Vec2::new(x, y0)], [shade(b0, y0), shade(b1, y1), top, top]);
-            // The veil fades out toward the shallows, so it has no edge of its own.
-            let veil = |d: f32| Vec4::new(0.03, 0.045, 0.06, 0.5 * ((d - 4.0) / 16.0).clamp(0.0, 1.0));
-            if dep0.min(dep1) > 4.0 {
-                let (v0, v1) = (veil(dep0), veil(dep1));
-                front([Vec2::new(x, b0), Vec2::new(nx, b1), Vec2::new(nx, y1 - 1.0), Vec2::new(x, y0 - 1.0)], [v0.with_w(v0.w * 1.4), v1.with_w(v1.w * 1.4), v1, v0]);
-                let line = |v: Vec4| (sheen * 0.8).with_w(v.w * 1.2);
-                front([Vec2::new(x, y0 - 1.0), Vec2::new(nx, y1 - 1.0), Vec2::new(nx, y1 + 0.6), Vec2::new(x, y0 + 0.6)], [line(v0), line(v1), line(v1), line(v0)]);
-            }
-            if dep0.min(dep1) < 1.0 {
+            // The veil and the water line thin out to nothing at the bank, so they have no edge of their own.
+            let veil = |d: f32| Vec4::new(0.03, 0.045, 0.06, 0.5 * (d / 20.0).clamp(0.0, 1.0));
+            let (v0, v1) = (veil(dep0), veil(dep1));
+            front([Vec2::new(x, b0), Vec2::new(nx, b1), Vec2::new(nx, y1 - 1.0), Vec2::new(x, y0 - 1.0)], [v0.with_w(v0.w * 1.4), v1.with_w(v1.w * 1.4), v1, v0]);
+            let line = |d: f32| (sheen * 0.8).with_w(0.5 * (d / 3.0).clamp(0.0, 1.0));
+            let (n0, n1) = (line(dep0), line(dep1));
+            front([Vec2::new(x, y0 - 1.0), Vec2::new(nx, y1 - 1.0), Vec2::new(nx, y1 + 0.6), Vec2::new(x, y0 + 0.6)], [n0, n1, n1, n0]);
+            if dep0.max(dep1) < 1.0 {
                 continue;
             }
             // The bright edge is brighter where a wave crest catches the light.
             let glint = |y: f32, base: f32| sheen.with_w(sheen.w * (0.55 + 0.45 * ((y - base) / 2.0).clamp(-1.0, 1.0)));
             let (l0, l1) = (lit(Vec2::new(x, y0)), lit(Vec2::new(nx, y1)));
-            let (g0, g1) = (glint(y0, level(x)) + flash * l0 * 0.4, glint(y1, level(nx)) + flash * l1 * 0.4);
+            let taper = |g: Vec4, d: f32| g.with_w(g.w * (d / 2.0).clamp(0.0, 1.0));
+            let (g0, g1) = (taper(glint(y0, level(x)) + flash * l0 * 0.4, dep0), taper(glint(y1, level(nx)) + flash * l1 * 0.4, dep1));
             // A flash nearby shows as a bright column mirrored down into the water.
             if l0.max(l1) > 0.03 {
                 let column = |l: f32| (flash * 0.9).with_w((l * 0.5).min(0.85));

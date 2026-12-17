@@ -107,6 +107,15 @@ impl WeaponKind {
         }
     }
 
+    /// Spare rounds on spawn and after a resupply: three magazines, more for single-shot launchers. The LAW has one shot.
+    pub fn full_spare(self) -> u16 {
+        match self {
+            WeaponKind::Rocket => 0,
+            WeaponKind::GrenadeLauncher => 5,
+            _ => self.stats().mag * 3,
+        }
+    }
+
     pub fn stats(self) -> WeaponStats {
         match self {
             WeaponKind::Rifle => WeaponStats {

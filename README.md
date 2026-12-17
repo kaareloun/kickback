@@ -1,6 +1,6 @@
 # Kickback
 
-A fast 2D team shooter on a map you can break. Take and hold five outposts across a ruined town, respawn at the ones your team holds, and blow holes through walls and hills on the way.
+A fast 2D team shooter on a map you can break. Take and hold five outposts across a ruined town, heal and rearm at the ones your team holds, and blow holes through walls and hills on the way.
 
 [![Watch the Kickback trailer](https://kickback.kaarel.dev/reel.jpg)](https://kickback.kaarel.dev/reel.mp4)
 

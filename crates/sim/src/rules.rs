@@ -4,6 +4,7 @@ const BOT_COUNT: usize = 5;
 const MIN_HUMANS_WITHOUT_BOTS: usize = 2;
 const HEAL_PER_SECOND: f32 = 6.0;
 const HEAL_REACH: f32 = 45.0;
+const SUPPLY_HEAL_PER_SECOND: f32 = 20.0;
 const BOT_NAMES: [&str; 10] = ["Viper", "Hawk", "Ghost", "Rook", "Jinx", "Talon", "Echo", "Brick", "Dash", "Fang"];
 
 pub const MAX_PER_TEAM: usize = 16;
@@ -57,6 +58,7 @@ pub fn update(world: &mut World) {
         revive(world);
     }
     heal(world);
+    resupply(world);
     end_round_if_decided(world);
     respawn(world);
 }
@@ -141,16 +143,26 @@ fn enemy_at(world: &World, k: usize, team: Team) -> bool {
     world.soldiers.iter().any(|s| s.alive && s.team != team && fob_at(&world.map, s.pos) == Some(k))
 }
 
-/// The team holds the FOB and no enemy is in its area. Soldiers spawn and buy there.
-pub fn can_spawn_at(world: &World, k: usize, team: Team) -> bool {
-    owner(world, k) == Some(team) && !enemy_at(world, k, team)
-}
-
-/// In the team's own base, or at one of its FOBs with no enemy there.
+/// In the team's own base, or at one of its FOBs with no enemy there. Soldiers buy, heal and rearm there.
 pub fn can_buy(world: &World, s: &crate::Soldier) -> bool {
     let (min, max) = world.map.bases[base_side(world, s.team).index()];
     let home = s.pos.x > min.x - 100.0 && s.pos.x < max.x + 100.0;
-    s.alive && (home || fob_at(&world.map, s.pos).is_some_and(|k| can_spawn_at(world, k, s.team)))
+    s.alive && (home || fob_at(&world.map, s.pos).is_some_and(|k| owner(world, k) == Some(s.team) && !enemy_at(world, k, s.team)))
+}
+
+/// Supply points heal and fill up the spare ammo of everyone who stands in them.
+fn resupply(world: &mut World) {
+    let supplied: Vec<bool> = world.soldiers.iter().map(|s| can_buy(world, s)).collect();
+    for (s, here) in world.soldiers.iter_mut().zip(supplied) {
+        if !here {
+            continue;
+        }
+        s.health = (s.health + SUPPLY_HEAL_PER_SECOND * DT).min(crate::MAX_HEALTH);
+        s.bleed = 0.0;
+        for w in [&mut s.weapon, &mut s.secondary] {
+            w.spare = w.kind.full_spare();
+        }
+    }
 }
 
 /// The attackers' home is the left side, the Red base.
@@ -353,12 +365,11 @@ fn new_round(world: &mut World) {
         } else {
             s.strip();
         }
-        spawn(world, i, None);
+        spawn(world, i);
     }
 }
 
-/// New players spawn at once. The dead come back after `RESPAWN_SECONDS`: bots by themselves, players on a click.
-/// A player picks a FOB with the number keys while dead.
+/// New players spawn at once. The dead come back in their base after `RESPAWN_SECONDS`: bots by themselves, players on a click.
 fn respawn(world: &mut World) {
     for i in 0..world.soldiers.len() {
         let s = &mut world.soldiers[i];
@@ -369,17 +380,15 @@ fn respawn(world: &mut World) {
         let clicked = s.input.fire && !s.prev_input.fire;
         if s.new_joiner || (s.respawn_in <= 0.0 && (s.is_bot || clicked)) {
             s.strip();
-            let choice = (s.input.select as usize).checked_sub(1);
-            spawn(world, i, choice);
+            spawn(world, i);
         }
     }
 }
 
-fn spawn(world: &mut World, i: usize, choice: Option<usize>) {
-    let s = &mut world.soldiers[i];
-    s.new_joiner = false;
-    let team = s.team;
-    let pos = spawn_point(world, team, choice);
+fn spawn(world: &mut World, i: usize) {
+    world.soldiers[i].new_joiner = false;
+    let side = base_side(world, world.soldiers[i].team);
+    let pos = world.map.spawn_point(side, &mut world.rng);
     let s = &mut world.soldiers[i];
     s.pos = pos;
     s.vel = Vec2::ZERO;
@@ -394,30 +403,6 @@ fn spawn(world: &mut World, i: usize, choice: Option<usize>) {
         bot_buys(s, &mut world.rng);
     }
     world.events.push(Event::Spawned { id: s.id, pos: s.pos });
-}
-
-/// At the chosen FOB if the team may spawn there, else at the one nearest the enemy base, else in the base.
-pub fn spawn_fob(world: &World, team: Team, choice: Option<usize>) -> Option<usize> {
-    let open = |k: usize| k < FOBS && can_spawn_at(world, k, team);
-    let left = base_side(world, team) == Team::Red;
-    choice.filter(|&k| open(k)).or_else(|| (0..FOBS).filter(|&k| open(k)).max_by_key(|&k| if left { k } else { FOBS - k }))
-}
-
-fn spawn_point(world: &mut World, team: Team, choice: Option<usize>) -> Vec2 {
-    let Some(k) = spawn_fob(world, team, choice) else {
-        let side = base_side(world, team);
-        return world.map.spawn_point(side, &mut world.rng);
-    };
-    let map = &world.map;
-    // Open ground in the FOB yard. A roof is the fallback.
-    let mut x = 0.0;
-    for _ in 0..12 {
-        x = map.fobs[k].x + (world.rng.f32() - 0.5) * FOB_REACH;
-        if !map.backdrops.iter().any(|(min, max)| x > min.x - 30.0 && x < max.x + 30.0) {
-            break;
-        }
-    }
-    resting_point(map, Vec2::new(x, map.ground_height(x) + 1500.0)) + Vec2::Y
 }
 
 /// Bots buy the best primary they can afford, with some luck in the pick. They throw no grenades.
@@ -535,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dead_respawn_on_a_click_at_the_chosen_fob_without_their_primary() {
+    fn the_dead_respawn_on_a_click_in_their_base_without_their_primary() {
         let (mut world, a, d) = duel();
         world.territory = [1.0, 1.0, 0.0, -1.0, -1.0];
         world.soldier_mut(a).unwrap().weapon = WeaponState::new(WeaponKind::Rifle);
@@ -555,7 +540,29 @@ mod tests {
         update(&mut world);
         let s = world.soldier(a).unwrap();
         assert!(s.alive && !s.has_primary());
-        assert_eq!(fob_at(&world.map, s.pos), Some(0), "the chosen FOB, not the front one");
+        let (min, max) = world.map.bases[base_side(&world, s.team).index()];
+        assert!(s.pos.x > min.x - 100.0 && s.pos.x < max.x + 100.0, "in the base, not at the held FOB");
+    }
+
+    #[test]
+    fn a_held_fob_heals_and_refills_spare_ammo_and_a_contested_one_does_not() {
+        let (mut world, a, d) = duel();
+        world.territory = [1.0, 1.0, 0.0, -1.0, -1.0];
+        let fob = world.map.fobs[1];
+        let s = world.soldier_mut(a).unwrap();
+        s.pos = fob;
+        s.health = 50.0;
+        s.secondary.spare = 0;
+        update(&mut world);
+        let s = world.soldier(a).unwrap();
+        assert!(s.health > 50.0 && s.secondary.spare == WeaponKind::Pistol.full_spare());
+        let s = world.soldier_mut(a).unwrap();
+        s.health = 50.0;
+        s.secondary.spare = 0;
+        world.soldier_mut(d).unwrap().pos = fob + Vec2::X * 50.0;
+        update(&mut world);
+        let s = world.soldier(a).unwrap();
+        assert!(s.health == 50.0 && s.secondary.spare == 0, "an enemy in the yard cuts supply");
     }
 
     #[test]
@@ -609,7 +616,7 @@ mod tests {
         hold_e(&mut world, mate, REVIVE_SECONDS);
         let s = world.soldier(a).unwrap();
         assert!(s.alive);
-        assert_eq!(s.health, REVIVE_HEALTH);
+        assert!((s.health - REVIVE_HEALTH).abs() < 1.0, "the base heals a little in the same tick");
         assert_eq!(s.weapon.kind, WeaponKind::Ak);
     }
 }
