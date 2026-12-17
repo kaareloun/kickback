@@ -119,7 +119,22 @@ fn net_tick(
                 me.0 = your_id;
                 status.connected = true;
             }
-            Incoming::Msg(ServerMsg::Snapshot(snap)) => snapshot = Some(snap),
+            Incoming::Msg(ServerMsg::Snapshot(mut snap)) => {
+                // Only the newest snapshot is applied, but the server sends each terrain hit, water and banner
+                // update once. The older one hands them on, or the ground here stops matching the server's.
+                if let Some(old) = snapshot.take().filter(|old: &net::Snapshot| old.map_seed == snap.map_seed) {
+                    let keep = (snap.hits_from.saturating_sub(old.hits_from) as usize).min(old.hits.len());
+                    snap.hits = old.hits[..keep].iter().copied().chain(snap.hits).collect();
+                    snap.hits_from = old.hits_from;
+                    if snap.water.is_empty() {
+                        snap.water = old.water;
+                    }
+                    if snap.banners.is_none() {
+                        snap.banners = old.banners;
+                    }
+                }
+                snapshot = Some(snap);
+            }
             Incoming::Msg(ServerMsg::Events { events: list, .. }) => {
                 events.write_batch(list.into_iter().map(SimEvent));
             }
