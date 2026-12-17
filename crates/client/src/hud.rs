@@ -39,7 +39,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Flash>()
             .add_systems(Startup, setup)
-            .add_systems(Update, ((read_events, (health, weapon, score, money, feed, crosshair, overlay, banner, objective, fob_strip)).chain(), hide_under_screens));
+            .add_systems(Update, ((read_events, (health, weapon, score, money, feed, crosshair, overlay, banner, objective, fob_strip)).chain(), hide_under_screens, soldier_only));
     }
 }
 
@@ -56,6 +56,9 @@ struct Flash {
 
 #[derive(Component)]
 struct HudRoot;
+/// Health, gun and money. Hidden for spectators.
+#[derive(Component)]
+struct SoldierOnly;
 #[derive(Component)]
 struct HealthText;
 #[derive(Component)]
@@ -206,7 +209,7 @@ fn setup(mut commands: Commands) {
         });
 
     commands
-        .spawn((ChildOf(root), Node {
+        .spawn((ChildOf(root), SoldierOnly, Node {
             position_type: PositionType::Absolute,
             left: px(36),
             bottom: px(32),
@@ -224,7 +227,7 @@ fn setup(mut commands: Commands) {
         });
 
     commands
-        .spawn((ChildOf(root), Node {
+        .spawn((ChildOf(root), SoldierOnly, Node {
             position_type: PositionType::Absolute,
             right: px(36),
             bottom: px(32),
@@ -320,7 +323,7 @@ fn setup(mut commands: Commands) {
         });
 
     commands
-        .spawn((ChildOf(root), Node {
+        .spawn((ChildOf(root), SoldierOnly, Node {
             position_type: PositionType::Absolute,
             left: px(36),
             top: px(24),
@@ -675,6 +678,13 @@ fn hide_under_screens(
     root.set_if_neq(if hidden { Visibility::Hidden } else { Visibility::Inherited });
 }
 
+fn soldier_only(sim: Res<Sim>, me: Res<LocalPlayer>, mut panels: Query<&mut Visibility, With<SoldierOnly>>) {
+    let shown = if sim.0.soldier(me.0).is_some() { Visibility::Inherited } else { Visibility::Hidden };
+    for mut v in &mut panels {
+        v.set_if_neq(shown);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn overlay(
     sim: Res<Sim>,
@@ -687,7 +697,10 @@ fn overlay(
     mut respawn: Single<&mut Text, With<RespawnText>>,
     mut label: Single<&mut Text, (With<RespawnLabel>, Without<RespawnText>)>,
 ) {
-    let Some(s) = sim.0.soldier(me.0) else { return };
+    let Some(s) = sim.0.soldier(me.0) else {
+        shade.set_if_neq(Visibility::Hidden);
+        return;
+    };
     let hurt = flash.hurt / HURT_TIME;
     let dark = flash.suppressed * 0.55;
     let edge = Color::BLACK.mix(&BLOOD, hurt / (hurt + flash.suppressed).max(0.01));
@@ -779,6 +792,13 @@ fn objective(
     clock_text.0.set_if_neq(Text::new(value));
     clock_text.1.0 = color;
 
+    if let Some(eye) = w.spectator(me.0) {
+        let strike = if eye.strike_in > 0.0 { format!("ARTILLERY IN {}", clock(eye.strike_in)) } else { "ARTILLERY READY   CLICK TO FIRE".to_string() };
+        buy.set_if_neq(Text::new(""));
+        line.set_if_neq(Text::new(format!("SPECTATING   A D W S MOVE   {strike}")));
+        bar.set_if_neq(Visibility::Hidden);
+        return;
+    }
     let Some(s) = w.soldier(me.0).filter(|s| s.alive) else {
         let saved = w.soldier(me.0).filter(|s| s.revive > 0.0);
         let helper = rules::revivals(w).into_iter().find(|&(_, p)| p == me.0).and_then(|(r, _)| w.soldier(r));

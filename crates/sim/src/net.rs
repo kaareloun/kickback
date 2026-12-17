@@ -8,7 +8,9 @@ pub const MAX_SOLDIERS: usize = 64;
 pub const MAX_BULLETS: usize = 512;
 pub const MAX_GRENADES: usize = 128;
 pub const MAX_SMOKES: usize = 32;
+use crate::artillery::{Spectator, Strike};
 use crate::drops::{DroppedGun, MAX_DROPS};
+pub const MAX_STRIKES: usize = 16;
 pub const MAX_EVENTS: usize = 256;
 pub const MAX_HITS: usize = 256;
 pub const MAX_NAME_CHARS: usize = 16;
@@ -32,6 +34,10 @@ pub enum ClientMsg {
     /// `slot` is the `shop::Slot` index, `style` the style number in that slot.
     Equip { slot: u8, style: u8 },
     BuyGrenade { kind: GrenadeKind },
+    /// Joins as a spectator, with no soldier.
+    Spectate { name: String },
+    /// A spectator calls artillery on this x.
+    Strike { x: f32 },
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +70,9 @@ pub struct Snapshot {
     pub grenades: Vec<GrenadeState>,
     pub smokes: Vec<Smoke>,
     pub drops: Vec<DroppedGun>,
+    pub strikes: Vec<Strike>,
+    /// Only the spectator of the player who gets this snapshot, if they spectate.
+    pub spectators: Vec<Spectator>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +208,8 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
         grenades: world.grenades.iter().map(|g| GrenadeState { id: g.id, pos: g.pos, vel: g.vel, fuse: g.fuse, weapon: g.weapon, kind: g.kind }).collect(),
         smokes: world.smokes.iter().take(MAX_SMOKES).cloned().collect(),
         drops: world.drops.clone(),
+        strikes: world.strikes.iter().take(MAX_STRIKES).cloned().collect(),
+        spectators: world.spectator(you).into_iter().cloned().collect(),
     }
 }
 
@@ -303,6 +314,8 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         .collect();
     world.smokes = snap.smokes.clone();
     world.drops = snap.drops.clone();
+    world.strikes = snap.strikes.clone();
+    world.spectators = snap.spectators.clone();
 }
 
 pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
@@ -354,6 +367,14 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             w.u8(7);
             w.u8(*kind as u8);
         }
+        ClientMsg::Spectate { name } => {
+            w.u8(8);
+            w.name(name);
+        }
+        ClientMsg::Strike { x } => {
+            w.u8(9);
+            w.pos(Vec2::new(*x, 0.0));
+        }
     }
     w.0
 }
@@ -402,6 +423,8 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
         5 => ClientMsg::Ping { t: r.u32()? },
         6 => ClientMsg::Equip { slot: r.u8()?, style: r.u8()? },
         7 => ClientMsg::BuyGrenade { kind: r.grenade_kind()? },
+        8 => ClientMsg::Spectate { name: r.name()? },
+        9 => ClientMsg::Strike { x: r.pos()?.x },
         _ => return Err(DecodeError),
     };
     r.end()?;
@@ -623,6 +646,16 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.weapon(d.weapon.kind);
         w.u16(d.weapon.ammo);
     }
+    let n = w.len(snap.strikes.len(), MAX_STRIKES);
+    for strike in &snap.strikes[..n] {
+        w.pos(strike.pos);
+        w.var(ticks(strike.left));
+    }
+    let n = w.len(snap.spectators.len(), 1);
+    for sp in &snap.spectators[..n] {
+        w.var(sp.id);
+        w.var(ticks(sp.strike_in));
+    }
 }
 
 fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
@@ -726,6 +759,16 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         let ammo = r.u16()?;
         drops.push(DroppedGun { pos, vel: Vec2::ZERO, weapon: crate::WeaponState { ammo, ..crate::WeaponState::new(kind) } });
     }
+    let n = r.len(MAX_STRIKES)?;
+    let mut strikes = Vec::with_capacity(n);
+    for _ in 0..n {
+        strikes.push(Strike { pos: r.pos()?, left: r.secs()? });
+    }
+    let n = r.len(1)?;
+    let mut spectators = Vec::with_capacity(n);
+    for _ in 0..n {
+        spectators.push(Spectator { id: r.var()?, name: String::new(), strike_in: r.secs()? });
+    }
     Ok(Snapshot {
         tick,
         last_input_tick_for_you,
@@ -744,6 +787,8 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         grenades,
         smokes,
         drops,
+        strikes,
+        spectators,
     })
 }
 
@@ -843,6 +888,14 @@ fn write_event(w: &mut Writer, e: &Event) {
             w.u8(*fob);
             w.u8(team.index() as u8);
         }
+        Event::StrikeCalled { pos } => {
+            w.u8(16);
+            w.pos(*pos);
+        }
+        Event::StrikeLanded { pos } => {
+            w.u8(17);
+            w.pos(*pos);
+        }
         Event::RoundOver { winner } => {
             w.u8(19);
             w.u8(winner.index() as u8);
@@ -901,6 +954,8 @@ fn read_event(r: &mut Reader) -> Res<Event> {
         13 => Event::GrenadeBounced { pos: r.pos()?, speed: r.u16()? as f32 },
         14 => Event::Explosion { owner: r.var()?, pos: r.pos()? },
         15 => Event::Captured { fob: r.u8()?, team: r.team()? },
+        16 => Event::StrikeCalled { pos: r.pos()? },
+        17 => Event::StrikeLanded { pos: r.pos()? },
         19 => Event::RoundOver { winner: r.team()? },
         21 => Event::Flashbang { pos: r.pos()? },
         22 => Event::SmokePopped { pos: r.pos()? },
@@ -1104,6 +1159,8 @@ mod tests {
             ClientMsg::BuyGrenade { kind: GrenadeKind::Smoke },
             ClientMsg::Ping { t: u32::MAX },
             ClientMsg::Equip { slot: 1, style: 4 },
+            ClientMsg::Spectate { name: "eye".into() },
+            ClientMsg::Strike { x: 7200.5 },
         ];
         for m in msgs {
             assert_eq!(decode_client(&encode_client(&m)), Ok(m));
@@ -1114,8 +1171,14 @@ mod tests {
 
     #[test]
     fn server_messages_round_trip() {
-        let w = busy_world();
+        let mut w = busy_world();
+        let eye = w.add_spectator("eye");
+        w.strikes.push(Strike { pos: Vec2::new(900.0, 40.0), left: 2.5 });
         let snap = make_snapshot(&w, 5, 1000, 0);
+        assert!(snap.spectators.is_empty(), "a soldier gets no spectator");
+        let ServerMsg::Snapshot(watcher) = server_round_trip(&ServerMsg::Snapshot(make_snapshot(&w, eye, 0, 0))) else { panic!() };
+        assert_eq!((watcher.spectators[0].id, watcher.spectators[0].strike_in), (eye, crate::artillery::FIRST_STRIKE));
+        assert_eq!(watcher.strikes, w.strikes);
         let ServerMsg::Snapshot(back) = server_round_trip(&ServerMsg::Snapshot(snap.clone())) else { panic!() };
         assert_eq!(back.soldiers.len(), 32);
         assert_eq!(back.bullets.len(), snap.bullets.len());
@@ -1137,11 +1200,14 @@ mod tests {
             Event::Jumped { id: 7 },
             Event::Landed { id: 7, speed: 612.0 },
             Event::Captured { fob: 3, team: Team::Blue },
+            Event::StrikeCalled { pos: Vec2::new(5.0, 6.0) },
+            Event::StrikeLanded { pos: Vec2::new(5.0, 6.0) },
             Event::RoundOver { winner: Team::Blue },
         ];
         let ServerMsg::Events { tick, events: back } = server_round_trip(&ServerMsg::Events { tick: 77, events }) else { panic!() };
-        assert_eq!((tick, back.len()), (77, 12));
-        assert!(matches!(back[11], Event::RoundOver { winner: Team::Blue }));
+        assert_eq!((tick, back.len()), (77, 14));
+        assert!(matches!(back[11], Event::StrikeCalled { .. }));
+        assert!(matches!(back[13], Event::RoundOver { winner: Team::Blue }));
         assert!(matches!(back[4], Event::Killed { killer: Some(300), weapon: None, zone: Some(HitZone::Head), .. }));
 
         let players = vec![

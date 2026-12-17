@@ -14,7 +14,7 @@ use bevy::{
     },
 };
 use kickback_sim::{
-    DT, Event, GrenadeKind, Map, PlayerId, WeaponKind,
+    DT, Event, GrenadeKind, Map, PlayerId, WeaponKind, artillery,
     map::Material,
     grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS},
     rules,
@@ -22,7 +22,7 @@ use kickback_sim::{
 
 const ROCKET_SMOKE_EVERY: f32 = 0.012;
 
-use crate::{LocalPlayer, Scatter, ScatterKind, Sim, SimEvent, camera::Shake, graphics::Graphics, sight::Seen, z};
+use crate::{LocalPlayer, Scatter, ScatterKind, Sim, SimEvent, camera::{CursorWorld, Shake}, graphics::Graphics, sight::Seen, z};
 
 const MAX_SPARKS: usize = 400;
 const MAX_PUFFS: usize = 1400;
@@ -160,6 +160,8 @@ struct Fx {
     max_sparks: usize,
     /// Barrel heat per soldier: 0 cold, 1 after a long burst.
     heat: HashMap<PlayerId, f32>,
+    /// Artillery strikes: where, and seconds since.
+    blasts: Vec<(Vec2, f32)>,
 }
 
 fn set_limits(graphics: Res<Graphics>, mut fx: ResMut<Fx>) {
@@ -294,6 +296,14 @@ fn spawn_from_events(
                     shake.punch((p - pos).normalize_or(Vec2::Y) * 28.0 * near * near);
                 }
             }
+            Event::StrikeLanded { pos } => {
+                strike_blast(&mut fx, pos);
+                shake.trauma = 1.0;
+                shake.blast = Some(0.0);
+                if let Some(p) = me_pos {
+                    shake.punch((p - pos).normalize_or(Vec2::Y) * 75.0);
+                }
+            }
             Event::GrenadeBounced { pos, speed } => bounce(&mut fx, pos, speed),
             Event::Flashbang { pos } => {
                 let glow = |kind, scale, life| Glow { kind, pos, vel: Vec2::ZERO, dir: Vec2::X, scale, life, max_life: life };
@@ -301,6 +311,116 @@ fn spawn_from_events(
                 fx.glows.push(glow(GlowKind::Ring, 320.0, 0.25));
             }
             _ => {}
+        }
+    }
+}
+
+/// Radius the white shock dome of an artillery strike grows toward.
+const DOME_RADIUS: f32 = 3600.0;
+const BLAST_SECONDS: f32 = 6.0;
+
+/// An artillery strike: a white-hot core, a fireball and a shower of embers. The dome, the dust wave
+/// and the mushroom cloud grow over the next seconds in `blast_tick`.
+fn strike_blast(fx: &mut Fx, pos: Vec2) {
+    let glow = |kind, pos, vel, scale, life| Glow { kind, pos, vel, dir: Vec2::X, scale, life, max_life: life };
+    fx.glows.push(glow(GlowKind::Blast, pos, Vec2::ZERO, 1600.0, 0.6));
+    fx.glows.push(glow(GlowKind::Light(7500.0), pos, Vec2::ZERO, 1.0, 3.5));
+    fx.glows.push(glow(GlowKind::Ring, pos, Vec2::ZERO, 3400.0, 1.0));
+    // A second, slower shock ring behind the first.
+    fx.glows.push(glow(GlowKind::Ring, pos, Vec2::ZERO, 2200.0, 1.6));
+    for _ in 0..110 {
+        let v = Vec2::from_angle(rand(0.0, TAU / 2.0)) * rand(150.0, 1400.0);
+        fx.glows.push(glow(GlowKind::Fire, pos + v * 0.1, v, rand(160.0, 380.0), rand(0.8, 2.2)));
+    }
+    for _ in 0..450 {
+        let v = Vec2::from_angle(rand(0.1, TAU / 2.0 - 0.1)) * rand(400.0, 3000.0);
+        push(&mut fx.glows, fx.max_sparks, glow(GlowKind::Ember, pos, v, rand(1.0, 3.0), rand(1.5, 4.5)));
+    }
+    // Earth and concrete thrown high over the field.
+    for _ in 0..120 {
+        let s = rand(3.0, 11.0);
+        let shade = rand(0.4, 1.0);
+        let chip = Bit {
+            pos: pos + Vec2::new(rand(-120.0, 120.0), rand(0.0, 60.0)),
+            vel: Vec2::from_angle(rand(0.25, TAU / 2.0 - 0.25)) * rand(600.0, 2000.0),
+            angle: rand(0.0, TAU),
+            spin: rand(-20.0, 20.0),
+            size: Vec2::new(s, s * rand(0.5, 1.0)),
+            color: Vec4::new(0.13 * shade, 0.1 * shade, 0.08 * shade, 1.0),
+            bounces: 1,
+            resting: false,
+            life: rand(4.0, 7.0),
+            fade: 1.0,
+        };
+        push(&mut fx.chips, MAX_CHIPS, chip);
+    }
+    fx.blasts.push((pos, 0.0));
+}
+
+fn dome_radius(age: f32) -> f32 {
+    DOME_RADIUS * (1.0 - (-age * 2.6).exp())
+}
+
+/// Keeps an artillery strike going: a dust wave runs out along the ground under the dome, and a
+/// rust-brown column climbs and spreads into a cap.
+fn blast_tick(fx: &mut Fx, map: &Map, dt: f32) {
+    let mut puffs = Vec::new();
+    for (pos, age) in &mut fx.blasts {
+        *age += dt;
+        let (pos, age) = (*pos, *age);
+        let mut puff = |at: Vec2, vel: Vec2, size: f32, drift: Vec2, color: Vec4, life: f32| {
+            puffs.push(Puff { pos: at, vel, size, grow: size * 0.8, drift, color, life, max_life: life });
+        };
+        if age < 2.2 {
+            let r = dome_radius(age);
+            for side in [-1.0, 1.0] {
+                for _ in 0..(180.0 * dt).ceil() as usize {
+                    let x = pos.x + side * r * rand(0.85, 1.0);
+                    let at = Vec2::new(x, map.ground_height(x).max(pos.y - 200.0) + rand(0.0, 50.0));
+                    let shade = rand(0.06, 0.11);
+                    puff(at, Vec2::new(side * rand(150.0, 450.0), rand(40.0, 220.0)), rand(30.0, 110.0), Vec2::new(0.0, rand(10.0, 30.0)), Vec4::new(shade * 1.15, shade, shade * 0.85, rand(0.4, 0.6)), rand(4.0, 8.0));
+                }
+            }
+        }
+        // The column: dark at the root, rust-brown higher up.
+        if age < 4.5 {
+            for _ in 0..(200.0 * dt).ceil() as usize {
+                let at = pos + Vec2::new(rand(-170.0, 170.0), rand(0.0, 80.0));
+                let t = rand(0.0, 1.0);
+                let color = Vec4::new(0.06 + 0.14 * t, 0.04 + 0.06 * t, 0.03 + 0.03 * t, rand(0.85, 0.95));
+                puff(at, Vec2::new(rand(-50.0, 50.0), rand(1000.0, 1600.0)), rand(70.0, 140.0), Vec2::new(rand(-6.0, 6.0), rand(130.0, 200.0)), color, rand(12.0, 18.0));
+            }
+        }
+        // The cap rolls out from the top of the column.
+        if (0.9..5.5).contains(&age) {
+            let top = 400.0 + 1700.0 * (age / 4.5).min(1.0);
+            for _ in 0..(90.0 * dt).ceil() as usize {
+                let side = if fastrand::bool() { 1.0 } else { -1.0 };
+                let at = pos + Vec2::new(side * rand(0.0, 220.0), top + rand(-110.0, 110.0));
+                let t = rand(0.0, 1.0);
+                let color = Vec4::new(0.15 + 0.12 * t, 0.075 + 0.06 * t, 0.045 + 0.04 * t, rand(0.8, 0.92));
+                puff(at, Vec2::new(side * rand(200.0, 700.0), rand(-40.0, 120.0)), rand(90.0, 180.0), Vec2::new(side * rand(5.0, 20.0), rand(40.0, 70.0)), color, rand(11.0, 16.0));
+            }
+        }
+    }
+    fx.blasts.retain(|(_, age)| *age < BLAST_SECONDS);
+    for p in puffs {
+        push(&mut fx.puffs, fx.max_puffs, p);
+    }
+}
+
+/// The white condensation dome of an artillery strike: a thin bright shell over a hazy inside, above the ground only.
+fn blast_dome(blasts: &[(Vec2, f32)], solid: &mut Batch) {
+    for &(pos, age) in blasts.iter().filter(|(_, age)| *age < 1.5) {
+        let r = dome_radius(age);
+        let fade = (1.0 - age / 1.5).powf(1.5);
+        for (share, size, alpha) in [(1.0, 0.07, 0.55), (0.93, 0.14, 0.2), (0.7, 0.3, 0.12), (0.4, 0.45, 0.1)] {
+            let ring = r * share;
+            let n = ((ring / 18.0) as usize).clamp(12, 120);
+            for i in 0..n {
+                let a = std::f32::consts::PI * i as f32 / (n - 1) as f32;
+                solid.sprite(pos + Vec2::from_angle(a) * ring, ring * size + 30.0, Vec4::new(0.96, 0.96, 0.94, alpha * fade));
+            }
         }
     }
 }
@@ -706,6 +826,7 @@ fn simulate(time: Res<Time>, sim: Res<Sim>, mut fx: ResMut<Fx>) {
         s.age += dt;
     }
     fx.scorches.retain(|s| s.age < SCORCH_LIFE);
+    blast_tick(fx, map, dt);
     fx.grenades.retain(|id, _| sim.0.grenades.iter().any(|g| g.id == *id));
     for g in &sim.0.grenades {
         *fx.grenades.entry(g.id).or_insert(0.0) += g.vel.x.signum() * -12.0 * dt * (g.vel.length() / 300.0).min(1.0);
@@ -771,6 +892,7 @@ fn draw(
     sim: Res<Sim>,
     seen: Res<Seen>,
     me: Res<LocalPlayer>,
+    cursor: Res<CursorWorld>,
     fixed: Res<Time<Fixed>>,
     mut meshes: ResMut<Assets<Mesh>>,
     glow_mesh: Single<&Mesh2d, With<GlowMesh>>,
@@ -879,6 +1001,8 @@ fn draw(
         }
     }
     smoke_clouds(&sim.0.smokes, now, &mut solid);
+    blast_dome(&fx.blasts, &mut solid);
+    strikes(&sim.0, me.0, cursor.0, now, &mut glow, &mut solid);
     // Snapshots do not carry the throw charge, so online the client times the wind-up itself.
     match sim.0.soldier(me.0).filter(|s| s.alive && s.holding.is_some() && s.input.fire) {
         Some(s) => {
@@ -988,6 +1112,36 @@ fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Bat
         );
     }
 }
+
+/// Incoming shells: a red band on the ground over the blast reach, and the shell dropping out of the sky.
+/// A spectator with a strike ready sees the same band under the mouse.
+fn strikes(world: &kickback_sim::World, me: PlayerId, cursor: Vec2, now: f32, glow: &mut Batch, solid: &mut Batch) {
+    let ready = world.spectator(me).filter(|s| s.strike_in <= 0.0).map(|_| (cursor.x, 0.5));
+    let incoming = world.strikes.iter().map(|s| (s.pos.x, 1.0 - s.left / artillery::FALL_SECONDS));
+    for (x, closing) in ready.into_iter().chain(incoming) {
+        let pulse = 0.5 + 0.5 * (now * (4.0 + 10.0 * closing)).sin();
+        let (left, right) = (x - artillery::RADIUS, x + artillery::RADIUS);
+        let mut at = left;
+        while at < right {
+            let w = 30.0f32.min(right - at);
+            let (g0, g1) = (world.map.ground_height(at), world.map.ground_height(at + w));
+            let near = 1.0 - ((at + w * 0.5 - x).abs() / artillery::RADIUS);
+            let red = Vec4::new(3.0, 0.3, 0.12, 0.25 * near * (0.4 + 0.6 * pulse) * (0.5 + closing));
+            glow.quad([Vec2::new(at, g0), Vec2::new(at + w, g1), Vec2::new(at + w, g1 + 120.0 * near), Vec2::new(at, g0 + 120.0 * near)], [[0.5, 0.5]; 4], [red, red, red.with_w(0.0), red.with_w(0.0)]);
+            at += w;
+        }
+        let ground = world.map.ground_height(x);
+        glow.streak(Vec2::new(x, ground), Vec2::new(x, ground + 2400.0), 3.0, Vec4::new(4.0, 0.4, 0.15, 0.5 * pulse), Vec4::new(4.0, 0.4, 0.15, 0.0));
+    }
+    for s in &world.strikes {
+        let pos = s.pos + Vec2::Y * s.left * SHELL_SPEED;
+        solid.solid(pos, Vec2::new(14.0, 46.0), 0.0, Vec4::new(0.08, 0.08, 0.07, 1.0));
+        glow.streak(pos + Vec2::Y * 20.0, pos + Vec2::Y * 420.0, 10.0, Vec4::new(3.0, 1.2, 0.4, 0.8), Vec4::new(0.6, 0.3, 0.2, 0.0));
+    }
+}
+
+/// How fast an artillery shell falls on screen.
+const SHELL_SPEED: f32 = 600.0;
 
 /// A green cross over each fallen teammate, so you can find them to revive. It fills while they are revived.
 fn revive_markers(world: &kickback_sim::World, me: kickback_sim::PlayerId, now: f32, glow: &mut Batch) {

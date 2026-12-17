@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use kickback_sim::net::{self, ClientMsg, PlayerInfo, ServerMsg};
-use kickback_sim::{Input, PlayerId, TICK_HZ, World, combat, movement, rules, shop};
+use kickback_sim::{Input, PlayerId, TICK_HZ, World, artillery, combat, movement, rules, shop};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -360,8 +360,9 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64) {
         if status_at.elapsed() >= STATUS_EVERY {
             let bots = world.soldiers.iter().filter(|s| s.is_bot).count();
             println!(
-                "status: {} players, {bots} bots, {} connections, tick avg {} us, max {busy_max} us",
+                "status: {} players, {bots} bots, {} spectators, {} connections, tick avg {} us, max {busy_max} us",
                 world.soldiers.len() - bots,
+                world.spectators.len(),
                 clients.len(),
                 busy_sum / busy_ticks
             );
@@ -376,24 +377,8 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
         (ClientMsg::Ping { t }, _) => {
             let _ = client.out.try_send(Message::binary(net::encode_server(&ServerMsg::Pong { t })));
         }
-        (ClientMsg::Join { name }, None) => {
-            if !rules::can_join(world) {
-                let reason = CloseFrame { code: CloseCode::Again, reason: "Server is full, try again soon".into() };
-                let _ = client.out.try_send(Message::Close(Some(reason)));
-                return false;
-            }
-            let name: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(net::MAX_NAME_CHARS).collect();
-            let name = if name.is_empty() { "Player".to_string() } else { name };
-            let id = world.add_player(&name, false);
-            println!("join: {id} {name:?} from {}", client.addr);
-            client.player = Some(id);
-            client.last_input_at = now;
-            client.needs_list = true;
-            let welcome = ServerMsg::Welcome { your_id: id, seed, tick: world.tick as u32 };
-            if client.out.try_send(Message::binary(net::encode_server(&welcome))).is_err() {
-                return false;
-            }
-        }
+        (ClientMsg::Join { name }, None) => return join(world, client, &name, false, seed, now),
+        (ClientMsg::Spectate { name }, None) => return join(world, client, &name, true, seed, now),
         (ClientMsg::Inputs { first_tick, inputs }, Some(_)) => {
             let newest = client.queued_inputs.back().map(|(tick, _)| *tick).or(client.last_input_tick);
             for (tick, input) in (first_tick..).zip(inputs) {
@@ -417,6 +402,9 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
         (ClientMsg::BuyGrenade { kind }, Some(id)) => {
             let _ = shop::buy_grenade(world, id, kind);
         }
+        (ClientMsg::Strike { x }, Some(id)) => {
+            artillery::call(world, id, x);
+        }
         (ClientMsg::Equip { slot, style }, Some(id)) => {
             if let Some(&slot) = shop::Slot::ALL.get(slot as usize) {
                 let _ = shop::equip(world, id, shop::Cosmetic { slot, style });
@@ -425,6 +413,24 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
         _ => {}
     }
     true
+}
+
+/// Adds a soldier, or a spectator, for a new client. Returns false when the client must be dropped.
+fn join(world: &mut World, client: &mut Client, name: &str, spectate: bool, seed: u64, now: Instant) -> bool {
+    if !spectate && !rules::can_join(world) {
+        let reason = CloseFrame { code: CloseCode::Again, reason: "Server is full, try again soon".into() };
+        let _ = client.out.try_send(Message::Close(Some(reason)));
+        return false;
+    }
+    let name: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(net::MAX_NAME_CHARS).collect();
+    let name = if name.is_empty() { "Player".to_string() } else { name };
+    let id = if spectate { world.add_spectator(&name) } else { world.add_player(&name, false) };
+    println!("join: {id} {name:?} spectate={spectate} from {}", client.addr);
+    client.player = Some(id);
+    client.last_input_at = now;
+    client.needs_list = true;
+    let welcome = ServerMsg::Welcome { your_id: id, seed, tick: world.tick as u32 };
+    client.out.try_send(Message::binary(net::encode_server(&welcome))).is_ok()
 }
 
 fn drop_client(world: &mut World, clients: &mut HashMap<u64, Client>, conn: u64) {

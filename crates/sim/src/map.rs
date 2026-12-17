@@ -23,6 +23,8 @@ const BASE_W: f32 = 460.0;
 const WALL: f32 = 20.0;
 const SLAB: f32 = 16.0;
 const DOOR: f32 = 100.0;
+/// Floor between a window and the hole in the floor.
+const LEDGE: f32 = 40.0;
 const STOREY: f32 = 250.0;
 /// A building falls in when less than this share of its blocks still stands.
 const COLLAPSE_SHARE: f32 = 0.6;
@@ -727,21 +729,21 @@ fn building(half: &mut Half, rng: &mut fastrand::Rng, x0: f32, w: f32, storeys: 
     half.solid(Material::Concrete, x0 - 10.0, low - 30.0, x1 + 10.0, y);
     half.start_building();
     // A window band on each upper floor, and a hole in each floor on alternating sides to jet up through.
+    // The sill is as high as a crouched soldier: crouch to hide, stand to shoot over it.
     let floors: Vec<f32> = (1..storeys).map(|k| y + 210.0 + (k - 1) as f32 * 200.0).collect();
     for wx in [x0, x1 - WALL] {
         let mut from = y + DOOR;
         for &f in &floors {
-            half.bricks(wx, from, wx + WALL, f + 60.0);
+            half.bricks(wx, from, wx + WALL, f + crate::CROUCH_HEIGHT);
             from = f + 130.0;
         }
         half.bricks(wx, from, wx + WALL, roof);
     }
     let first_left = rng.bool();
     for (k, &upper) in floors.iter().enumerate() {
-        let gap = if first_left == (k % 2 == 0) { x0 + WALL } else { x1 - WALL - 90.0 };
-        if gap > x0 + WALL {
-            half.blocks(Material::Metal, x0 + WALL, upper - SLAB, gap, upper);
-        }
+        // The hole stays clear of the wall, so both windows have floor to stand on.
+        let gap = if first_left == (k % 2 == 0) { x0 + WALL + LEDGE } else { x1 - WALL - LEDGE - 90.0 };
+        half.blocks(Material::Metal, x0 + WALL, upper - SLAB, gap, upper);
         half.blocks(Material::Metal, gap + 90.0, upper - SLAB, x1 - WALL, upper);
     }
     if rng.f32() < 0.35 {
@@ -871,6 +873,25 @@ mod tests {
         let (push, normal) = map.push_out_circle(Vec2::new(60.0, g + 4.0), BODY_RADIUS).expect("overlaps ground");
         assert!(push.y > 0.0 && normal.y > 0.5);
         assert!(map.push_out_circle(Vec2::new(60.0, g + 4.0) + push, BODY_RADIUS - 0.5).is_none());
+    }
+
+    #[test]
+    fn upper_windows_have_floor_and_a_sill_that_hides_a_crouched_soldier() {
+        for seed in 0..10 {
+            let map = Map::generate(seed);
+            for &(lo, hi) in map.backdrops.iter().filter(|(lo, hi)| hi.y - lo.y > 600.0) {
+                let floor = lo.y + 210.0;
+                for (inner, out) in [(lo.x, -1.0), (hi.x, 1.0)] {
+                    let stand = Vec2::new(inner - out * 12.0, floor);
+                    assert!(map.raycast(stand + Vec2::Y * 5.0, stand - Vec2::Y * 5.0).is_some(), "seed {seed}: no floor at {stand}");
+                    let far = Vec2::X * out * 300.0;
+                    let crouched = stand + Vec2::Y * (crate::CROUCH_HEIGHT - 1.0);
+                    assert!(map.raycast(crouched, crouched + far).is_some(), "seed {seed}: crouched head shows at {stand}");
+                    let shoulder = stand + Vec2::Y * (crate::STAND_HEIGHT - 14.0);
+                    assert!(map.raycast(shoulder, shoulder + far).is_none(), "seed {seed}: cannot shoot out at {stand}");
+                }
+            }
+        }
     }
 
     #[test]

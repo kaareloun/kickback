@@ -4,9 +4,9 @@ use std::f32::consts::TAU;
 use bevy::audio::{SpatialScale, Volume};
 use bevy::prelude::*;
 use fastrand::Rng;
-use kickback_sim::{Event, HitZone, PlayerId, Vec2, WeaponKind, map::Material};
+use kickback_sim::{Event, HitZone, PlayerId, Vec2, WeaponKind, artillery, map::Material};
 
-use crate::{LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet};
+use crate::{LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet, camera::FreeLook};
 
 pub struct AudioPlugin;
 
@@ -49,6 +49,10 @@ enum Sfx {
     Heart,
     Switch,
     Blast,
+    /// An artillery shell landing: a deep boom, then debris raining down.
+    Strike,
+    /// An artillery shell falling, from a high whistle down to a low one.
+    Whistle,
     /// A smoke grenade going off and hissing out.
     Smoke,
     /// An overheated barrel venting steam.
@@ -125,6 +129,7 @@ fn play_sounds(
     mut scatters: MessageReader<Scatter>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
+    free: Res<FreeLook>,
     time: Res<Time>,
     mut next_whiz: Local<f32>,
     mut heartbeat: Local<i64>,
@@ -135,7 +140,8 @@ fn play_sounds(
     mut tracks: Local<HashMap<PlayerId, Track>>,
 ) {
     let world = &sim.0;
-    let Some(ear) = world.soldier(me.0).map(|s| s.head_center()) else {
+    // A spectator hears from where the camera looks.
+    let Some(ear) = world.soldier(me.0).map(|s| s.head_center()).or(free.0) else {
         events.clear();
         near_misses.clear();
         scatters.clear();
@@ -248,6 +254,11 @@ fn play_sounds(
                 if near > 0.0 {
                     play(Sfx::Ring, ear, 0.2 + 0.4 * near);
                 }
+            }
+            Event::StrikeCalled { pos } => play(Sfx::Whistle, ear + (pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 1.0),
+            Event::StrikeLanded { pos } => {
+                play(Sfx::Strike, ear + (pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 1.8);
+                play(Sfx::Ring, ear, 0.5);
             }
             Event::Captured { team, .. } => {
                 let ours = world.soldier(me.0).is_some_and(|s| s.team == team);
@@ -964,6 +975,39 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         drive(&mut b, 2.0);
         echo(&mut b, &[(0.13, 0.3), (0.32, 0.15)]);
         out.push((Sfx::Blast, finish(b, 0.95)));
+    }
+    {
+        let mut b = vec![0.0; idx(9.0)];
+        thump(&mut b, 0.0, 90.0, 20.0, 0.25, 1.0, 1.3);
+        // A sub drop under it, felt more than heard.
+        thump(&mut b, 0.0, 45.0, 14.0, 0.6, 0.9, 2.4);
+        let mut lp = Biquad::new(Pass::Low, 450.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.4, 0.004, 1.2, |x| lp.run(x));
+        // Debris raining down for seconds after.
+        let mut fall = Biquad::new(Pass::Band, 1200.0, 0.9);
+        crackle(&mut b, rng, 1.2, 4.5, 60.0, 0.7, |x| fall.run(x));
+        let mut mid = Biquad::new(Pass::Low, 1800.0, 0.7);
+        noise(&mut b, rng, 0.0, 0.9, 0.002, 0.35, |x| mid.run(x));
+        let mut hp = Biquad::new(Pass::High, 2200.0, 0.7);
+        noise(&mut b, rng, 0.0, 0.6, 0.0005, 0.03, |x| hp.run(x));
+        let mut rumble = Biquad::new(Pass::Low, 160.0, 0.7);
+        noise(&mut b, rng, 0.2, 0.9, 0.5, 2.2, |x| rumble.run(x));
+        drive(&mut b, 2.4);
+        echo(&mut b, &[(0.28, 0.4), (0.65, 0.3), (1.2, 0.25), (2.1, 0.18), (3.4, 0.1)]);
+        out.push((Sfx::Strike, finish(b, 0.97)));
+    }
+    {
+        let fall = artillery::FALL_SECONDS;
+        let mut b = vec![0.0; idx(fall)];
+        let mut phase = 0.0f32;
+        for (j, x) in b.iter_mut().enumerate() {
+            let t = j as f32 / SR / fall;
+            phase = (phase + (1700.0 - 1150.0 * t * t) / SR * TAU) % TAU;
+            *x = phase.sin() * (0.15 + 0.85 * t) * (1.0 - (t - 0.97).max(0.0) / 0.03) * 0.5;
+        }
+        let mut air = Biquad::new(Pass::Band, 1400.0, 0.8);
+        noise(&mut b, rng, 0.0, 0.15, fall * 0.8, fall * 0.2, |x| air.run(x));
+        out.push((Sfx::Whistle, finish(b, 0.7)));
     }
     {
         let mut b = vec![0.0; idx(3.4)];

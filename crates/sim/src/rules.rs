@@ -342,6 +342,7 @@ fn new_round(world: &mut World) {
     world.bullets.clear();
     world.drops.clear();
     world.grenades.clear();
+    world.strikes.clear();
     world.freeze_left = FREEZE_SECONDS;
     world.round_left = ROUND_SECONDS;
     world.round_over_in = 0.0;

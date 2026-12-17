@@ -22,6 +22,8 @@ const SHAKE_DECAY: f32 = 1.5;
 const SHAKE_OFFSET: f32 = 30.0;
 const SHAKE_ANGLE: f32 = 0.035;
 const SWITCH_SECS: f32 = 1.5;
+/// How much wider the view gets at the height of an artillery strike.
+const BLAST_PULL: f32 = 0.9;
 const SCREEN_LAYER: usize = 1;
 
 #[derive(Component)]
@@ -59,6 +61,8 @@ struct ScreenImage;
 #[derive(Resource, Default)]
 pub struct Shake {
     pub trauma: f32,
+    /// Seconds into an artillery strike, which pulls the camera back to show it. `None` otherwise.
+    pub blast: Option<f32>,
     /// A blast shoves the view away from it, then it springs back.
     punch: Vec2,
     punch_age: f32,
@@ -92,6 +96,10 @@ pub fn fighter(events: &[Event]) -> Option<PlayerId> {
     })
 }
 
+/// Where a spectator looks. `None` until spectating starts.
+#[derive(Resource, Default)]
+pub struct FreeLook(pub Option<Vec2>);
+
 /// The world point under the mouse cursor. Keeps the last value when there is no cursor.
 #[derive(Resource, Default)]
 pub struct CursorWorld(pub Vec2);
@@ -103,6 +111,7 @@ impl Plugin for CameraPlugin {
         app.init_resource::<Shake>()
             .insert_resource(ViewWidth::load())
             .init_resource::<CursorWorld>()
+            .init_resource::<FreeLook>()
             .add_systems(Startup, spawn_camera)
             .add_systems(PreUpdate, (fit_render_size, update_cursor_world).chain())
             .add_systems(PreUpdate, toggle_bloom.run_if(resource_changed::<Graphics>))
@@ -244,6 +253,7 @@ fn follow(
     time: Res<Time>,
     mut shake: ResMut<Shake>,
     view: Res<ViewWidth>,
+    free: Res<FreeLook>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     mut camera: Single<&mut Transform, With<MainCamera>>,
     mut projection: Single<&mut Projection, With<MainCamera>>,
@@ -270,18 +280,34 @@ fn follow(
         Some(me).filter(|s| s.alive).or_else(|| sim.0.soldiers.iter().find(|s| s.alive && s.team == me.team))
     });
     let aspect = window.as_ref().map_or(16.0 / 9.0, |w| w.width() / w.height());
-    if let Some(s) = watched {
-        let target = lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()) + *look + Vec2::Y * FRAME_UP * width / aspect;
+    let spectating = sim.0.spectator(me.0).and(free.0);
+    let watched = watched.map(|s| lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()) + *look + Vec2::Y * FRAME_UP * width / aspect);
+    if let Some(target) = spectating.or(watched) {
         match focus.as_mut() {
             Some(f) => f.smooth_nudge(&target, FOLLOW_RATE, time.delta_secs()),
             None => *focus = Some(target),
         }
     }
     let Some(mut center) = *focus else { return };
+    // Out fast, hold while the cloud rises, then ease back in.
+    let pull = shake.blast.map_or(0.0, |t| {
+        if t < 0.5 {
+            1.0 - (1.0 - t / 0.5).powi(3)
+        } else {
+            1.0 - ((t - 3.0) / 3.5).clamp(0.0, 1.0).powi(2)
+        }
+    });
+    shake.blast = shake.blast.map(|t| t + time.delta_secs()).filter(|&t| t < 6.5);
+    // The ground keeps rumbling while the cloud climbs.
+    if let Some(t) = shake.blast {
+        shake.trauma = shake.trauma.max(0.75 * (1.0 - t / 3.5));
+    }
+    let scale = 1.0 + BLAST_PULL * pull;
     if let Projection::Orthographic(o) = &mut **projection {
+        o.scale = scale;
         o.scaling_mode = ScalingMode::FixedHorizontal { viewport_width: width };
     }
-    center.y = center.y.max(LOWEST_VIEW + width / aspect * 0.5);
+    center.y = center.y.max(LOWEST_VIEW + width * scale / aspect * 0.5);
 
     shake.trauma = (shake.trauma.min(1.0) - SHAKE_DECAY * time.delta_secs()).max(0.0);
     let amount = shake.trauma * shake.trauma;

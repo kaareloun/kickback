@@ -1,5 +1,6 @@
 //! Game rules. Plain Rust, no engine: the server and the client run the same code.
 
+pub mod artillery;
 pub mod bots;
 pub mod combat;
 pub mod drops;
@@ -300,6 +301,9 @@ pub enum Event {
     GunPickedUp { id: PlayerId },
     /// A team took a FOB.
     Captured { fob: u8, team: Team },
+    /// A spectator called artillery. It lands after `artillery::FALL_SECONDS`.
+    StrikeCalled { pos: Vec2 },
+    StrikeLanded { pos: Vec2 },
     RoundOver { winner: Team },
 }
 
@@ -324,6 +328,8 @@ pub struct World {
     pub bullets: Vec<Bullet>,
     pub grenades: Vec<Grenade>,
     pub smokes: Vec<Smoke>,
+    pub spectators: Vec<artillery::Spectator>,
+    pub strikes: Vec<artillery::Strike>,
     pub drops: Vec<drops::DroppedGun>,
     pub events: Vec<Event>,
     pub bounds: Bounds,
@@ -360,6 +366,8 @@ impl World {
             bullets: Vec::new(),
             grenades: Vec::new(),
             smokes: Vec::new(),
+            spectators: Vec::new(),
+            strikes: Vec::new(),
             drops: Vec::new(),
             events: Vec::new(),
             bounds,
@@ -441,6 +449,7 @@ impl World {
 
     pub fn remove_player(&mut self, id: PlayerId) {
         self.soldiers.retain(|s| s.id != id);
+        self.spectators.retain(|s| s.id != id);
     }
 
     pub fn set_input(&mut self, id: PlayerId, input: Input) {
@@ -462,6 +471,7 @@ impl World {
         movement::step(self);
         combat::step(self);
         grenades::step(self);
+        artillery::step(self);
         rules::crush(self);
         drops::step(self);
         for s in &mut self.soldiers {

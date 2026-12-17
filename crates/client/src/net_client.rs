@@ -22,6 +22,7 @@ pub struct NetClientPlugin;
 pub struct NetStatus {
     pub ping_ms: u32,
     pub connected: bool,
+    pub spectating: bool,
 }
 
 /// A shop or menu message for the server. Ignored offline.
@@ -49,26 +50,28 @@ impl Plugin for NetClientPlugin {
         #[cfg(feature = "menu")]
         app.add_systems(Update, join_from_menu.run_if(resource_exists_and_changed::<crate::menu::JoinRequest>));
         if let Some((url, name)) = transport::connect_args() {
-            connect(app.world_mut(), &url, name);
+            connect(app.world_mut(), &url, name, false);
         }
     }
 }
 
-fn connect(ecs: &mut bevy::ecs::world::World, url: &str, name: String) {
+fn connect(ecs: &mut bevy::ecs::world::World, url: &str, name: String, spectating: bool) {
     info!("connecting to {url}");
-    let join = net::encode_client(&ClientMsg::Join { name });
+    let join = net::encode_client(&if spectating { ClientMsg::Spectate { name } } else { ClientMsg::Join { name } });
     ecs.insert_non_send(transport::open(url, join));
-    ecs.insert_resource(NetStatus::default());
+    ecs.insert_resource(NetStatus { spectating, ..default() });
     ecs.insert_resource(Net::default());
 }
 
 #[cfg(feature = "menu")]
 fn join_from_menu(ecs: &mut bevy::ecs::world::World) {
     let request = ecs.resource::<crate::menu::JoinRequest>().clone();
-    if !ecs.contains_resource::<NetStatus>() {
-        let url = transport::connect_args().map_or_else(transport::server_url, |(url, _)| url);
-        connect(ecs, &url, request.name);
+    // Switching between playing and spectating joins again with a new connection.
+    if ecs.get_resource::<NetStatus>().is_some_and(|s| s.spectating == request.spectate) {
+        return;
     }
+    let url = transport::connect_args().map_or_else(transport::server_url, |(url, _)| url);
+    connect(ecs, &url, request.name, request.spectate);
 }
 
 /// Back to the offline game, and to the menu so the player sees why.
@@ -310,6 +313,15 @@ mod transport {
                 && ws.ready_state() == WebSocket::OPEN
             {
                 let _ = ws.send_with_u8_array(&bytes);
+            }
+        }
+    }
+
+    /// A new join replaces the connection. The old socket must close, or its soldier stays on the server.
+    impl Drop for Conn {
+        fn drop(&mut self) {
+            if let Some(ws) = &self.ws {
+                let _ = ws.close();
             }
         }
     }

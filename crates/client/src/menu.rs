@@ -50,6 +50,8 @@ pub struct MenuOpen(pub bool);
 #[derive(Resource, Clone)]
 pub struct JoinRequest {
     pub name: String,
+    /// Watch and call artillery instead of fighting.
+    pub spectate: bool,
 }
 
 /// One line shown under the buttons the next time the menu opens, e.g. why joining failed.
@@ -72,7 +74,9 @@ struct Caret;
 struct NoticeText;
 
 #[derive(Component, Clone, Copy)]
-struct MenuButton;
+struct MenuButton {
+    spectate: bool,
+}
 
 /// Click to step through the graphics levels.
 #[derive(Component)]
@@ -158,9 +162,10 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                 p.spawn((Caret, Node { width: px(2), height: px(30), ..default() }, BackgroundColor(RUST)));
             });
 
-            p.spawn(Node { flex_direction: FlexDirection::Column, margin: UiRect::top(px(40)), ..default() })
+            p.spawn(Node { flex_direction: FlexDirection::Column, margin: UiRect::top(px(24)), ..default() })
                 .with_children(|p| {
-                    button(p, "PLAY", "ENTER");
+                    button(p, "PLAY", "ENTER", false);
+                    button(p, "SPECTATE", "CALL ARTILLERY", true);
                     p.spawn((
                         GraphicsButton,
                         Hovered::default(),
@@ -210,7 +215,7 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                 flex_wrap: FlexWrap::Wrap,
                 column_gap: px(22),
                 row_gap: px(10),
-                margin: UiRect::top(px(36)),
+                margin: UiRect::top(px(20)),
                 ..default()
             })
             .with_children(|p| {
@@ -250,9 +255,9 @@ fn wordmark(p: &mut ChildSpawnerCommands) {
     });
 }
 
-fn button(p: &mut ChildSpawnerCommands, label: &str, hint: &str) {
+fn button(p: &mut ChildSpawnerCommands, label: &str, hint: &str, spectate: bool) {
     p.spawn((
-        MenuButton,
+        MenuButton { spectate },
         Hovered::default(),
         Node {
             width: px(COLUMN),
@@ -322,7 +327,7 @@ fn type_name(
                 name.0.pop();
             }
             Key::Enter => {
-                leave(&mut commands, &mut open, &name.0, &mut sim, me.0);
+                leave(&mut commands, &mut open, &name.0, &mut sim, me.0, false);
                 return;
             }
             _ => {
@@ -360,19 +365,19 @@ fn on_click(
         graphics.save();
         graphics_text.0 = graphics.label().into();
     }
-    if buttons.contains(click.entity) {
-        leave(&mut commands, &mut open, &name.0, &mut sim, me.0);
+    if let Ok(button) = buttons.get(click.entity) {
+        leave(&mut commands, &mut open, &name.0, &mut sim, me.0, button.spectate);
     }
 }
 
-fn leave(commands: &mut Commands, open: &mut MenuOpen, name: &str, sim: &mut Sim, me: kickback_sim::PlayerId) {
+fn leave(commands: &mut Commands, open: &mut MenuOpen, name: &str, sim: &mut Sim, me: kickback_sim::PlayerId, spectate: bool) {
     let name = name.trim();
     let name = if name.is_empty() { "You" } else { name };
     if let Some(s) = sim.0.soldier_mut(me) {
         s.name = name.to_string();
     }
     save_name(name);
-    commands.insert_resource(JoinRequest { name: name.to_string() });
+    commands.insert_resource(JoinRequest { name: name.to_string(), spectate });
     open.0 = false;
 }
 
