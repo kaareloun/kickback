@@ -62,7 +62,7 @@
     <img src="/fob.jpg" alt="A soldier runs past a red flag that marks an outpost their team holds" width="1280" height="720" loading="lazy" class="w-full rounded-2xl bg-surface shadow-window lg:col-span-7">
     <div class="lg:col-span-5">
       <h2 class="text-3xl font-bold tracking-tight text-balance sm:text-4xl">Take the ground</h2>
-      <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">Five outposts stand across a wide town. Stand in one with your team to raise your flag. A held outpost heals you and fills up your ammo, and you come back in your base five seconds after you die. When the eight-minute clock runs out, the team that holds more ground wins the round. Hold all five and it ends at once.</p>
+      <p class="mt-4 text-lg leading-relaxed text-pretty text-subtle">Five outposts stand across a wide town. Stand in one with your team to raise your flag. A held outpost heals you and fills up your ammo, and you come back in your base five seconds after you die. When the eight-minute clock runs out, the team that holds more ground wins the round. Hold all five and it ends at once. Win a round and your best three players draw your team's flag, name the team and write its motto.</p>
     </div>
   </section>
 
@@ -109,6 +109,18 @@
         <dd class="mt-2">Eleven primaries, four sidearms, a one-shot LAW, frags, flashbangs and smoke.</dd>
       </div>
     </dl>
+  </section>
+
+  <section id="leaderboard" class="mx-auto mt-24 max-w-6xl px-4 sm:mt-32 sm:px-6">
+    <h2 class="text-3xl font-bold tracking-tight">Leaderboard</h2>
+    <p class="mt-4 max-w-xl text-lg leading-relaxed text-pretty text-subtle">Players only, no bots. A kill is worth 1 point, taking a FOB 3 points for everyone who takes it. Days run on UTC.</p>
+    <div class="mt-8 flex flex-wrap gap-4">
+      <button type="button" data-board="today" class="rounded-lg bg-rust px-4 py-2 font-mono text-sm transition-colors hover:bg-rust">Today</button>
+      <button type="button" data-board="week" class="rounded-lg bg-surface px-4 py-2 font-mono text-sm transition-colors hover:bg-rust">This week</button>
+      <button type="button" data-board="all" class="rounded-lg bg-surface px-4 py-2 font-mono text-sm transition-colors hover:bg-rust">All time</button>
+    </div>
+    <ol id="board-rows" class="mt-6 grid grid-cols-1 gap-x-16 sm:grid-cols-2"></ol>
+    <p id="board-empty" class="mt-6 hidden text-muted">Nobody has scored yet.</p>
   </section>
 
   <section class="mx-auto mt-24 max-w-6xl px-4 sm:mt-32 sm:px-6">
@@ -171,6 +183,34 @@
   };
   sound.addEventListener("click", toggle);
   reel.addEventListener("click", toggle);
+
+  const tabs = document.querySelectorAll("[data-board]");
+  const rows = document.getElementById("board-rows");
+  const empty = document.getElementById("board-empty");
+  let board = { today: [], week: [], all: [] };
+  let shown = "today";
+  const render = () => {
+    tabs.forEach((tab) => {
+      const on = tab.dataset.board === shown;
+      tab.classList.toggle("bg-rust", on);
+      tab.classList.toggle("bg-surface", !on);
+    });
+    rows.replaceChildren(...board[shown].map(([name, points, kills], i) => {
+      const row = document.createElement("li");
+      row.className = "flex items-baseline justify-between py-3";
+      const who = document.createElement("span");
+      who.className = "text-subtle";
+      who.textContent = `${i + 1}. ${name}`;
+      const score = document.createElement("span");
+      score.className = "font-mono text-sm";
+      score.textContent = `${points} pts  ${kills} kills`;
+      row.append(who, score);
+      return row;
+    }));
+    empty.classList.toggle("hidden", board[shown].length > 0);
+  };
+  tabs.forEach((tab) => tab.addEventListener("click", () => { shown = tab.dataset.board; render(); }));
+  fetch("/leaderboard.json").then((r) => r.json()).then((data) => { board = data; render(); }).catch(() => {});
 </script>
 </body>
 </html>

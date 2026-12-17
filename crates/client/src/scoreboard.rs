@@ -16,7 +16,7 @@ const BACKDROP: Color = Color::srgba(0.02, 0.025, 0.03, 0.78);
 const SHADOW: TextShadow = TextShadow { offset: Vec2::new(0.0, 1.5), color: Color::srgba(0.0, 0.0, 0.0, 0.6) };
 
 const COLUMN_WIDTH: f32 = 440.0;
-const STAT_WIDTH: f32 = 52.0;
+const STAT_WIDTH: f32 = 60.0;
 const ROW_HEIGHT: f32 = 30.0;
 
 pub struct ScoreboardPlugin;
@@ -83,7 +83,7 @@ fn show(
         p.spawn(Node { column_gap: px(64), ..default() }).with_children(|p| {
             for team in [Team::Red, Team::Blue] {
                 let mut players: Vec<&Soldier> = w.soldiers.iter().filter(|s| s.team == team).collect();
-                players.sort_by_key(|s| (std::cmp::Reverse(s.kills), s.deaths));
+                players.sort_by_key(|s| (std::cmp::Reverse(s.score), s.deaths));
                 p.spawn(Node { width: px(COLUMN_WIDTH), flex_direction: FlexDirection::Column, ..default() })
                     .with_children(|p| column(p, w, team, &players, me.0));
             }
@@ -104,8 +104,8 @@ fn result(p: &mut ChildSpawnerCommands, world: &kickback_sim::World) {
     });
 }
 
-fn role(world: &kickback_sim::World, team: Team) -> (Color, &'static str) {
-    if team == world.attackers { (RUST, "RED TEAM") } else { (SLATE, "BLUE TEAM") }
+fn role(world: &kickback_sim::World, team: Team) -> (Color, String) {
+    (if team == world.attackers { RUST } else { SLATE }, rules::team_name(world, team))
 }
 
 fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team, players: &[&Soldier], me: u32) {
@@ -115,6 +115,10 @@ fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team,
         .with_children(|p| {
             p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(4), ..default() }).with_children(|p| {
                 p.spawn(caps(name, 15.0, accent, 3.0));
+                let motto = &world.banners[team.index()].motto;
+                if !motto.is_empty() {
+                    p.spawn(caps(format!("\"{motto}\""), 12.0, INK, 1.6));
+                }
                 p.spawn(caps(format!("{} / {MAX_PER_TEAM}", players.len()), 12.0, DIM, 1.6));
             });
             p.spawn(text(score.to_string(), 44.0, INK));
@@ -122,7 +126,7 @@ fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team,
     p.spawn((Node { height: px(2), margin: UiRect::vertical(px(10)), ..default() }, BackgroundColor(accent)));
     p.spawn(Node { padding: UiRect::new(px(12), px(8), px(0), px(0)), ..row_node() }).with_children(|p| {
         p.spawn((Node { flex_grow: 1.0, ..default() }, children![caps("PLAYER", 11.0, FAINT, 1.6)]));
-        for label in ["K", "D", "PING"] {
+        for label in ["SCORE", "K", "D", "PING"] {
             p.spawn(stat_cell(caps(label, 11.0, FAINT, 1.6)));
         }
     });
@@ -139,7 +143,8 @@ fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team,
                             p.spawn(caps("BOT", 10.0, FAINT, 1.6));
                         }
                     });
-                p.spawn(stat_cell(text(soldier.kills.to_string(), 16.0, INK)));
+                p.spawn(stat_cell(text(soldier.score.to_string(), 16.0, INK)));
+                p.spawn(stat_cell(text(soldier.kills.to_string(), 16.0, DIM)));
                 p.spawn(stat_cell(text(soldier.deaths.to_string(), 16.0, DIM)));
                 p.spawn(stat_cell(text("-", 16.0, FAINT)));
             });

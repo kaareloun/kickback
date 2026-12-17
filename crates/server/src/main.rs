@@ -1,4 +1,7 @@
+mod leaderboard;
+
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +21,7 @@ const OUT_QUEUE: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRE_RELEASE: Duration = Duration::from_millis(100);
 const STATUS_EVERY: Duration = Duration::from_secs(30);
+const BOARD_SAVE_EVERY: Duration = Duration::from_secs(60);
 /// Inputs waiting for their tick. More than this adds lag, so the oldest are dropped.
 /// The landing page. style.css is built from input.css and the classes in index.html with the Tailwind CLI:
 /// `tailwindcss -i input.css -o style.css --minify`.
@@ -78,15 +82,19 @@ async fn main() {
     serve(listener, seed).await;
 }
 
+/// The leaderboard as JSON, made by the game loop and served to the landing page.
+type BoardJson = Arc<Mutex<String>>;
+
 async fn serve(listener: TcpListener, seed: u64) {
     let (game_tx, game_rx) = mpsc::channel(4096);
-    tokio::spawn(game_loop(game_rx, seed));
+    let board = BoardJson::default();
+    tokio::spawn(game_loop(game_rx, seed, board.clone()));
     let mut next_conn = 0;
     loop {
         match listener.accept().await {
             Ok((stream, addr)) => {
                 next_conn += 1;
-                tokio::spawn(connection(stream, addr, next_conn, game_tx.clone()));
+                tokio::spawn(connection(stream, addr, next_conn, game_tx.clone(), board.clone()));
             }
             Err(e) => {
                 eprintln!("accept failed: {e}");
@@ -96,11 +104,11 @@ async fn serve(listener: TcpListener, seed: u64) {
     }
 }
 
-async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, game: mpsc::Sender<ToGame>) {
+async fn connection(mut stream: TcpStream, addr: SocketAddr, conn: u64, game: mpsc::Sender<ToGame>, board: BoardJson) {
     let _ = stream.set_nodelay(true);
     // The same port serves the landing page, so one domain carries both the page and the game.
     if !matches!(timeout(IDLE_TIMEOUT, is_websocket(&stream)).await, Ok(true)) {
-        let _ = timeout(IDLE_TIMEOUT, serve_page(&mut stream)).await;
+        let _ = timeout(IDLE_TIMEOUT, serve_page(&mut stream, &board)).await;
         return;
     }
     let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE_BYTES)).max_frame_size(Some(MAX_MESSAGE_BYTES));
@@ -161,12 +169,19 @@ async fn is_websocket(stream: &TcpStream) -> bool {
     }
 }
 
-async fn serve_page(stream: &mut TcpStream) {
+async fn serve_page(stream: &mut TcpStream, board: &BoardJson) {
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).await.unwrap_or(0);
     let request = String::from_utf8_lossy(&buf[..n]).to_string();
     let path = request.split_whitespace().nth(1).unwrap_or("/");
     let path = path.split('?').next().unwrap_or("/");
+    if path == "/leaderboard.json" {
+        let body = board.lock().unwrap().clone();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body.as_bytes()).await;
+        return;
+    }
     if path == "/play" {
         let head = "HTTP/1.1 301 Moved Permanently\r\nLocation: /play/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(head.as_bytes()).await;
@@ -232,8 +247,10 @@ fn byte_range(request: &str, len: usize) -> Option<(usize, usize)> {
     (start <= end && end < len).then_some((start, end))
 }
 
-async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64) {
+async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJson) {
     let mut world = World::new(seed);
+    let mut board = leaderboard::Leaderboard::load(std::env::var_os("KICKBACK_DATA").map(|d| std::path::PathBuf::from(d).join("leaderboard.tsv")));
+    let mut saved_at = Instant::now();
     let mut clients: HashMap<u64, Client> = HashMap::new();
     let mut last_list: Vec<PlayerInfo> = Vec::new();
     let start = tokio::time::Instant::now();
@@ -320,7 +337,7 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64) {
         let list: Vec<PlayerInfo> = world
             .soldiers
             .iter()
-            .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, is_bot: s.is_bot })
+            .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot })
             .collect();
         let list_changed = list != last_list;
         let list_msg = net::encode_server(&ServerMsg::PlayerList(list.clone()));
@@ -357,6 +374,15 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64) {
         busy_sum += busy;
         busy_max = busy_max.max(busy);
         busy_ticks += 1;
+        if ticks % TICK_HZ as u64 == 0 {
+            let day = leaderboard::day_of(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+            board.observe(&world, day);
+            *board_json.lock().unwrap() = board.json(day);
+            if board.dirty && saved_at.elapsed() >= BOARD_SAVE_EVERY {
+                board.save();
+                saved_at = Instant::now();
+            }
+        }
         if status_at.elapsed() >= STATUS_EVERY {
             let bots = world.soldiers.iter().filter(|s| s.is_bot).count();
             println!(
@@ -404,6 +430,9 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
         }
         (ClientMsg::Strike { x }, Some(id)) => {
             artillery::call(world, id, x);
+        }
+        (ClientMsg::Banner(edit), Some(id)) => {
+            rules::edit_banner(world, id, edit);
         }
         (ClientMsg::Equip { slot, style }, Some(id)) => {
             if let Some(&slot) = shop::Slot::ALL.get(slot as usize) {

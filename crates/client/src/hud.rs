@@ -163,8 +163,16 @@ fn team_color(world: &kickback_sim::World, team: Team) -> Color {
     if team == world.attackers { RUST } else { SLATE }
 }
 
-fn side_name(world: &kickback_sim::World, team: Team) -> &'static str {
-    if team == world.attackers { "RED" } else { "BLUE" }
+/// The team's own name, else its side.
+fn side_name(world: &kickback_sim::World, team: Team) -> String {
+    let own = &world.banners[team.index()].name;
+    if !own.is_empty() {
+        own.clone()
+    } else if team == world.attackers {
+        "RED".to_string()
+    } else {
+        "BLUE".to_string()
+    }
 }
 
 fn full_screen() -> Node {
@@ -753,14 +761,15 @@ fn banner(
     let mine = w.soldier(me.0).map(|s| s.team);
     shown.set_if_neq(if winner.is_some() || (switched && mine.is_some()) { Visibility::Inherited } else { Visibility::Hidden });
     if let Some(winner) = winner {
-        let side = if winner == w.attackers { "RED TEAM" } else { "BLUE TEAM" };
-        title.0.set_if_neq(Text::new(format!("{side} WIN THE ROUND")));
+        title.0.set_if_neq(Text::new(format!("{} WIN THE ROUND", rules::team_name(w, winner))));
         title.1.0 = team_color(w, winner);
         title.2.font_size = FontSize::Px(34.0);
         let held = |t: Team| (0..rules::FOBS).filter(|&k| rules::owner(w, k) == Some(t)).count();
         let why = if held(winner) == rules::FOBS { "EVERY FOB TAKEN".to_string() } else { format!("TIME RAN OUT   FOBS {} : {}", held(winner), held(winner.other())) };
         let next = if rules::half_time(w) { "HALF TIME   SIDES SWITCH" } else { "NEXT ROUND" };
-        reason.set_if_neq(Text::new(format!("{why}   {next} IN {:.0}", w.round_over_in.ceil())));
+        let motto = &w.banners[winner.index()].motto;
+        let cry = if motto.is_empty() { String::new() } else { format!("\"{motto}\"   ") };
+        reason.set_if_neq(Text::new(format!("{cry}{why}   {next} IN {:.0}", w.round_over_in.ceil())));
     } else if let Some(team) = mine.filter(|_| switched) {
         let role = if team == w.attackers { "RED TEAM" } else { "BLUE TEAM" };
         let base = if team == w.attackers { "LEFT" } else { "RIGHT" };

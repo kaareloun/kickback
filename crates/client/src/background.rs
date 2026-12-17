@@ -209,11 +209,6 @@ fn foreground(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32, base
                 let from = a + side * w * rng.f32() + up * h * 0.6;
                 shape.line(from, from + Vec2::from_angle(FRAC_PI_2 + (rng.f32() - 0.5) * 1.6) * (15.0 + rng.f32() * 25.0), 1.6);
             }
-        } else if near && r < 0.83 {
-            // A dead tree that leans in from the edge, taller than the view.
-            let lean = FRAC_PI_2 + (rng.f32() - 0.5) * 0.35;
-            let len = 420.0 + rng.f32() * 260.0;
-            tree(shape, rng, Vec2::new(x, g - 10.0), lean, len, 34.0, 4);
         } else {
             // A rock.
             let w = 20.0 + rng.f32() * 40.0;

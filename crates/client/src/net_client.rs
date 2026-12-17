@@ -175,7 +175,7 @@ fn net_tick(
             for s in &mut world.soldiers {
                 if let Some(p) = net.players.iter().find(|p| p.id == s.id) {
                     s.name.clone_from(&p.name);
-                    (s.kills, s.deaths) = (p.kills, p.deaths);
+                    (s.kills, s.deaths, s.score) = (p.kills, p.deaths, p.score);
                 }
             }
             for (_, input) in net.sent.iter().filter(|(seq, _)| *seq > snap.last_input_tick_for_you) {

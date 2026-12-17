@@ -42,6 +42,8 @@ pub enum ClientMsg {
     Spectate { name: String },
     /// A spectator calls artillery on this x.
     Strike { x: f32 },
+    /// A round winner makes part of the team banner.
+    Banner(crate::rules::Edit),
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +81,14 @@ pub struct Snapshot {
     pub spectators: Vec<Spectator>,
     /// Water depth per ground column in half units, or empty when this snapshot does not carry it.
     pub water: Vec<u8>,
+    /// The team banners and who may make them now. Sent with the water.
+    pub banners: Option<BannerState>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BannerState {
+    pub banners: [crate::rules::Banner; 2],
+    pub makers: [Option<PlayerId>; 3],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +160,7 @@ pub struct PlayerInfo {
     pub team: Team,
     pub kills: u32,
     pub deaths: u32,
+    pub score: u32,
     pub is_bot: bool,
 }
 
@@ -221,6 +232,7 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
         strikes: world.strikes.iter().take(MAX_STRIKES).cloned().collect(),
         spectators: world.spectator(you).into_iter().cloned().collect(),
         water: if world.tick % WATER_EVERY == 0 { world.water.iter().map(|d| (d * 2.0).round().clamp(0.0, 255.0) as u8).collect() } else { Vec::new() },
+        banners: (world.tick % WATER_EVERY == 0).then(|| BannerState { banners: world.banners.clone(), makers: world.makers }),
     }
 }
 
@@ -233,6 +245,9 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
     }
     if snap.water.len() == world.water.len() {
         world.water = snap.water.iter().map(|&d| d as f32 * 0.5).collect();
+    }
+    if let Some(b) = &snap.banners {
+        (world.banners, world.makers) = (b.banners.clone(), b.makers);
     }
     // Skips hits this client already has.
     let have = (world.map.hits.len() as u32).saturating_sub(snap.hits_from) as usize;
@@ -392,6 +407,23 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             w.u8(9);
             w.pos(Vec2::new(*x, 0.0));
         }
+        ClientMsg::Banner(edit) => {
+            w.u8(10);
+            match edit {
+                crate::rules::Edit::Flag(art) => {
+                    w.u8(0);
+                    w.0.extend_from_slice(art);
+                }
+                crate::rules::Edit::Name(text) => {
+                    w.u8(1);
+                    w.name(text);
+                }
+                crate::rules::Edit::Motto(text) => {
+                    w.u8(2);
+                    w.name(text);
+                }
+            }
+        }
     }
     w.0
 }
@@ -442,6 +474,12 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
         7 => ClientMsg::BuyGrenade { kind: r.grenade_kind()? },
         8 => ClientMsg::Spectate { name: r.name()? },
         9 => ClientMsg::Strike { x: r.pos()?.x },
+        10 => ClientMsg::Banner(match r.u8()? {
+            0 => crate::rules::Edit::Flag(r.flag_art()?),
+            1 => crate::rules::Edit::Name(r.name()?),
+            2 => crate::rules::Edit::Motto(r.name()?),
+            _ => return Err(DecodeError),
+        }),
         _ => return Err(DecodeError),
     };
     r.end()?;
@@ -478,6 +516,7 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
                 w.u8((p.team == Team::Blue) as u8 | (p.is_bot as u8) << 1);
                 w.var(p.kills);
                 w.var(p.deaths);
+                w.var(p.score);
             }
         }
         ServerMsg::Pong { t } => {
@@ -523,6 +562,7 @@ pub fn decode_server(bytes: &[u8]) -> Res<ServerMsg> {
                     is_bot: flags & 2 != 0,
                     kills: r.var()?,
                     deaths: r.var()?,
+                    score: r.var()?,
                 });
             }
             ServerMsg::PlayerList(players)
@@ -687,6 +727,24 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.0.extend_from_slice(&snap.water[i + dry..i + dry + wet]);
         i += dry + wet;
     }
+    match &snap.banners {
+        None => w.u8(0),
+        Some(b) => {
+            w.u8(1);
+            for banner in &b.banners {
+                w.u8(banner.flag.is_some() as u8);
+                if let Some(art) = &banner.flag {
+                    w.0.extend_from_slice(art);
+                }
+                w.name(&banner.name);
+                w.name(&banner.motto);
+            }
+            for maker in b.makers {
+                // Ids start at 1, so 0 means nobody.
+                w.var(maker.unwrap_or(0));
+            }
+        }
+    }
 }
 
 fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
@@ -815,6 +873,21 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             water.push(r.u8()?);
         }
     }
+    let banners = if r.u8()? == 0 {
+        None
+    } else {
+        let mut banners: [crate::rules::Banner; 2] = Default::default();
+        for b in &mut banners {
+            b.flag = if r.u8()? != 0 { Some(r.flag_art()?) } else { None };
+            b.name = r.name()?;
+            b.motto = r.name()?;
+        }
+        let mut makers = [None; 3];
+        for m in &mut makers {
+            *m = Some(r.var()?).filter(|&id| id != 0);
+        }
+        Some(BannerState { banners, makers })
+    };
     Ok(Snapshot {
         tick,
         last_input_tick_for_you,
@@ -836,6 +909,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         strikes,
         spectators,
         water,
+        banners,
     })
 }
 
@@ -1128,6 +1202,13 @@ impl Reader<'_> {
     fn angle(&mut self) -> Res<f32> {
         Ok(self.u16()? as f32 / 65536.0 * TAU)
     }
+    fn flag_art(&mut self) -> Res<crate::rules::FlagArt> {
+        let mut art = crate::rules::FlagArt::default();
+        for b in &mut art {
+            *b = self.u8()?;
+        }
+        Ok(art)
+    }
     fn ammo(&mut self) -> Res<u16> {
         u16::try_from(self.var()?).map_err(|_| DecodeError)
     }
@@ -1208,6 +1289,8 @@ mod tests {
             ClientMsg::Equip { slot: 1, style: 4 },
             ClientMsg::Spectate { name: "eye".into() },
             ClientMsg::Strike { x: 7200.5 },
+            ClientMsg::Banner(crate::rules::Edit::Flag([0x5A; 20])),
+            ClientMsg::Banner(crate::rules::Edit::Motto("HOLD THE LINE".into())),
         ];
         for m in msgs {
             assert_eq!(decode_client(&encode_client(&m)), Ok(m));
@@ -1258,8 +1341,8 @@ mod tests {
         assert!(matches!(back[4], Event::Killed { killer: Some(300), weapon: None, zone: Some(HitZone::Head), .. }));
 
         let players = vec![
-            PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, is_bot: false },
-            PlayerInfo { id: 70000, name: "Bot 2".into(), team: Team::Red, kills: 0, deaths: 999, is_bot: true },
+            PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, score: 20, is_bot: false },
+            PlayerInfo { id: 70000, name: "Bot 2".into(), team: Team::Red, kills: 0, deaths: 999, score: 0, is_bot: true },
         ];
         let ServerMsg::PlayerList(back) = server_round_trip(&ServerMsg::PlayerList(players.clone())) else { panic!() };
         assert_eq!(back, players);
@@ -1279,6 +1362,12 @@ mod tests {
         let with_water = encode_server(&ServerMsg::Snapshot(snap.clone())).len();
         let ServerMsg::Snapshot(back) = server_round_trip(&ServerMsg::Snapshot(snap.clone())) else { panic!() };
         assert_eq!(back.water, snap.water, "the water comes through whole");
+        let red = crate::rules::Banner { flag: Some([0xAB; 20]), name: "WOLVES".into(), motto: "NOBODY CAMPS".into() };
+        let banners = BannerState { banners: [red, Default::default()], makers: [Some(70000), None, Some(3)] };
+        snap.banners = Some(banners.clone());
+        let ServerMsg::Snapshot(back) = server_round_trip(&ServerMsg::Snapshot(snap.clone())) else { panic!() };
+        assert_eq!(back.banners, Some(banners));
+        snap.banners = None;
         // Most snapshots carry no water.
         snap.water.clear();
         let size = encode_server(&ServerMsg::Snapshot(snap)).len();
@@ -1370,7 +1459,7 @@ mod tests {
             let list: Vec<PlayerInfo> = w
                 .soldiers
                 .iter()
-                .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, is_bot: s.is_bot })
+                .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot })
                 .collect();
             bytes += encode_server(&ServerMsg::PlayerList(list)).len();
             if !w.events.is_empty() {
@@ -1410,7 +1499,7 @@ mod tests {
         let valid = [
             encode_server(&ServerMsg::Snapshot(make_snapshot(&w, 1, 0, 0))),
             encode_server(&ServerMsg::Events { tick: 1, events: w.events.clone() }),
-            encode_server(&ServerMsg::PlayerList(vec![PlayerInfo { id: 1, name: "x".into(), team: Team::Red, kills: 0, deaths: 0, is_bot: false }])),
+            encode_server(&ServerMsg::PlayerList(vec![PlayerInfo { id: 1, name: "x".into(), team: Team::Red, kills: 0, deaths: 0, score: 0, is_bot: false }])),
             encode_client(&ClientMsg::Inputs { first_tick: 1, inputs: vec![Input::default(); 3] }),
             encode_client(&ClientMsg::Join { name: "name".into() }),
         ];

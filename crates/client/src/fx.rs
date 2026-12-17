@@ -1219,6 +1219,7 @@ fn draw(
         None => *windup = 0.0,
     }
     let mut scorch = Batch::default();
+    contact_shadows(&sim.0.map, &mut scorch);
     for s in &fx.scorches {
         let fade = (1.0 - s.age / SCORCH_LIFE).min(1.0);
         for &(c, size, _, color) in &s.blobs {
@@ -1234,6 +1235,43 @@ fn draw(
     }
     if let Some(mut mesh) = meshes.get_mut(&scorch_mesh.0) {
         scorch.write(&mut mesh);
+    }
+}
+
+/// Soft shade on the ground at the foot of buildings and crates, so they sit on the ground and do not float.
+fn contact_shadows(map: &Map, batch: &mut Batch) {
+    let mut spans: Vec<(f32, f32)> = map
+        .platforms
+        .iter()
+        .map(|p| p.points.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &q| (lo.min(q), hi.max(q))))
+        .filter(|(lo, hi)| (lo.y - map.ground_height((lo.x + hi.x) * 0.5)).abs() < 14.0)
+        .map(|(lo, hi)| (lo.x, hi.x))
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 + 8.0 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    const SPREAD: f32 = 46.0;
+    const RISE: f32 = 34.0;
+    for (a, b) in merged {
+        let (from, to) = (a - SPREAD, b + SPREAD);
+        let mut x = from;
+        while x < to {
+            let nx = (x + 16.0).min(to);
+            let edge = |x: f32| ((x - from).min(to - x) / SPREAD).clamp(0.0, 1.0);
+            let shade = |x: f32| Vec4::new(0.0, 0.0, 0.0, 0.5 * edge(x) * edge(x));
+            let (g0, g1) = (map.ground_height(x), map.ground_height(nx));
+            batch.quad(
+                [Vec2::new(x, g0 - 3.0), Vec2::new(nx, g1 - 3.0), Vec2::new(nx, g1 + RISE), Vec2::new(x, g0 + RISE)],
+                [[0.5, 0.5]; 4],
+                [shade(x), shade(nx), Vec4::ZERO, Vec4::ZERO],
+            );
+            x = nx;
+        }
     }
 }
 
@@ -1314,7 +1352,8 @@ fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Bat
         glow.sprite(Vec2::new(fob.x + 1.5, top + 5.5), 5.0, Vec4::new(1.6, 1.2, 0.7, 0.5));
         // The flag hangs low on a neutral FOB and reaches the top once a team holds it.
         let fly = ground + 52.0 + (crate::FOB_POLE - 70.0) * control.abs();
-        flag(solid, Vec2::new(fob.x + 2.5, fly), tint, control.abs(), holder == world.attackers, wind, now + k as f32 * 1.9);
+        let art = world.banners[holder.index()].flag.as_ref();
+        flag(solid, Vec2::new(fob.x + 2.5, fly), tint, control.abs(), holder == world.attackers, art, wind, now + k as f32 * 1.9);
     }
 }
 
@@ -1342,8 +1381,10 @@ fn bunting(solid: &mut Batch, from: Vec2, to: Vec2, tint: Vec4, wind: f32, t: f3
 }
 
 /// A cloth flag on its pole at `hoist` (the top corner). Waves run out to the forked end; folds facing
-/// the light are brighter. Once a team holds the FOB its pale sign shows: a chevron for the attackers, a ring for the defenders.
-fn flag(solid: &mut Batch, hoist: Vec2, tint: Vec4, held: f32, attackers: bool, wind: f32, t: f32) {
+/// the light are brighter. Once a team holds the FOB its pale sign shows: the flag its players drew, else
+/// a chevron for the attackers and a ring for the defenders.
+#[allow(clippy::too_many_arguments)]
+fn flag(solid: &mut Batch, hoist: Vec2, tint: Vec4, held: f32, attackers: bool, art: Option<&rules::FlagArt>, wind: f32, t: f32) {
     const COLS: usize = 18;
     const ROWS: usize = 6;
     let (w, h) = (66.0, 40.0);
@@ -1373,8 +1414,20 @@ fn flag(solid: &mut Batch, hoist: Vec2, tint: Vec4, held: f32, attackers: bool, 
     if held < 0.05 {
         return;
     }
-    // The sign as a line in cloth space, drawn as short strips that bend with the folds.
     let sign = tint.lerp(pale, 0.8);
+    if let Some(art) = art {
+        // The drawing fills the cloth between the hem and the fork.
+        let (left, right, top, bottom) = (0.08, 0.9, 0.05, 0.95);
+        for i in (0..rules::FLAG_W * rules::FLAG_H).filter(|i| art[i / 8] & 1 << (i % 8) != 0) {
+            let (cx, cy) = ((i % rules::FLAG_W) as f32, (i / rules::FLAG_W) as f32);
+            let u = |c: f32| left + (right - left) * c / rules::FLAG_W as f32;
+            let v = |c: f32| top + (bottom - top) * c / rules::FLAG_H as f32;
+            let (a, b) = ((sign * light(u(cx))).with_w(held), (sign * light(u(cx + 1.0))).with_w(held));
+            solid.quad([at(u(cx), v(cy)), at(u(cx + 1.0), v(cy)), at(u(cx + 1.0), v(cy + 1.0)), at(u(cx), v(cy + 1.0))], [[0.5, 0.5]; 4], [a, b, b, a]);
+        }
+        return;
+    }
+    // The sign as a line in cloth space, drawn as short strips that bend with the folds.
     let path: Vec<Vec2> = if attackers {
         vec![Vec2::new(0.3, 0.2), Vec2::new(0.42, 0.35), Vec2::new(0.54, 0.5), Vec2::new(0.42, 0.65), Vec2::new(0.3, 0.8)]
     } else {

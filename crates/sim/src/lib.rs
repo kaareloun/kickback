@@ -200,6 +200,8 @@ pub struct Soldier {
     pub loadout: shop::Loadout,
     pub kills: u32,
     pub deaths: u32,
+    /// Points for the scoreboard: kills and FOB captures.
+    pub score: u32,
     pub last_attacker: Option<PlayerId>,
     pub input: Input,
     /// Input of the last tick, to find new presses.
@@ -332,6 +334,10 @@ pub struct World {
     pub map: Map,
     /// Water depth over each column of `map.ground`.
     pub water: Vec<f32>,
+    /// What each team made of itself after its round wins. By `Team::index`.
+    pub banners: [rules::Banner; 2],
+    /// Who may make each part of the banner now, by `rules::Part`: from a round win until the next round starts.
+    pub makers: [Option<PlayerId>; 3],
     pub soldiers: Vec<Soldier>,
     pub bullets: Vec<Bullet>,
     pub grenades: Vec<Grenade>,
@@ -370,6 +376,8 @@ impl World {
         World {
             tick: 0,
             water: water::initial_depth(&map),
+            banners: Default::default(),
+            makers: [None; 3],
             map,
             soldiers: Vec::new(),
             bullets: Vec::new(),
@@ -449,6 +457,7 @@ impl World {
             loadout,
             kills: 0,
             deaths: 0,
+            score: 0,
             last_attacker: None,
             input: Input::default(),
             prev_input: Input::default(),

@@ -356,6 +356,7 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
         && let Some(k) = world.soldiers.iter_mut().find(|s| s.id == id)
     {
         k.kills += 1;
+        k.score += crate::rules::KILL_SCORE;
         let reward = KILL_MONEY + if zone == Some(HitZone::Head) { HEADSHOT_MONEY } else { 0 };
         k.money = (k.money + reward).min(crate::rules::MAX_MONEY);
     }

@@ -14,5 +14,8 @@ FROM debian:bookworm-slim
 COPY --from=build /src/target/release/kickback-server /usr/local/bin/kickback-server
 COPY --from=web /src/dist /srv/web
 ENV KICKBACK_WEB=/srv/web
+# The leaderboard file. Soroi Deploy keeps /data between deploys when the app's data path is /data.
+ENV KICKBACK_DATA=/data
+RUN mkdir -p /data
 EXPOSE 3000
 CMD ["kickback-server"]
