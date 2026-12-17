@@ -4,11 +4,12 @@ use bevy::{
     ui::{BackgroundGradient, ColorStop, Gradient, RadialGradient, RadialGradientShape, UiPosition},
     window::PrimaryWindow,
 };
-use kickback_sim::{BombState, Event, GRENADE_LIMIT, GrenadeKind, HitZone, MAX_HEALTH, Team, rules};
+use kickback_sim::{Event, GRENADE_LIMIT, GrenadeKind, HitZone, MAX_HEALTH, Team, rules};
 
 use crate::{
     LocalPlayer, NearMiss, Sim, SimEvent,
     camera::MainCamera,
+    input::SpawnChoice,
 };
 
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
@@ -27,6 +28,10 @@ const POP_TIME: f32 = 1.2;
 const FEED_LIFE: f32 = 5.0;
 const FEED_FADE: f32 = 0.6;
 const FEED_ROWS: usize = 5;
+/// The FOB strip under the clock stands for the whole map, this wide.
+const STRIP_WIDTH: f32 = 620.0;
+const BADGE: f32 = 34.0;
+pub const FOB_NAMES: [&str; rules::FOBS] = ["A", "B", "C", "D", "E"];
 
 pub struct HudPlugin;
 
@@ -34,7 +39,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Flash>()
             .add_systems(Startup, setup)
-            .add_systems(Update, ((read_events, (health, weapon, score, money, feed, crosshair, overlay, banner, objective)).chain(), hide_under_screens));
+            .add_systems(Update, ((read_events, (health, weapon, score, money, feed, crosshair, overlay, banner, objective, fob_strip)).chain(), hide_under_screens));
     }
 }
 
@@ -125,6 +130,15 @@ struct ObjectiveText;
 struct ObjectiveBar;
 #[derive(Component)]
 struct ObjectiveFill;
+/// A FOB on the strip: its badge, by index.
+#[derive(Component)]
+struct FobBadge(usize);
+/// How far the FOB is taken, under its badge.
+#[derive(Component)]
+struct FobFill(usize);
+/// Where the player is on the strip.
+#[derive(Component)]
+struct YouMarker;
 
 fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
     (Text::new(value), TextFont::from_font_size(size), TextColor(color), SHADOW)
@@ -259,6 +273,37 @@ fn setup(mut commands: Commands) {
         .spawn((ChildOf(root), Node { position_type: PositionType::Absolute, top: px(66), width: percent(100), justify_content: JustifyContent::Center, ..default() }))
         .with_child((ClockText, caps("", 15.0, INK)));
 
+    // The map from base to base, with each FOB at its place in the colour of the team that holds it.
+    commands
+        .spawn((ChildOf(root), Node { position_type: PositionType::Absolute, top: px(92), width: percent(100), justify_content: JustifyContent::Center, ..default() }))
+        .with_children(|p| {
+            p.spawn(Node { width: px(STRIP_WIDTH), height: px(BADGE + 8.0), ..default() }).with_children(|p| {
+                p.spawn((Node { position_type: PositionType::Absolute, top: px(BADGE * 0.5), width: percent(100), height: px(2), ..default() }, BackgroundColor(TRACK)));
+                for k in 0..rules::FOBS {
+                    p.spawn((
+                        FobBadge(k),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            width: px(BADGE),
+                            height: px(BADGE),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border: px(2).all(),
+                            ..default()
+                        },
+                        BackgroundColor(TRACK),
+                        BorderColor::all(Color::NONE),
+                    ))
+                    .with_children(|p| {
+                        p.spawn(text(FOB_NAMES[k], 17.0, INK));
+                        p.spawn((Node { position_type: PositionType::Absolute, left: px(-2), bottom: px(-8), width: px(BADGE), height: px(3), ..default() }, BackgroundColor(TRACK)))
+                            .with_child((FobFill(k), fill(INK)));
+                    });
+                }
+                p.spawn((YouMarker, Node { position_type: PositionType::Absolute, top: px(BADGE + 4.0), width: px(2), height: px(8), ..default() }, BackgroundColor(INK)));
+            });
+        });
+
     commands
         .spawn((ChildOf(root), Node {
             position_type: PositionType::Absolute,
@@ -365,6 +410,17 @@ fn read_events(
             Event::Hit { victim, .. } if victim == me.0 => flash.hurt = HURT_TIME,
             Event::Hit { attacker, .. } if attacker == me.0 => flash.hit = HIT_TIME,
             Event::RoundOver { winner } => flash.round_winner = Some(winner),
+            Event::Captured { fob, team } => {
+                let color = team_color(&sim.0, team);
+                let who = side_name(&sim.0, team);
+                commands.entity(*feed).with_children(|p| {
+                    p.spawn((FeedRow(0.0), Node { align_items: AlignItems::Center, column_gap: px(9), ..default() })).with_children(|p| {
+                        p.spawn((FeedPart(color), caps(who, 11.0, color)));
+                        p.spawn((FeedPart(DIM), caps("TOOK FOB", 11.0, DIM)));
+                        p.spawn((FeedPart(INK), text(FOB_NAMES[fob as usize], 15.0, INK)));
+                    });
+                });
+            }
             Event::Killed { victim, killer, weapon, zone, .. } => {
                 if killer == Some(me.0) && victim != me.0 {
                     flash.kill = KILL_TIME;
@@ -619,9 +675,11 @@ fn hide_under_screens(
     root.set_if_neq(if hidden { Visibility::Hidden } else { Visibility::Inherited });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn overlay(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
+    choice: Res<SpawnChoice>,
     flash: Res<Flash>,
     mut vignette: Single<&mut BackgroundGradient, With<Vignette>>,
     mut shade: Single<&mut Visibility, With<DeathShade>>,
@@ -640,7 +698,15 @@ fn overlay(
     ))];
     white.0 = Color::WHITE.with_alpha((s.flashed / 1.2).min(0.9));
     shade.set_if_neq(if s.alive { Visibility::Hidden } else { Visibility::Inherited });
-    let (top, big) = if s.new_joiner { ("YOU JOIN", "NEXT ROUND") } else { ("YOU ARE DOWN", "BACK NEXT ROUND") };
+    let w = &sim.0;
+    let (top, big) = if w.round_over_in > 0.0 {
+        ("ROUND OVER".to_string(), "BACK NEXT ROUND".to_string())
+    } else if s.respawn_in > 0.0 {
+        ("YOU ARE DOWN".to_string(), format!("RESPAWN IN {:.0}", s.respawn_in.ceil()))
+    } else {
+        let at = rules::spawn_fob(w, s.team, (choice.0 as usize).checked_sub(1)).map_or("BASE", |k| FOB_NAMES[k]);
+        ("1 TO 5 PICK A FOB".to_string(), format!("CLICK TO RESPAWN AT {at}"))
+    };
     label.set_if_neq(Text::new(top));
     respawn.set_if_neq(Text::new(big));
 }
@@ -679,25 +745,21 @@ fn banner(
         title.0.set_if_neq(Text::new(format!("{side} WIN THE ROUND")));
         title.1.0 = team_color(w, winner);
         title.2.font_size = FontSize::Px(34.0);
-        let why = match w.bomb.state {
-            BombState::Exploded => "BOMB EXPLODED",
-            BombState::Defused => "BOMB DEFUSED",
-            _ if w.round_left <= 0.0 => "TIME RAN OUT",
-            _ => "TEAM WIPED OUT",
-        };
+        let held = |t: Team| (0..rules::FOBS).filter(|&k| rules::owner(w, k) == Some(t)).count();
+        let why = if held(winner) == rules::FOBS { "EVERY FOB TAKEN".to_string() } else { format!("TIME RAN OUT   FOBS {} : {}", held(winner), held(winner.other())) };
         let next = if rules::half_time(w) { "HALF TIME   SIDES SWITCH" } else { "NEXT ROUND" };
         reason.set_if_neq(Text::new(format!("{why}   {next} IN {:.0}", w.round_over_in.ceil())));
     } else if let Some(team) = mine.filter(|_| switched) {
-        let (role, goal) = if team == w.attackers { ("TERRORISTS", "PLANT THE BOMB") } else { ("COUNTER-TERRORISTS", "DEFEND THE SITE") };
+        let role = if team == w.attackers { "TERRORISTS" } else { "COUNTER-TERRORISTS" };
         let base = if team == w.attackers { "LEFT" } else { "RIGHT" };
         title.0.set_if_neq(Text::new("SIDES SWITCHED"));
         title.1.0 = team_color(w, team);
         title.2.font_size = FontSize::Px(64.0);
-        reason.set_if_neq(Text::new(format!("YOU ARE NOW {role}   YOUR BASE IS ON THE {base}   {goal}")));
+        reason.set_if_neq(Text::new(format!("YOU ARE NOW {role}   YOUR BASE IS ON THE {base}")));
     }
 }
 
-/// Round clock, buy time, and what the player should do about the bomb.
+/// Round clock, where to buy, and what is going on at the FOB the player stands in.
 #[allow(clippy::too_many_arguments)]
 fn objective(
     sim: Res<Sim>,
@@ -709,9 +771,9 @@ fn objective(
     mut bar_fill: Single<&mut Node, With<ObjectiveFill>>,
 ) {
     let w = &sim.0;
-    let (value, color) = match w.bomb.state {
-        BombState::Planted { fuse } => (format!("BOMB  {}", clock(fuse)), RUST),
+    let (value, color) = match () {
         _ if w.freeze_left > 0.0 => (clock(w.round_left), DIM),
+        _ if w.round_left <= 0.0 => ("OVERTIME".to_string(), RUST),
         _ => (clock(w.round_left), INK),
     };
     clock_text.0.set_if_neq(Text::new(value));
@@ -726,27 +788,26 @@ fn objective(
         bar_fill.width = percent(saved.map_or(0.0, |s| s.revive) * 100.0);
         return;
     };
-    buy.set_if_neq(Text::new(if w.buy_left > 0.0 { format!("B  BUY  {}", clock(w.buy_left)) } else { String::new() }));
+    buy.set_if_neq(Text::new(if rules::can_buy(w, s) { "B  BUY" } else { "" }));
 
-    let attack = s.team == w.attackers;
-    let site = rules::site(w);
-    let near_bomb = s.pos.distance(w.bomb.pos) < rules::BOMB_REACH;
-    let (value, working) = if w.freeze_left > 0.0 {
-        let goal = if attack { "ATTACK  PLANT THE BOMB ON THEIR SITE" } else { "DEFEND  KEEP THE BOMB OFF YOUR SITE" };
-        (format!("{goal}   GO IN {:.0}", w.freeze_left.ceil()), false)
-    } else {
-        match w.bomb.state {
-            BombState::Carried(id) if id == s.id => {
-                let on_site = s.pos.distance(site) < rules::SITE_RADIUS;
-                ((if on_site { "HOLD E TO PLANT" } else { "YOU HAVE THE BOMB  TAKE IT TO THEIR SITE" }).to_string(), true)
-            }
-            BombState::Loose if attack => ("THE BOMB IS DOWN  PICK IT UP".to_string(), false),
-            BombState::Planted { .. } if attack => ("BOMB PLANTED  GUARD IT".to_string(), false),
-            BombState::Planted { .. } => ((if near_bomb { "HOLD E TO DEFUSE" } else { "BOMB PLANTED  DEFUSE IT" }).to_string(), near_bomb),
-            _ => (String::new(), false),
+    let mut progress = None;
+    let value = if w.freeze_left > 0.0 {
+        format!("TAKE THE FOBS   GO IN {:.0}", w.freeze_left.ceil())
+    } else if let Some(k) = rules::fob_at(&w.map, s.pos) {
+        let lead: i32 = w.soldiers.iter().filter(|o| o.alive && rules::fob_at(&w.map, o.pos) == Some(k)).map(|o| if o.team == s.team { 1 } else { -1 }).sum();
+        let ours = if s.team == Team::Red { w.territory[k] } else { -w.territory[k] };
+        let name = FOB_NAMES[k];
+        progress = Some((ours + 1.0) * 0.5);
+        match lead {
+            0 => format!("FOB {name} CONTESTED"),
+            _ if ours >= 1.0 => format!("HOLDING FOB {name}"),
+            l if l > 0 => format!("TAKING FOB {name}"),
+            _ => format!("LOSING FOB {name}"),
         }
+    } else {
+        String::new()
     };
-    let patient = rules::patient_of(w, s).and_then(|p| w.soldier(p)).filter(|_| w.freeze_left <= 0.0 && !(working && w.bomb.progress > 0.0));
+    let patient = rules::patient_of(w, s).and_then(|p| w.soldier(p)).filter(|_| w.freeze_left <= 0.0);
     if let Some(p) = patient {
         line.set_if_neq(Text::new(format!("HOLD E TO REVIVE {}", p.name.to_uppercase())));
         bar.set_if_neq(if p.revive > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
@@ -759,7 +820,49 @@ fn objective(
         _ => value,
     };
     line.set_if_neq(Text::new(value));
-    let busy = working && w.bomb.progress > 0.0;
-    bar.set_if_neq(if busy { Visibility::Inherited } else { Visibility::Hidden });
-    bar_fill.width = percent(w.bomb.progress * 100.0);
+    bar.set_if_neq(if progress.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+    bar_fill.width = percent(progress.unwrap_or(0.0) * 100.0);
+}
+
+/// Places the FOB badges along the strip and colours them by who holds them. A FOB being fought over blinks.
+#[allow(clippy::type_complexity)]
+fn fob_strip(
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    choice: Res<SpawnChoice>,
+    time: Res<Time>,
+    mut badges: Query<(&FobBadge, &mut Node, &mut BackgroundColor, &mut BorderColor), (Without<FobFill>, Without<YouMarker>)>,
+    mut fills: Query<(&FobFill, &mut Node, &mut BackgroundColor), (Without<FobBadge>, Without<YouMarker>)>,
+    you: Single<(&mut Node, &mut Visibility), (With<YouMarker>, Without<FobBadge>, Without<FobFill>)>,
+) {
+    let w = &sim.0;
+    let along = |x: f32| (x / w.map.width).clamp(0.0, 1.0) * STRIP_WIDTH;
+    let me = w.soldier(me.0);
+    let holder_color = |c: f32| team_color(w, if c > 0.0 { Team::Red } else { Team::Blue });
+    let blink = (time.elapsed_secs() * 6.0).sin() > 0.0;
+    for (badge, mut node, mut bg, mut border) in &mut badges {
+        let k = badge.0;
+        let c = w.territory[k];
+        node.left = px(along(w.map.fobs[k].x) - BADGE * 0.5);
+        bg.0 = if c.abs() >= 1.0 { holder_color(c).with_alpha(0.9) } else { TRACK.mix(&holder_color(c).with_alpha(0.5), c.abs()) };
+        let teams: Vec<Team> = w.soldiers.iter().filter(|s| s.alive && rules::fob_at(&w.map, s.pos) == Some(k)).map(|s| s.team).collect();
+        let fought = teams.contains(&Team::Red) && teams.contains(&Team::Blue);
+        let picked = me.is_some_and(|s| !s.alive) && choice.0 as usize == k + 1;
+        *border = BorderColor::all(if fought && blink { BLOOD } else if picked { INK } else { Color::NONE });
+    }
+    for (f, mut node, mut bg) in &mut fills {
+        let c = w.territory[f.0];
+        node.width = percent(c.abs() * 100.0);
+        bg.0 = holder_color(c);
+    }
+    let (mut node, mut vis) = you.into_inner();
+    match me.filter(|s| s.alive) {
+        Some(s) => {
+            node.left = px(along(s.pos.x) - 1.0);
+            vis.set_if_neq(Visibility::Inherited);
+        }
+        None => {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+    }
 }

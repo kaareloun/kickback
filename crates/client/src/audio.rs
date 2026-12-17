@@ -6,13 +6,13 @@ use bevy::prelude::*;
 use fastrand::Rng;
 use kickback_sim::{Event, HitZone, PlayerId, Vec2, WeaponKind, map::Material};
 
-use crate::{BombBeat, LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet};
+use crate::{LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet};
 
 pub struct AudioPlugin;
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load_sounds).add_systems(FixedUpdate, play_sounds.after(TickSet::Step).after(crate::bomb_beat));
+        app.add_systems(Startup, load_sounds).add_systems(FixedUpdate, play_sounds.after(TickSet::Step));
     }
 }
 
@@ -39,7 +39,8 @@ enum Sfx {
     Jet,
     Respawn,
     Empty,
-    Beep,
+    /// A team took a sector.
+    Capture,
     Step(Material),
     /// Your bullet hit someone.
     Tick,
@@ -48,7 +49,6 @@ enum Sfx {
     Heart,
     Switch,
     Blast,
-    BombBlast,
     /// A smoke grenade going off and hissing out.
     Smoke,
     /// An overheated barrel venting steam.
@@ -125,7 +125,6 @@ fn play_sounds(
     mut scatters: MessageReader<Scatter>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
-    beat: Res<BombBeat>,
     time: Res<Time>,
     mut next_whiz: Local<f32>,
     mut heartbeat: Local<i64>,
@@ -250,10 +249,9 @@ fn play_sounds(
                     play(Sfx::Ring, ear, 0.2 + 0.4 * near);
                 }
             }
-            // Heard across the whole map: it plays from a point at most half the hearing range away.
-            Event::BombExploded { pos } => {
-                play(Sfx::BombBlast, ear + (pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 1.8);
-                play(Sfx::Ring, ear, 0.5);
+            Event::Captured { team, .. } => {
+                let ours = world.soldier(me.0).is_some_and(|s| s.team == team);
+                play(Sfx::Capture, ear, if ours { 0.6 } else { 0.35 });
             }
             Event::Flashbang { pos } => play(Sfx::Shot(WeaponKind::Rocket), pos, 1.0),
             Event::SmokePopped { pos } => play(Sfx::Smoke, pos, 0.8),
@@ -298,9 +296,6 @@ fn play_sounds(
         play(Sfx::Collapse, centre, 1.0);
     }
     *seen_rubble = Some(rubble.len());
-    if beat.beeped {
-        play(Sfx::Beep, ear + (world.bomb.pos - ear).clamp_length_max(HEARING_RANGE * 0.6), 0.55);
-    }
     for s in &world.soldiers {
         let track = tracks.entry(s.id).or_default();
         let dry_fire = s.alive && s.input.fire && s.weapon.ammo == 0;
@@ -874,11 +869,12 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         out.push((Sfx::Empty, finish(b, 0.7)));
     }
     {
-        let mut b = vec![0.0; idx(0.16)];
-        thump(&mut b, 0.0, 1850.0, 1850.0, 1.0, 1.0, 0.045);
-        thump(&mut b, 0.0, 5550.0, 5550.0, 1.0, 0.18, 0.03);
-        thump(&mut b, 0.0, 925.0, 925.0, 1.0, 0.25, 0.06);
-        out.push((Sfx::Beep, finish(b, 0.7)));
+        // Two rising tones, like a field radio confirming the line moved.
+        let mut b = vec![0.0; idx(0.6)];
+        thump(&mut b, 0.0, 660.0, 660.0, 1.0, 0.8, 0.1);
+        thump(&mut b, 0.15, 990.0, 990.0, 1.0, 1.0, 0.2);
+        thump(&mut b, 0.15, 1980.0, 1980.0, 1.0, 0.12, 0.1);
+        out.push((Sfx::Capture, finish(b, 0.7)));
     }
     {
         let mut b = vec![0.0; idx(0.09)];
@@ -968,26 +964,6 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         drive(&mut b, 2.0);
         echo(&mut b, &[(0.13, 0.3), (0.32, 0.15)]);
         out.push((Sfx::Blast, finish(b, 0.95)));
-    }
-    {
-        let mut b = vec![0.0; idx(9.0)];
-        thump(&mut b, 0.0, 90.0, 20.0, 0.25, 1.0, 1.3);
-        // A sub drop under it, felt more than heard.
-        thump(&mut b, 0.0, 45.0, 14.0, 0.6, 0.9, 2.4);
-        let mut lp = Biquad::new(Pass::Low, 450.0, 0.7);
-        noise(&mut b, rng, 0.0, 1.4, 0.004, 1.2, |x| lp.run(x));
-        // Debris raining down for seconds after.
-        let mut fall = Biquad::new(Pass::Band, 1200.0, 0.9);
-        crackle(&mut b, rng, 1.2, 4.5, 60.0, 0.7, |x| fall.run(x));
-        let mut mid = Biquad::new(Pass::Low, 1800.0, 0.7);
-        noise(&mut b, rng, 0.0, 0.9, 0.002, 0.35, |x| mid.run(x));
-        let mut hp = Biquad::new(Pass::High, 2200.0, 0.7);
-        noise(&mut b, rng, 0.0, 0.6, 0.0005, 0.03, |x| hp.run(x));
-        let mut rumble = Biquad::new(Pass::Low, 160.0, 0.7);
-        noise(&mut b, rng, 0.2, 0.9, 0.5, 2.2, |x| rumble.run(x));
-        drive(&mut b, 2.4);
-        echo(&mut b, &[(0.28, 0.4), (0.65, 0.3), (1.2, 0.25), (2.1, 0.18), (3.4, 0.1)]);
-        out.push((Sfx::BombBlast, finish(b, 0.97)));
     }
     {
         let mut b = vec![0.0; idx(3.4)];

@@ -66,7 +66,7 @@ impl WeaponKind {
         WeaponKind::Aug,
         WeaponKind::Vector,
     ];
-    pub const PRIMARIES: [WeaponKind; 12] = [
+    pub const PRIMARIES: [WeaponKind; 11] = [
         WeaponKind::Smg,
         WeaponKind::Vector,
         WeaponKind::Shotgun,
@@ -78,9 +78,9 @@ impl WeaponKind {
         WeaponKind::Lmg,
         WeaponKind::Minigun,
         WeaponKind::GrenadeLauncher,
-        WeaponKind::Rocket,
     ];
-    pub const SECONDARIES: [WeaponKind; 4] = [WeaponKind::Pistol, WeaponKind::Revolver, WeaponKind::MachinePistol, WeaponKind::SawnOff];
+    /// The rocket is a one-shot LAW: after the shot the slot holds a pistol again.
+    pub const SECONDARIES: [WeaponKind; 5] = [WeaponKind::Pistol, WeaponKind::Revolver, WeaponKind::MachinePistol, WeaponKind::SawnOff, WeaponKind::Rocket];
 
     pub fn is_secondary(self) -> bool {
         Self::SECONDARIES.contains(&self)
@@ -101,7 +101,7 @@ impl WeaponKind {
             WeaponKind::GrenadeLauncher => 3000,
             WeaponKind::Dmr => 3300,
             WeaponKind::Minigun => 5800,
-            WeaponKind::Rocket => 4500,
+            WeaponKind::Rocket => 1500,
             WeaponKind::Sniper => 4750,
             WeaponKind::Lmg => 5200,
         }
@@ -222,7 +222,7 @@ impl WeaponKind {
                 blast: Some(Blast { radius: 130.0, damage: 120.0, gravity: 1.0 }),
             },
             WeaponKind::Rocket => WeaponStats {
-                name: "Rocket launcher",
+                name: "LAW",
                 damage: 0.0,
                 pellets: 1,
                 fire_interval: 1.0,

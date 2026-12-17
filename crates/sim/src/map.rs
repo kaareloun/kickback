@@ -2,9 +2,13 @@ use glam::Vec2;
 
 use crate::Team;
 
-const WIDTH: f32 = 9600.0;
+const WIDTH: f32 = 14400.0;
 const MID: f32 = WIDTH / 2.0;
 const GROUND_STEP: f32 = 20.0;
+/// Forward operating bases a team can take and spawn at, left to right.
+pub const FOBS: usize = 5;
+/// Half the width of the area around a FOB flag that counts for taking it.
+pub const FOB_REACH: f32 = 450.0;
 const CELL: f32 = 128.0;
 /// Height of the open ground before ditches are cut.
 const SURFACE: f32 = 300.0;
@@ -143,8 +147,8 @@ pub struct Map {
     pub heal_spots: Vec<Vec2>,
     /// Spawn building of each side, by `Team::index`: the attackers use the Red one. (min, max).
     pub bases: [(Vec2, Vec2); 2],
-    /// Bomb site on each side, in front of its second building, by `Team::index`. Attackers plant at the Blue one.
-    pub sites: [Vec2; 2],
+    /// Foot of each FOB flag, left to right.
+    pub fobs: [Vec2; FOBS],
     /// Floor heights inside each base, bottom to top. Same for both bases.
     pub base_floors: Vec<f32>,
     pub buildings: Vec<Building>,
@@ -226,13 +230,25 @@ impl Map {
         base(&mut half, &floors);
 
         let house = range(&mut rng, 1000.0, 1250.0);
-        let site_house = range(&mut rng, 2300.0, 2600.0);
-        let far_house = range(&mut rng, 3500.0, 3850.0);
-        let (w1, w2, w3) = (range(&mut rng, 260.0, 320.0), range(&mut rng, 340.0, 420.0), range(&mut rng, 240.0, 300.0));
+        let fob_a = range(&mut rng, 2000.0, 2200.0);
+        let tower = range(&mut rng, 2750.0, 2950.0);
+        let mid_house = range(&mut rng, 3550.0, 3800.0);
+        let fob_b = range(&mut rng, 4550.0, 4750.0);
+        let far_house = range(&mut rng, 5400.0, 5700.0);
+        let (w1, w2, w3) = (range(&mut rng, 260.0, 320.0), range(&mut rng, 340.0, 420.0), range(&mut rng, 280.0, 340.0));
+        let tower_w = range(&mut rng, 200.0, 240.0);
         let ruin = MID - 170.0;
-        let site = site_house - 120.0;
-        // Ditches keep off the houses and the bomb site, which stay flat.
-        let keep_flat = [(0.0, BASE_W + 260.0), (house - 90.0, house + w1 + 90.0), (site - 160.0, site_house + w2 + 90.0), (far_house - 90.0, far_house + w3 + 90.0), (ruin - 90.0, MID)];
+        // Ditches keep off the houses and the FOB yards, which stay flat.
+        let keep_flat = [
+            (0.0, BASE_W + 260.0),
+            (house - 90.0, house + w1 + 90.0),
+            (fob_a - 300.0, fob_a + 300.0),
+            (tower - 90.0, tower + tower_w + 90.0),
+            (mid_house - 90.0, mid_house + w2 + 90.0),
+            (fob_b - 300.0, fob_b + 300.0),
+            (far_house - 90.0, far_house + w3 + 90.0),
+            (ruin - 90.0, MID),
+        ];
         let mut x = BASE_W + 260.0;
         while x < MID {
             x += range(&mut rng, 120.0, 300.0);
@@ -250,26 +266,38 @@ impl Map {
             }
             x += w;
         }
-        for (x0, w) in [(house, w1), (site_house, w2), (far_house, w3), (ruin, MID - ruin)] {
+        for (x0, w) in [(house, w1), (fob_a - 260.0, 520.0), (tower, tower_w), (mid_house, w2), (fob_b - 260.0, 520.0), (far_house, w3), (ruin, MID - ruin)] {
             level(&mut surface, x0 - 20.0, x0 + w + 20.0);
         }
         let at = |x: f32| surface[((x / GROUND_STEP).round() as usize).min(surface.len() - 1)];
 
         building(&mut half, &mut rng, house, w1, 1, &at);
-        let (_, roof) = building(&mut half, &mut rng, site_house, w2, 2, &at);
-        building(&mut half, &mut rng, far_house, w3, 1, &at);
+        building(&mut half, &mut rng, tower, tower_w, 4, &at);
+        let (_, roof) = building(&mut half, &mut rng, mid_house, w2, 2, &at);
+        building(&mut half, &mut rng, far_house, w3, 3, &at);
         centre_ruin(&mut half, &mut rng, ruin, &at);
 
         // Crates to stand on and hide behind.
-        for x in [house - 140.0, house + w1 + 80.0, site - 60.0, far_house - 130.0, ruin - 260.0] {
+        for x in [house - 140.0, house + w1 + 80.0, tower - 130.0, mid_house - 160.0, far_house - 130.0, ruin - 260.0] {
             let y = at(x).max(at(x + 40.0));
             half.solid(Material::Wood, x, y - 4.0, x + 40.0, y + 36.0);
             if rng.bool() {
                 half.solid(Material::Wood, x + 6.0, y + 36.0, x + 40.0, y + 70.0);
             }
         }
+        // Each FOB yard has a sandbag wall on both sides of the flag and a crate stack.
+        for fob in [fob_a, fob_b] {
+            for x in [fob - 230.0, fob + 170.0] {
+                half.covers.push((Vec2::new(x, at(x) - 4.0), Vec2::new(x + 60.0, at(x) + 30.0)));
+            }
+            let x = fob + rng.f32() * 80.0 - 120.0;
+            let y = at(x);
+            half.solid(Material::Wood, x, y - 4.0, x + 40.0, y + 36.0);
+            half.solid(Material::Wood, x + 40.0, y - 4.0, x + 80.0, y + 36.0);
+        }
         half.heal_spots.push(Vec2::new(house + w1 * 0.5, at(house)));
-        half.heal_spots.push(Vec2::new(site_house + 60.0, roof - STOREY + 10.0));
+        half.heal_spots.push(Vec2::new(mid_house + 60.0, roof - STOREY + 10.0));
+        let fob_at = |x: f32| Vec2::new(x, at(x));
 
         let mut ground: Vec<f32> = surface.clone();
         ground.extend(surface.iter().rev().skip(1));
@@ -289,7 +317,7 @@ impl Map {
             rubble: Vec::new(),
             heal_spots: half.heal_spots.iter().copied().chain(half.heal_spots.iter().copied().map(flip)).collect(),
             bases: [base_box, flip_box(base_box)],
-            sites: [Vec2::new(site, at(site)), flip(Vec2::new(site, at(site)))],
+            fobs: [fob_at(fob_a), fob_at(fob_b), fob_at(MID), flip(fob_at(fob_b)), flip(fob_at(fob_a))],
             base_floors: floors,
             buildings: Vec::new(),
             fallen: Vec::new(),
@@ -325,7 +353,7 @@ impl Map {
             rubble: Vec::new(),
             heal_spots: Vec::new(),
             bases: [(Vec2::ZERO, Vec2::ZERO); 2],
-            sites: [Vec2::ZERO; 2],
+            fobs: std::array::from_fn(|k| Vec2::new(width * (k as f32 + 1.0) / (FOBS as f32 + 1.0), height)),
             base_floors: vec![height],
             buildings: Vec::new(),
             fallen: Vec::new(),
@@ -698,17 +726,19 @@ fn building(half: &mut Half, rng: &mut fastrand::Rng, x0: f32, w: f32, storeys: 
     // Foundation down into the earth, so the floor is flat on a slope.
     half.solid(Material::Concrete, x0 - 10.0, low - 30.0, x1 + 10.0, y);
     half.start_building();
+    // A window band on each upper floor, and a hole in each floor on alternating sides to jet up through.
+    let floors: Vec<f32> = (1..storeys).map(|k| y + 210.0 + (k - 1) as f32 * 200.0).collect();
     for wx in [x0, x1 - WALL] {
-        if storeys == 1 {
-            half.bricks(wx, y + DOOR, wx + WALL, roof);
-        } else {
-            half.bricks(wx, y + DOOR, wx + WALL, y + 270.0);
-            half.bricks(wx, y + 340.0, wx + WALL, roof);
+        let mut from = y + DOOR;
+        for &f in &floors {
+            half.bricks(wx, from, wx + WALL, f + 60.0);
+            from = f + 130.0;
         }
+        half.bricks(wx, from, wx + WALL, roof);
     }
-    if storeys == 2 {
-        let upper = y + 210.0;
-        let gap = if rng.bool() { x0 + WALL } else { x1 - WALL - 90.0 };
+    let first_left = rng.bool();
+    for (k, &upper) in floors.iter().enumerate() {
+        let gap = if first_left == (k % 2 == 0) { x0 + WALL } else { x1 - WALL - 90.0 };
         if gap > x0 + WALL {
             half.blocks(Material::Metal, x0 + WALL, upper - SLAB, gap, upper);
         }

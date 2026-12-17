@@ -12,7 +12,6 @@ use crate::{Scatter, ScatterKind, Sim, SimEvent, z};
 
 /// Blasts strip leaves this far away.
 const BLAST_REACH: f32 = 150.0;
-const BOMB_REACH: f32 = 700.0;
 
 pub struct NaturePlugin;
 
@@ -45,14 +44,13 @@ struct Plant {
     trunk: Option<Entity>,
 }
 
-/// Places plants on open, flat-ish ground away from houses and the bomb sites.
+/// Places plants on open, flat-ish ground away from houses.
 fn spots(map: &Map, rng: &mut fastrand::Rng, every: (f32, f32), clear: f32) -> Vec<f32> {
     let open = |x: f32| {
         let flat = (map.ground_height(x - 15.0) - map.ground_height(x + 15.0)).abs() < 16.0;
         let houses = map.backdrops.iter().chain(map.bases.iter()).all(|(lo, hi)| x < lo.x - clear || x > hi.x + clear);
         let covers = map.covers.iter().all(|(lo, hi)| x < lo.x - 30.0 || x > hi.x + 30.0);
-        let sites = map.sites.iter().all(|s| (s.x - x).abs() > 160.0);
-        flat && houses && covers && sites
+        flat && houses && covers
     };
     let mut out = Vec::new();
     let mut x = 120.0 + rng.f32() * every.1;
@@ -229,7 +227,6 @@ fn disturb(
         .read()
         .filter_map(|SimEvent(e)| match *e {
             Event::Explosion { pos, .. } => Some((pos, BLAST_REACH)),
-            Event::BombExploded { pos } => Some((pos, BOMB_REACH)),
             _ => None,
         })
         .collect();

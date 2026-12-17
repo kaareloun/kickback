@@ -55,8 +55,7 @@ fn record_history(world: &mut World) {
 }
 
 fn fire(world: &mut World) {
-    let mut busy = crate::rules::revivals(world).into_iter().map(|(r, _)| r).collect::<Vec<_>>();
-    busy.extend(crate::rules::bomb_user(world));
+    let busy = crate::rules::revivals(world).into_iter().map(|(r, _)| r).collect::<Vec<_>>();
     let World { soldiers, bullets, grenades, events, rng, next_id, .. } = world;
     for s in soldiers.iter_mut() {
         let held = s.input.fire;
@@ -97,7 +96,8 @@ fn fire(world: &mut World) {
         let trigger = s.holding.is_none() && !busy.contains(&s.id) && if stats.automatic { held } else { pressed };
         // Sums of DT leave tiny float remainders; without the margin a shot slips one tick late.
         let ready = w.cooldown <= 1e-4;
-        if trigger && ready && w.ammo > 0 && w.reload_left <= 0.0 && !w.overheated {
+        let fired = trigger && ready && w.ammo > 0 && w.reload_left <= 0.0 && !w.overheated;
+        if fired {
             w.ammo -= 1;
             w.cooldown += stats.fire_interval;
             w.heat += w.kind.heat_per_shot();
@@ -129,9 +129,13 @@ fn fire(world: &mut World) {
         } else if ready {
             s.recoil = (s.recoil - RECOIL_RECOVERY * DT).max(0.0);
         }
-        if w.reload_left <= 0.0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
+        let spent_law = fired && w.kind == WeaponKind::Rocket;
+        if !spent_law && w.reload_left <= 0.0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
             w.reload_left = stats.reload;
             events.push(Event::ReloadStarted { id: s.id });
+        }
+        if spent_law {
+            s.secondary = crate::WeaponState { cooldown: SWITCH_SECONDS, ..crate::WeaponState::new(WeaponKind::Pistol) };
         }
     }
 }
@@ -335,6 +339,7 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
     v.alive = false;
     v.bleed = 0.0;
     v.deaths += 1;
+    v.respawn_in = crate::rules::RESPAWN_SECONDS;
     let (victim, pos, vel) = (v.id, v.pos, v.vel + push);
     if v.has_primary() {
         let gun = std::mem::replace(&mut v.weapon, crate::WeaponState::new(WeaponKind::Pistol));
@@ -418,6 +423,19 @@ mod tests {
         assert_eq!(w.soldiers[1].deaths, 1);
         assert_eq!(w.soldiers[0].kills, 1);
         assert_eq!(w.soldiers[0].money, crate::rules::START_MONEY + KILL_MONEY);
+    }
+
+    #[test]
+    fn the_law_fires_once_then_the_slot_holds_a_pistol() {
+        let mut w = duel();
+        let s = &mut w.soldiers[0];
+        s.secondary = crate::WeaponState::new(WeaponKind::Rocket);
+        s.using_secondary = true;
+        s.input.fire = true;
+        step(&mut w);
+        assert!(w.events.iter().any(|e| matches!(e, Event::Shot { weapon: WeaponKind::Rocket, .. })));
+        assert!(!w.events.iter().any(|e| matches!(e, Event::ReloadStarted { .. })));
+        assert_eq!(w.soldiers[0].secondary.kind, WeaponKind::Pistol);
     }
 
     #[test]

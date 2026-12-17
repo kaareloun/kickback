@@ -7,7 +7,7 @@ use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use kickback_sim::movement::{FLIP_SECONDS, ROLL_SECONDS};
-use kickback_sim::{BombState, DT, Event, PlayerId, Soldier, WeaponKind};
+use kickback_sim::{DT, Event, PlayerId, Soldier, WeaponKind};
 
 use crate::anim::{Clip, Pose};
 use crate::clips;
@@ -74,8 +74,8 @@ pub struct SoldierRig {
     last_aim: f32,
     /// Which mesh the off hand shows: a grenade kind, or 3 + a reload item.
     in_hand: usize,
-    /// 1 while planting, defusing or reviving, eased.
-    bomb: f32,
+    /// 1 while kneeling to revive a teammate, eased.
+    kneel: f32,
     /// 1 right after a weapon change, down to 0.
     switch: f32,
     /// Seconds standing still.
@@ -121,7 +121,6 @@ pub struct SoldierArt {
     pub hand: Handle<Mesh>,
     pub flame: Handle<Mesh>,
     pub shadow: Handle<Mesh>,
-    pub bomb_pack: Handle<Mesh>,
     /// Grenades by `GrenadeKind as usize`, then the reload items: magazine, shell, big round.
     pub in_hand: [Handle<Mesh>; 6],
     /// Indexed by `WeaponKind as usize`.
@@ -150,22 +149,20 @@ const BACK_BOOT: usize = 2;
 const BACK_UPPER: usize = 3;
 const BACK_FORE: usize = 4;
 const FLAME: usize = 5;
-/// The bomb, carried as a backpack.
-const BOMB_PACK: usize = 6;
-const TORSO: usize = 7;
-const HEAD: usize = 8;
-const FRONT_THIGH: usize = 9;
-const FRONT_SHIN: usize = 10;
-const FRONT_BOOT: usize = 11;
-const GUN: usize = 12;
-const BACK_HAND: usize = 13;
+const TORSO: usize = 6;
+const HEAD: usize = 7;
+const FRONT_THIGH: usize = 8;
+const FRONT_SHIN: usize = 9;
+const FRONT_BOOT: usize = 10;
+const GUN: usize = 11;
+const BACK_HAND: usize = 12;
 /// The grenade in the throwing hand.
-const NADE: usize = 14;
-const FRONT_UPPER: usize = 15;
-const FRONT_FORE: usize = 16;
-const FRONT_HAND: usize = 17;
-const SHADOW: usize = 18;
-const PARTS: usize = 19;
+const NADE: usize = 13;
+const FRONT_UPPER: usize = 14;
+const FRONT_FORE: usize = 15;
+const FRONT_HAND: usize = 16;
+const SHADOW: usize = 17;
+const PARTS: usize = 18;
 /// A new gun comes up from low ready over this time.
 const SWITCH_SECONDS: f32 = 0.35;
 /// Standing still this long starts the idle moves.
@@ -217,7 +214,6 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
             BACK_FORE | FRONT_FORE => &team.forearm,
             BACK_HAND | FRONT_HAND => &art.hand,
             SHADOW => &art.shadow,
-            BOMB_PACK => &art.bomb_pack,
             NADE => &art.in_hand[0],
             TORSO => &team.torso,
             HEAD => &team.head,
@@ -272,7 +268,7 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
         land_hard: 0.0,
         last_aim: 0.0,
         in_hand: 0,
-        bomb: 0.0,
+        kneel: 0.0,
         switch: 0.0,
         still: 0.0,
         turn: s.facing.signum(),
@@ -353,15 +349,9 @@ fn animate(
     }
     let ease = |v: &mut f32, target: f32, rate: f32| *v += (target - *v) * (1.0 - (-rate * dt).exp());
     let soldiers = &sim.0.soldiers;
-    let bomb_user = kickback_sim::rules::bomb_user(&sim.0);
     let revivals = kickback_sim::rules::revivals(&sim.0);
-    // What a kneeling soldier works on: the bomb, or a fallen teammate.
-    let work_at = |id| {
-        if bomb_user == Some(id) {
-            return Some(sim.0.bomb.pos);
-        }
-        revivals.iter().find(|r| r.0 == id).and_then(|r| sim.0.soldier(r.1)).map(|p| p.pos)
-    };
+    // The fallen teammate a kneeling soldier revives.
+    let work_at = |id| revivals.iter().find(|r| r.0 == id).and_then(|r| sim.0.soldier(r.1)).map(|p| p.pos);
 
     for (mut rig, mut pose, mut root, mut vis) in &mut rigs {
         let Some((slot, s)) = soldiers.iter().enumerate().find(|(_, s)| s.id == rig.id) else { continue };
@@ -386,7 +376,7 @@ fn animate(
         let moved = if moved.length() > 40.0 { Vec2::ZERO } else { moved };
         rig.last_pos = Some(pos);
 
-        // At the bomb the soldier turns to it, whichever way the mouse points.
+        // A reviving soldier turns to the patient, whichever way the mouse points.
         let work = work_at(s.id);
         let facing = work.map_or(s.facing, |at| at.x - s.pos.x + s.facing * 0.1);
         let f = if facing < 0.0 { -1.0 } else { 1.0 };
@@ -407,7 +397,7 @@ fn animate(
         ease(&mut rig.air, !s.grounded as u8 as f32, if s.grounded { 20.0 } else { 7.0 });
         ease(&mut rig.jet, (s.input.jet && !s.grounded && s.jet_fuel > 0.0) as u8 as f32, 14.0);
         ease(&mut rig.reload, (s.held().reload_left > 0.0) as u8 as f32, 12.0);
-        ease(&mut rig.bomb, work.is_some() as u8 as f32, 8.0);
+        ease(&mut rig.kneel, work.is_some() as u8 as f32, 8.0);
         // Grenade: fire held with a grenade out draws the hand back, letting go throws.
         ease(&mut rig.windup, (s.input.fire && s.holding.is_some() && !throws.contains(&s.id)) as u8 as f32, 10.0);
         rig.throw = if throws.contains(&s.id) { 1.0 } else { (rig.throw - dt / THROW_SECONDS).max(0.0) };
@@ -477,18 +467,18 @@ fn animate(
         let walk = clips::WALK.sample(rig.phase);
         let run = clips::RUN.sample(rig.phase);
         let gait = [0.0, 0.5].map(|o| gait((rig.phase + o).fract(), reach, stance, lift));
-        // Full-body clips: the crawl while prone and moving, the kneel at the bomb.
+        // Full-body clips: the crawl while prone and moving, the kneel to revive.
         let crawl = clips::CRAWL.sample(rig.phase);
         let crawl_w = p * rig.run;
         let work = clips::BOMB_WORK.sample(t / 1.2);
-        let bomb_w = rig.bomb;
-        let body = |v: Vec2, get: fn(&Pose) -> Vec2| v.lerp(get(&crawl), crawl_w).lerp(get(&work), bomb_w);
-        let body_f = |v: f32, get: fn(&Pose) -> f32| lerp(lerp(v, get(&crawl), crawl_w), get(&work), bomb_w);
+        let kneel_w = rig.kneel;
+        let body = |v: Vec2, get: fn(&Pose) -> Vec2| v.lerp(get(&crawl), crawl_w).lerp(get(&work), kneel_w);
+        let body_f = |v: f32, get: fn(&Pose) -> f32| lerp(lerp(v, get(&crawl), crawl_w), get(&work), kneel_w);
         // Landing and the legs of a throw blend over whatever the feet were doing.
         let rise = smooth((s.vel.y + 150.0) / 300.0);
         let in_air = clips::AIR.sample(1.0 - rise);
         let land = clips::LAND.sample(rig.land);
-        let land_w = rig.land_hard * (1.0 - smooth(rig.land)) * (1.0 - 0.6 * rig.run) * (1.0 - rig.air) * (1.0 - p) * (1.0 - bomb_w);
+        let land_w = rig.land_hard * (1.0 - smooth(rig.land)) * (1.0 - 0.6 * rig.run) * (1.0 - rig.air) * (1.0 - p) * (1.0 - kneel_w);
         let throw = clips::THROW.sample(if rig.throw > 0.0 { 0.3 + 0.7 * (1.0 - rig.throw) } else { 0.3 * rig.windup });
         let throw_w = rig.windup.max(smooth((rig.throw * 4.0).min(1.0))) * (1.0 - p);
         let throw_legs = throw_w * (1.0 - rig.run) * (1.0 - rig.air);
@@ -521,9 +511,9 @@ fn animate(
             let tucked = hip + [vec2(5.0, -7.0), vec2(1.0, -8.5)][i];
             let lying = vec2(-25.0, [2.5, 4.0][i] + slope * -25.0);
             ankles[i] = ground.lerp(hip + air_at, rig.air).lerp(tucked, rig.tuck).lerp(lying, p);
-            ankles[i] = ankles[i].lerp(crawl.ankles[i], crawl_w).lerp(work.ankles[i], bomb_w);
+            ankles[i] = ankles[i].lerp(crawl.ankles[i], crawl_w).lerp(work.ankles[i], kneel_w);
             boot_angles[i] = lerp(lerp(lerp(ground_angle, air_angle, rig.air), -0.4, rig.tuck), -1.3, p);
-            boot_angles[i] = lerp(lerp(boot_angles[i], crawl.boots[i], crawl_w), work.boots[i], bomb_w);
+            boot_angles[i] = lerp(lerp(boot_angles[i], crawl.boots[i], crawl_w), work.boots[i], kneel_w);
         }
         let hips = [hip + vec2(0.6, 0.0), hip + vec2(-0.6, 0.3)];
         let ankles = [0, 1].map(|i| reach_to(hips[i], ankles[i], THIGH + SHIN));
@@ -565,7 +555,7 @@ fn animate(
         // Grenade: the free hand draws back behind the head while fire is held with a grenade out, then whips forward over the shoulder.
         let off_hand = shoulder + (off_hand - shoulder).lerp(throw.hands[1], throw_w);
         let shoulders = [shoulder + vec2(0.4, 0.0), shoulder + vec2(-0.4, 0.4)];
-        // The grip hand stays on the gun, except in a crawl or at the bomb, where the clip moves it.
+        // The grip hand stays on the gun, except in a crawl or a kneel, where the clip moves it.
         let targets = [shoulder + body(on_gun(grip) - shoulder, |p| p.hands[0]), off_hand];
         let hands = [0, 1].map(|i| reach_to(shoulders[i], targets[i], UPPER_ARM + FOREARM));
         let elbows = [0, 1].map(|i| ik(shoulders[i], hands[i], UPPER_ARM, FOREARM, -1.0));
@@ -590,8 +580,6 @@ fn animate(
             place(&mut parts, hand, hands[i], bone(elbows[i], hands[i]), Vec2::ONE);
         }
         place(&mut parts, TORSO, hip, lean, Vec2::ONE);
-        let carrying = matches!(sim.0.bomb.state, BombState::Carried(id) if id == s.id);
-        place(&mut parts, BOMB_PACK, hip + rot.rotate(vec2(-8.5, 6.0)), lean, Vec2::splat(carrying as u8 as f32));
         let item = if rig.reload > 0.5 { reload.item } else { 0 };
         let in_hand = match (s.holding, item) {
             (Some(kind), _) => Some(kind as usize),
@@ -1114,16 +1102,6 @@ fn make_art(
     vector.inked(&rrect(15.5, -1.2, 21.0, 0.6, 0.3), gg(metal));
     vector.fill(&rrect(6.0, 1.4, 14.0, 2.2, 0.3), flat(metal));
 
-    // A black assault pack. The bomb is in it.
-    let mut bomb_pack = Shape::default();
-    let pack = rgb(0.06, 0.06, 0.065);
-    bomb_pack.inked(&rrect(-6.2, -5.0, -3.4, 1.0, 0.8), vgrad(tone(pack, 1.2), -5.0, 1.0));
-    bomb_pack.inked(&rrect(-4.6, -7.0, 4.6, 6.2, 1.6), vgrad(pack, -7.0, 6.2));
-    bomb_pack.inked(&rrect(-5.0, 2.4, 5.0, 7.0, 1.3), vgrad(tone(pack, 1.5), 2.4, 7.0));
-    bomb_pack.fill(&rrect(-0.9, 1.2, 0.9, 3.0, 0.3), flat(metal));
-    bomb_pack.fill(&rrect(-4.0, -3.2, 4.0, -2.4, 0.2), flat(tone(pack, 2.0)));
-    bomb_pack.fill(&poly(&[(3.6, 5.6), (7.2, 6.4), (7.4, 5.2), (3.9, 4.2)]), flat(strap));
-
     let nade = |body: LinearRgba, band: LinearRgba, round: bool| {
         let mut n = Shape::default();
         if round {
@@ -1152,7 +1130,6 @@ fn make_art(
 
     let art = SoldierArt {
         teams,
-        bomb_pack: add(bomb_pack),
         in_hand: [
             add(nade(rgb(0.2, 0.23, 0.15), metal, true)),
             add(nade(rgb(0.5, 0.52, 0.53), rgb(0.85, 0.75, 0.2), false)),

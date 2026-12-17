@@ -9,9 +9,9 @@ use bevy::{
     shader::ShaderRef,
     sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipeline, Material2dPlugin},
 };
-use kickback_sim::{Event, WeaponKind};
+use kickback_sim::{Event, Team, WeaponKind};
 
-use crate::{BombBeat, PrevPositions, Sim, SimEvent, camera::MainCamera, graphics::Graphics, lerp_pos, z};
+use crate::{PrevPositions, Sim, SimEvent, camera::MainCamera, graphics::Graphics, lerp_pos, z};
 
 const MAX_LIGHTS: usize = 64;
 /// Ground heights around the camera that the shader gets, so light does not shine deep into the earth.
@@ -145,7 +145,6 @@ fn collect_flashes(
 #[allow(clippy::too_many_arguments)]
 fn draw_lights(
     sim: Res<Sim>,
-    beat: Res<BombBeat>,
     graphics: Res<Graphics>,
     prev: Res<PrevPositions>,
     fixed: Res<Time<Fixed>>,
@@ -165,13 +164,14 @@ fn draw_lights(
         let flicker = fastrand::f32().mul_add(0.4, 0.8);
         lights.push((pos, 150.0, LinearRgba::rgb(1.0, 0.48, 0.16) * 2.5 * flicker));
     }
-    let site = kickback_sim::rules::site(&sim.0);
-    if (site.x - center.x).abs() < 1600.0 {
-        let color = match beat.pulse() {
-            Some(p) => LinearRgba::rgb(1.0, 0.1, 0.05) * (0.8 + 3.0 * p),
-            None => LinearRgba::rgb(1.0, 0.6, 0.15) * 0.9,
-        };
-        lights.push((site + Vec2::Y * 30.0, 260.0, color));
+    // A lamp on each FOB flag in the colour of the team that holds it.
+    for (fob, &control) in sim.0.map.fobs.iter().zip(&sim.0.territory) {
+        if (fob.x - center.x).abs() < 1600.0 {
+            let holder = if control > 0.0 { Team::Red } else { Team::Blue };
+            let team = if holder == sim.0.attackers { LinearRgba::rgb(1.0, 0.4, 0.18) } else { LinearRgba::rgb(0.3, 0.55, 1.0) };
+            let color = LinearRgba::rgb(1.0, 0.8, 0.55) * 0.5 * (1.0 - control.abs()) + team * 1.6 * control.abs();
+            lights.push((*fob + Vec2::Y * crate::FOB_POLE, 300.0, color));
+        }
     }
     let b = sim.0.bounds;
     for edge in [b.left, b.right] {

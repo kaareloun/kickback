@@ -7,7 +7,6 @@ struct PostSettings {
     low_health: f32,
     hit_dir: vec2<f32>,
     smoke: f32,
-    whiteout: f32,
     cinematic: f32,
     sun: vec2<f32>,
     aspect: f32,
@@ -127,10 +126,6 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         let thick = clamp(settings.smoke * clear * (0.62 + 0.38 * drift), 0.0, 0.94);
         lin = mix(lin, vec3(0.2, 0.2, 0.19) * (0.8 + 0.4 * drift), thick);
     }
-
-    // A bomb burns the picture out white, then the colour bleeds back in.
-    let burn = settings.whiteout * settings.whiteout;
-    lin = mix(lin, vec3(1.0, 0.95, 0.85) * 1.2, burn * 0.85) + lin * burn * 2.0;
 
     // Grade in gamma space: teal shadows, warm highlights, a soft S-curve.
     var col = pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2));

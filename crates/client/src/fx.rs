@@ -14,7 +14,7 @@ use bevy::{
     },
 };
 use kickback_sim::{
-    BombState, DT, Event, GrenadeKind, Map, PlayerId, WeaponKind,
+    DT, Event, GrenadeKind, Map, PlayerId, WeaponKind,
     map::Material,
     grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS},
     rules,
@@ -22,7 +22,7 @@ use kickback_sim::{
 
 const ROCKET_SMOKE_EVERY: f32 = 0.012;
 
-use crate::{BombBeat, LocalPlayer, Scatter, ScatterKind, Sim, SimEvent, camera::Shake, graphics::Graphics, sight::Seen, z};
+use crate::{LocalPlayer, Scatter, ScatterKind, Sim, SimEvent, camera::Shake, graphics::Graphics, sight::Seen, z};
 
 const MAX_SPARKS: usize = 400;
 const MAX_PUFFS: usize = 1400;
@@ -156,8 +156,6 @@ struct Fx {
     casings: Vec<Bit>,
     chips: Vec<Bit>,
     scorches: Vec<Scorch>,
-    /// Bomb blasts: where, and seconds since.
-    blasts: Vec<(Vec2, f32)>,
     max_puffs: usize,
     max_sparks: usize,
     /// Barrel heat per soldier: 0 cold, 1 after a long burst.
@@ -297,130 +295,12 @@ fn spawn_from_events(
                 }
             }
             Event::GrenadeBounced { pos, speed } => bounce(&mut fx, pos, speed),
-            Event::BombExploded { pos } => {
-                bomb_blast(&mut fx, pos);
-                shake.trauma = 1.0;
-                shake.blast = Some(0.0);
-                if let Some(p) = me_pos {
-                    shake.punch((p - pos).normalize_or(Vec2::Y) * 75.0);
-                }
-            }
             Event::Flashbang { pos } => {
                 let glow = |kind, scale, life| Glow { kind, pos, vel: Vec2::ZERO, dir: Vec2::X, scale, life, max_life: life };
                 fx.glows.push(glow(GlowKind::Light(1100.0), 1.0, 0.6));
                 fx.glows.push(glow(GlowKind::Ring, 320.0, 0.25));
             }
             _ => {}
-        }
-    }
-}
-
-/// Radius the white shock dome of a bomb blast grows toward.
-const DOME_RADIUS: f32 = 3600.0;
-const BLAST_SECONDS: f32 = 6.0;
-
-/// A city-block blast: a white-hot core, a fireball and a shower of embers. The dome, the dust wave
-/// and the mushroom cloud grow over the next seconds in `blast_tick`.
-fn bomb_blast(fx: &mut Fx, pos: Vec2) {
-    let glow = |kind, pos, vel, scale, life| Glow { kind, pos, vel, dir: Vec2::X, scale, life, max_life: life };
-    fx.glows.push(glow(GlowKind::Blast, pos, Vec2::ZERO, 1600.0, 0.6));
-    fx.glows.push(glow(GlowKind::Light(7500.0), pos, Vec2::ZERO, 1.0, 3.5));
-    fx.glows.push(glow(GlowKind::Ring, pos, Vec2::ZERO, 3400.0, 1.0));
-    // A second, slower shock ring behind the first.
-    fx.glows.push(glow(GlowKind::Ring, pos, Vec2::ZERO, 2200.0, 1.6));
-    for _ in 0..110 {
-        let v = Vec2::from_angle(rand(0.0, TAU / 2.0)) * rand(150.0, 1400.0);
-        fx.glows.push(glow(GlowKind::Fire, pos + v * 0.1, v, rand(160.0, 380.0), rand(0.8, 2.2)));
-    }
-    for _ in 0..450 {
-        let v = Vec2::from_angle(rand(0.1, TAU / 2.0 - 0.1)) * rand(400.0, 3000.0);
-        push(&mut fx.glows, fx.max_sparks, glow(GlowKind::Ember, pos, v, rand(1.0, 3.0), rand(1.5, 4.5)));
-    }
-    // Earth and concrete thrown high over the field.
-    for _ in 0..120 {
-        let s = rand(3.0, 11.0);
-        let shade = rand(0.4, 1.0);
-        let chip = Bit {
-            pos: pos + Vec2::new(rand(-120.0, 120.0), rand(0.0, 60.0)),
-            vel: Vec2::from_angle(rand(0.25, TAU / 2.0 - 0.25)) * rand(600.0, 2000.0),
-            angle: rand(0.0, TAU),
-            spin: rand(-20.0, 20.0),
-            size: Vec2::new(s, s * rand(0.5, 1.0)),
-            color: Vec4::new(0.13 * shade, 0.1 * shade, 0.08 * shade, 1.0),
-            bounces: 1,
-            resting: false,
-            life: rand(4.0, 7.0),
-            fade: 1.0,
-        };
-        push(&mut fx.chips, MAX_CHIPS, chip);
-    }
-    fx.blasts.push((pos, 0.0));
-}
-
-fn dome_radius(age: f32) -> f32 {
-    DOME_RADIUS * (1.0 - (-age * 2.6).exp())
-}
-
-/// Keeps a bomb blast going: a dust wave runs out along the ground under the dome, and a
-/// rust-brown column climbs and spreads into a cap.
-fn blast_tick(fx: &mut Fx, map: &Map, dt: f32) {
-    let mut puffs = Vec::new();
-    for (pos, age) in &mut fx.blasts {
-        *age += dt;
-        let (pos, age) = (*pos, *age);
-        let mut puff = |at: Vec2, vel: Vec2, size: f32, drift: Vec2, color: Vec4, life: f32| {
-            puffs.push(Puff { pos: at, vel, size, grow: size * 0.8, drift, color, life, max_life: life });
-        };
-        if age < 2.2 {
-            let r = dome_radius(age);
-            for side in [-1.0, 1.0] {
-                for _ in 0..(180.0 * dt).ceil() as usize {
-                    let x = pos.x + side * r * rand(0.85, 1.0);
-                    let at = Vec2::new(x, map.ground_height(x).max(pos.y - 200.0) + rand(0.0, 50.0));
-                    let shade = rand(0.06, 0.11);
-                    puff(at, Vec2::new(side * rand(150.0, 450.0), rand(40.0, 220.0)), rand(30.0, 110.0), Vec2::new(0.0, rand(10.0, 30.0)), Vec4::new(shade * 1.15, shade, shade * 0.85, rand(0.4, 0.6)), rand(4.0, 8.0));
-                }
-            }
-        }
-        // The column: dark at the root, rust-brown higher up.
-        if age < 4.5 {
-            for _ in 0..(200.0 * dt).ceil() as usize {
-                let at = pos + Vec2::new(rand(-170.0, 170.0), rand(0.0, 80.0));
-                let t = rand(0.0, 1.0);
-                let color = Vec4::new(0.06 + 0.14 * t, 0.04 + 0.06 * t, 0.03 + 0.03 * t, rand(0.85, 0.95));
-                puff(at, Vec2::new(rand(-50.0, 50.0), rand(1000.0, 1600.0)), rand(70.0, 140.0), Vec2::new(rand(-6.0, 6.0), rand(130.0, 200.0)), color, rand(12.0, 18.0));
-            }
-        }
-        // The cap rolls out from the top of the column.
-        if (0.9..5.5).contains(&age) {
-            let top = 400.0 + 1700.0 * (age / 4.5).min(1.0);
-            for _ in 0..(90.0 * dt).ceil() as usize {
-                let side = if fastrand::bool() { 1.0 } else { -1.0 };
-                let at = pos + Vec2::new(side * rand(0.0, 220.0), top + rand(-110.0, 110.0));
-                let t = rand(0.0, 1.0);
-                let color = Vec4::new(0.15 + 0.12 * t, 0.075 + 0.06 * t, 0.045 + 0.04 * t, rand(0.8, 0.92));
-                puff(at, Vec2::new(side * rand(200.0, 700.0), rand(-40.0, 120.0)), rand(90.0, 180.0), Vec2::new(side * rand(5.0, 20.0), rand(40.0, 70.0)), color, rand(11.0, 16.0));
-            }
-        }
-    }
-    fx.blasts.retain(|(_, age)| *age < BLAST_SECONDS);
-    for p in puffs {
-        push(&mut fx.puffs, fx.max_puffs, p);
-    }
-}
-
-/// The white condensation dome of a bomb blast: a thin bright shell over a hazy inside, above the ground only.
-fn blast_dome(blasts: &[(Vec2, f32)], solid: &mut Batch) {
-    for &(pos, age) in blasts.iter().filter(|(_, age)| *age < 1.5) {
-        let r = dome_radius(age);
-        let fade = (1.0 - age / 1.5).powf(1.5);
-        for (share, size, alpha) in [(1.0, 0.07, 0.55), (0.93, 0.14, 0.2), (0.7, 0.3, 0.12), (0.4, 0.45, 0.1)] {
-            let ring = r * share;
-            let n = ((ring / 18.0) as usize).clamp(12, 120);
-            for i in 0..n {
-                let a = std::f32::consts::PI * i as f32 / (n - 1) as f32;
-                solid.sprite(pos + Vec2::from_angle(a) * ring, ring * size + 30.0, Vec4::new(0.96, 0.96, 0.94, alpha * fade));
-            }
         }
     }
 }
@@ -826,7 +706,6 @@ fn simulate(time: Res<Time>, sim: Res<Sim>, mut fx: ResMut<Fx>) {
         s.age += dt;
     }
     fx.scorches.retain(|s| s.age < SCORCH_LIFE);
-    blast_tick(fx, map, dt);
     fx.grenades.retain(|id, _| sim.0.grenades.iter().any(|g| g.id == *id));
     for g in &sim.0.grenades {
         *fx.grenades.entry(g.id).or_insert(0.0) += g.vel.x.signum() * -12.0 * dt * (g.vel.length() / 300.0).min(1.0);
@@ -890,7 +769,6 @@ fn simulate(time: Res<Time>, sim: Res<Sim>, mut fx: ResMut<Fx>) {
 fn draw(
     fx: Res<Fx>,
     sim: Res<Sim>,
-    beat: Res<BombBeat>,
     seen: Res<Seen>,
     me: Res<LocalPlayer>,
     fixed: Res<Time<Fixed>>,
@@ -990,7 +868,7 @@ fn draw(
         solid.solid(pos, Vec2::new(8.0, 10.0), spin, body);
         solid.solid(pos + Vec2::from_angle(spin + 1.57) * 6.0, Vec2::new(2.0, 5.0), spin, Vec4::new(0.35, 0.33, 0.28, 1.0));
     }
-    bomb_and_site(&sim.0, &beat, now, &mut glow, &mut solid);
+    fobs(&sim.0, now, &mut glow, &mut solid);
     revive_markers(&sim.0, me.0, now, &mut glow);
     for (&id, &heat) in &fx.heat {
         if heat > 0.55
@@ -1001,7 +879,6 @@ fn draw(
         }
     }
     smoke_clouds(&sim.0.smokes, now, &mut solid);
-    blast_dome(&fx.blasts, &mut solid);
     // Snapshots do not carry the throw charge, so online the client times the wind-up itself.
     match sim.0.soldier(me.0).filter(|s| s.alive && s.holding.is_some() && s.input.fire) {
         Some(s) => {
@@ -1065,80 +942,50 @@ fn smoke_clouds(smokes: &[kickback_sim::Smoke], now: f32, solid: &mut Batch) {
     }
 }
 
-/// The target site: worn hazard stripes painted on the ground and a haze of light over the zone.
-/// Once the bomb is down it turns red and pulses with the beep.
-/// The bomb blinks faster as its fuse runs down.
-fn bomb_and_site(world: &kickback_sim::World, beat: &BombBeat, now: f32, glow: &mut Batch, solid: &mut Batch) {
-    let site = rules::site(world);
-    let pulse = beat.pulse();
-    let planted = pulse.is_some();
-    let tint = if planted { Vec4::new(0.85, 0.12, 0.08, 1.0) } else { Vec4::new(0.85, 0.58, 0.14, 1.0) };
-    let hot = if planted { Vec4::new(6.0, 0.6, 0.25, 1.0) } else { Vec4::new(4.0, 2.2, 0.5, 1.0) };
-    let throb = pulse.unwrap_or(0.5 + 0.5 * (now * 1.6).sin());
+/// Each FOB: a pole whose flag climbs as a team takes it, in that team's colour, and a painted line
+/// with a low haze along the ground that marks the capture area.
+fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Batch) {
     let map = &world.map;
-    let ground = |x: f32| map.raycast(Vec2::new(x, site.y + 60.0), Vec2::new(x, site.y - 150.0)).map_or(site.y, |h| h.point.y);
-    let (left, right) = (site.x - rules::SITE_RADIUS, site.x + rules::SITE_RADIUS);
-
-    let mut x = left;
-    let mut i = 0u32;
-    while x < right {
-        let w = 9.0f32.min(right - x);
-        let wear = 0.45 + 0.55 * ((i.wrapping_mul(2654435761) >> 7) & 0xff) as f32 / 255.0;
-        let (g0, g1) = (ground(x), ground(x + w));
-        // A step to a higher floor would paint a stripe up the wall.
-        if i % 2 == 0 && (g1 - g0).abs() < 10.0 {
-            let c = tint * Vec4::new(1.0, 1.0, 1.0, 0.8 * wear);
-            solid.quad(
-                [Vec2::new(x, g0 - 3.0), Vec2::new(x + w, g1 - 3.0), Vec2::new(x + w + 5.0, g1 + 2.0), Vec2::new(x + 5.0, g0 + 2.0)],
-                [[0.5, 0.5]; 4],
-                [c; 4],
-            );
+    for (k, (&fob, &control)) in map.fobs.iter().zip(&world.territory).enumerate() {
+        let holder = if control > 0.0 { kickback_sim::Team::Red } else { kickback_sim::Team::Blue };
+        let team = if holder == world.attackers { Vec4::new(0.62, 0.07, 0.02, 1.0) } else { Vec4::new(0.05, 0.16, 0.62, 1.0) };
+        let tint = Vec4::new(0.5, 0.48, 0.44, 1.0).lerp(team, control.abs());
+        let (left, right) = (fob.x - rules::FOB_REACH, fob.x + rules::FOB_REACH);
+        let mut x = left;
+        while x < right {
+            let w = 24.0f32.min(right - x);
+            let (g0, g1) = (map.ground_height(x), map.ground_height(x + w));
+            let edge = ((x - left).min(right - x - w) / 60.0).clamp(0.0, 1.0);
+            let line = tint.with_w(0.5);
+            solid.quad([Vec2::new(x, g0 - 2.0), Vec2::new(x + w, g1 - 2.0), Vec2::new(x + w, g1 + 2.0), Vec2::new(x, g0 + 2.0)], [[0.5, 0.5]; 4], [line; 4]);
+            let haze = (tint * 0.35).with_w(0.35 * edge * (0.3 + 0.7 * control.abs()));
+            glow.quad([Vec2::new(x, g0), Vec2::new(x + w, g1), Vec2::new(x + w, g1 + 160.0), Vec2::new(x, g0 + 160.0)], [[0.5, 0.5]; 4], [haze, haze, haze.with_w(0.0), haze.with_w(0.0)]);
+            x += w;
         }
-        x += w;
-        i += 1;
-    }
-
-    let haze = hot * Vec4::new(0.09, 0.09, 0.09, 0.0) * (0.6 + 0.5 * throb);
-    let mut x = left;
-    while x < right {
-        let w = 24.0f32.min(right - x);
-        let edge = ((x - left).min(right - x - w) / 40.0).clamp(0.0, 1.0);
-        let (g0, g1) = (ground(x), ground(x + w));
-        let base = haze.with_w(edge * if planted { 0.6 } else { 0.55 });
-        glow.quad(
-            [Vec2::new(x, g0), Vec2::new(x + w, g1), Vec2::new(x + w, g1 + 200.0), Vec2::new(x, g0 + 200.0)],
+        // Tall stakes mark both edges of the area.
+        for edge in [left, right] {
+            let g = map.ground_height(edge);
+            solid.solid(Vec2::new(edge, g + 40.0), Vec2::new(5.0, 80.0), 0.0, Vec4::new(0.12, 0.11, 0.1, 1.0));
+            glow.sprite(Vec2::new(edge, g + 82.0), 26.0, (tint * 2.5).with_w(0.6));
+        }
+        let ground = map.ground_height(fob.x);
+        let top = ground + crate::FOB_POLE;
+        solid.solid(Vec2::new(fob.x, ground + crate::FOB_POLE * 0.5), Vec2::new(5.0, crate::FOB_POLE), 0.0, Vec4::new(0.16, 0.15, 0.14, 1.0));
+        solid.solid(Vec2::new(fob.x, top + 2.0), Vec2::new(9.0, 6.0), 0.0, Vec4::new(0.2, 0.19, 0.17, 1.0));
+        // The flag hangs low on a neutral FOB and reaches the top once a team holds it.
+        let fly = ground + 40.0 + (crate::FOB_POLE - 52.0) * control.abs();
+        let wave = |u: f32| (now * 5.0 + k as f32 + u * 4.0).sin() * 4.0 * u;
+        let (w, h) = (58.0, 34.0);
+        solid.quad(
+            [
+                Vec2::new(fob.x + 2.0, fly - h * 0.5),
+                Vec2::new(fob.x + 2.0 + w, fly - h * 0.5 + wave(1.0)),
+                Vec2::new(fob.x + 2.0 + w, fly + h * 0.5 + wave(1.0)),
+                Vec2::new(fob.x + 2.0, fly + h * 0.5),
+            ],
             [[0.5, 0.5]; 4],
-            [base, base, base.with_w(0.0), base.with_w(0.0)],
+            [tint, tint * 0.8, tint * 0.8, tint],
         );
-        x += w;
-    }
-
-
-    let bomb = &world.bomb;
-    // A carried bomb is the black pack on the carrier's back, drawn with the soldier.
-    if matches!(bomb.state, BombState::Carried(_) | BombState::Exploded) {
-        return;
-    }
-    let pos = bomb.pos + Vec2::Y * 5.0;
-    let pack = Vec4::new(0.06, 0.06, 0.065, 1.0);
-    solid.solid(pos, Vec2::new(16.0, 11.0), 0.0, pack);
-    solid.solid(pos + Vec2::Y * 4.5, Vec2::new(17.0, 4.0), 0.0, Vec4::new(0.1, 0.1, 0.11, 1.0));
-    match bomb.state {
-        BombState::Planted { .. } => {
-            if beat.pulse().is_some_and(|p| p > 0.0) {
-                glow.sprite(pos + Vec2::new(4.0, 2.0), 16.0, Vec4::new(7.0, 0.5, 0.2, 1.0));
-            }
-        }
-        BombState::Loose => {
-            // A dropped bomb must be easy to find: a slow amber pulse and a marker bobbing over it.
-            let pulse = 0.5 + 0.5 * (now * 3.0).sin();
-            glow.sprite(pos, 70.0 + 20.0 * pulse, Vec4::new(1.6, 0.9, 0.2, 0.25 + 0.2 * pulse));
-            let top = pos + Vec2::Y * (34.0 + 4.0 * (now * 2.4).sin());
-            let amber = Vec4::new(3.0, 1.7, 0.4, 0.9);
-            glow.streak(top + Vec2::new(-7.0, 6.0), top, 2.2, amber, amber);
-            glow.streak(top + Vec2::new(7.0, 6.0), top, 2.2, amber, amber);
-        }
-        _ => {}
     }
 }
 

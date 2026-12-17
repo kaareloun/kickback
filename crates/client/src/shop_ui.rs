@@ -245,10 +245,10 @@ fn keys_pick(
     }
 }
 
-fn buy_clock(sim: Res<Sim>, mut label: Query<&mut Text, With<BuyClock>>) {
-    let left = sim.0.buy_left.ceil() as u32;
+fn buy_clock(sim: Res<Sim>, me: Res<LocalPlayer>, mut label: Query<&mut Text, With<BuyClock>>) {
+    let here = sim.0.soldier(me.0).is_some_and(|s| kickback_sim::rules::can_buy(&sim.0, s));
     for mut text in &mut label {
-        text.set_if_neq(Text::new(if left > 0 { format!("BUY TIME  {}:{:02}", left / 60, left % 60) } else { "BUY TIME IS OVER".to_string() }));
+        text.set_if_neq(Text::new(if here { "YOU CAN BUY HERE" } else { "BUY IN YOUR BASE OR AT A FOB YOU HOLD" }));
     }
 }
 
@@ -266,13 +266,13 @@ struct Shown {
 }
 
 impl Shown {
-    fn of(tab: Tab, s: &Soldier, buy_time: bool) -> Shown {
+    fn of(tab: Tab, s: &Soldier, can_buy: bool) -> Shown {
         Shown {
             tab,
             loadout: s.loadout.clone(),
             money: s.money,
             team: s.team,
-            can_buy: s.alive && buy_time,
+            can_buy,
             primary: s.has_primary().then_some(s.weapon.kind),
             secondary: s.secondary.kind,
             grenades: s.grenades,
@@ -290,7 +290,7 @@ fn rebuild(
     mut last: Local<Option<Shown>>,
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
-    let shown = Shown::of(*tab, s, sim.0.buy_left > 0.0);
+    let shown = Shown::of(*tab, s, kickback_sim::rules::can_buy(&sim.0, s));
     if !open.0 || last.as_ref() == Some(&shown) {
         return;
     }

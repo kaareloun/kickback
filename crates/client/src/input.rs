@@ -10,10 +10,15 @@ pub struct InputPlugin;
 
 impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, hide_cursor)
+        app.init_resource::<SpawnChoice>()
+            .add_systems(Startup, hide_cursor)
             .add_systems(FixedUpdate, send_input.in_set(TickSet::Input));
     }
 }
+
+/// The FOB the player wants to respawn at, 1 to 5, picked with the number keys while dead. 0 for the front one.
+#[derive(Resource, Default)]
+pub struct SpawnChoice(pub u8);
 
 /// The HUD draws a crosshair instead.
 fn hide_cursor(mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>) {
@@ -26,6 +31,7 @@ fn send_input(
     cursor: Res<CursorWorld>,
     me: Res<LocalPlayer>,
     mut sim: ResMut<Sim>,
+    mut choice: ResMut<SpawnChoice>,
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
     #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
@@ -46,6 +52,11 @@ fn send_input(
         overlay |= board.0;
     }
     let any = |codes: &[KeyCode]| keys.any_pressed(codes.iter().copied());
+    let number = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].iter().position(|&k| keys.pressed(k)).map_or(0, |i| i as u8 + 1);
+    let dead = sim.0.soldier(me.0).is_some_and(|s| !s.alive);
+    if dead && number != 0 {
+        choice.0 = number;
+    }
     let input = Input {
         move_x: keys.pressed(KeyCode::KeyD) as i8 - keys.pressed(KeyCode::KeyA) as i8,
         jump: keys.pressed(KeyCode::KeyW),
@@ -55,8 +66,14 @@ fn send_input(
         reload: keys.pressed(KeyCode::KeyR),
         prone: keys.pressed(KeyCode::KeyX),
         switch_weapon: keys.pressed(KeyCode::KeyQ),
-        // The buy menu uses the number keys itself.
-        select: if overlay { 0 } else { [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].iter().position(|&k| keys.pressed(k)).map_or(0, |i| i as u8 + 1) },
+        // The buy menu uses the number keys itself. While dead they pick the FOB to respawn at.
+        select: if dead {
+            choice.0
+        } else if overlay {
+            0
+        } else {
+            number
+        },
         use_key: keys.pressed(KeyCode::KeyE),
         aim: cursor.0,
     };

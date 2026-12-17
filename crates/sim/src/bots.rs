@@ -1,7 +1,7 @@
 use glam::Vec2;
 
 use crate::map::Map;
-use crate::{BombState, Bounds, DT, Input, PlayerId, Soldier, WeaponKind, World, rules};
+use crate::{Bounds, DT, Input, PlayerId, Soldier, WeaponKind, World, rules};
 
 const SCAN_TICKS: u64 = 12;
 const SIGHT_RANGE: f32 = 1500.0;
@@ -35,35 +35,18 @@ pub struct Brain {
     cover_dir: Vec2,
 }
 
-/// Where a bot heads when it sees no enemy, and whether it holds E there.
-struct Objective {
-    goal: Vec2,
-    use_key: bool,
-}
-
-/// Attackers take the bomb to the site and guard it. Defenders hold their site and defuse.
-fn objective(world: &World, me: &Soldier) -> Objective {
-    let site = rules::site(world);
-    let bomb = &world.bomb;
-    let near = |p: Vec2, reach: f32| me.pos.distance(p) < reach;
-    match (me.team == world.attackers, bomb.state) {
-        (true, BombState::Carried(id)) if id == me.id => Objective { goal: site, use_key: near(site, rules::SITE_RADIUS * 0.6) },
-        (true, BombState::Loose) => Objective { goal: bomb.pos, use_key: false },
-        (false, BombState::Planted { .. }) => Objective { goal: bomb.pos, use_key: near(bomb.pos, rules::BOMB_REACH * 0.8) },
-        (true, BombState::Planted { .. }) => Objective { goal: bomb.pos, use_key: false },
-        (true, _) => Objective { goal: site, use_key: false },
-        // Defenders wait a little in front of the site, on the attackers' side.
-        (false, _) => Objective { goal: rules::resting_point(&world.map, site + Vec2::new(toward_middle(world, site) * 250.0, 0.0)), use_key: false },
-    }
-}
-
-fn toward_middle(world: &World, site: Vec2) -> f32 {
-    if site.x < world.map.width * 0.5 { 1.0 } else { -1.0 }
+/// Where a bot heads when it sees no enemy: the nearest FOB its team does not hold, else the nearest one.
+/// Bots spread over the FOB area so they do not stand in a line.
+fn objective(world: &World, me: &Soldier) -> Vec2 {
+    let dist = |k: &usize| (world.map.fobs[*k].x - me.pos.x).abs() as u32;
+    let k = (0..rules::FOBS).filter(|&k| rules::owner(world, k) != Some(me.team)).min_by_key(dist).or_else(|| (0..rules::FOBS).min_by_key(dist)).unwrap();
+    let x = world.map.fobs[k].x + ((me.id % 5) as f32 - 2.0) * 0.3 * rules::FOB_REACH;
+    rules::resting_point(&world.map, Vec2::new(x, world.map.ground_height(x) + 40.0))
 }
 
 /// Sets the input of every bot for this tick.
 pub fn think(world: &mut World) {
-    let objectives: Vec<Option<Objective>> =
+    let objectives: Vec<Option<Vec2>> =
         world.soldiers.iter().map(|s| (s.alive && s.is_bot).then(|| objective(world, s))).collect();
     let World { soldiers, map, smokes, rng, bounds, tick, bot_brains, .. } = world;
     bot_brains.retain(|id, _| soldiers.iter().any(|s| s.id == *id));
@@ -76,7 +59,7 @@ pub fn think(world: &mut World) {
             scan(soldiers, map, smokes, rng, i, brain);
         }
         let Some(objective) = &objectives[i] else { continue };
-        let input = think_one(soldiers, map, rng, *bounds, i, brain, objective);
+        let input = think_one(soldiers, map, rng, *bounds, i, brain, *objective);
         soldiers[i].input = input;
     }
 }
@@ -127,7 +110,7 @@ fn scan(soldiers: &[Soldier], map: &Map, smokes: &[crate::Smoke], rng: &mut fast
     }
 }
 
-fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: Bounds, i: usize, b: &mut Brain, objective: &Objective) -> Input {
+fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: Bounds, i: usize, b: &mut Brain, objective: Vec2) -> Input {
     let me = &soldiers[i];
     let mut input = Input { aim: me.shoulder() + Vec2::new(me.facing * 200.0, 0.0), ..Default::default() };
     match b.target.and_then(|t| soldiers.iter().find(|s| s.id == t && s.alive)) {
@@ -139,18 +122,9 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
             b.target = None;
             b.crouch = false;
             b.burst = 0.0;
-            roam(me, map, b, objective.goal, &mut input);
-            if !objective.use_key {
-                cover_fire(soldiers, map, rng, i, b, &mut input);
-            }
+            roam(me, map, b, objective, &mut input);
+            cover_fire(soldiers, map, rng, i, b, &mut input);
         }
-    }
-    // Planting and defusing win rounds, so they beat fighting. Both need the soldier to stand still.
-    if objective.use_key {
-        input.use_key = true;
-        input.move_x = 0;
-        input.jump = false;
-        input.crouch = false;
     }
 
     if me.pos.x < bounds.left + 40.0 {
@@ -430,12 +404,11 @@ mod tests {
     }
 
     #[test]
-    fn attacker_bot_without_enemy_heads_for_the_site() {
+    fn bot_without_enemy_heads_for_the_front() {
         let mut world = World::new(3);
         let bot = world.add_player("bot", true);
         let start = world.bounds.left + 300.0;
         place(&mut world, bot, start);
-        world.bomb.state = BombState::Carried(bot);
         for _ in 0..120 {
             think(&mut world);
             crate::movement::step(&mut world);

@@ -50,7 +50,7 @@ mod terrain;
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use kickback_sim::{BombState, Event, PlayerId, TICK_HZ, World, rules::BOMB_SECONDS};
+use kickback_sim::{Event, PlayerId, TICK_HZ, World};
 
 /// The game state. Offline for now: the client runs the sim itself.
 #[derive(Resource)]
@@ -64,23 +64,8 @@ pub struct LocalPlayer(pub PlayerId);
 #[derive(Resource, Default)]
 pub struct PrevPositions(pub HashMap<PlayerId, Vec2>);
 
-/// The beep of the planted bomb. The beeps speed up as the fuse runs down.
-/// The sound, the blink and the site lights all follow it.
-#[derive(Resource, Default)]
-pub struct BombBeat {
-    pub planted: bool,
-    /// 0..1 from the last beep to the next.
-    pub phase: f32,
-    /// A beep starts this tick.
-    pub beeped: bool,
-}
-
-impl BombBeat {
-    /// 1 at the beep, fading to 0. `None` when no bomb is planted.
-    pub fn pulse(&self) -> Option<f32> {
-        self.planted.then(|| (1.0 - self.phase / 0.35).max(0.0))
-    }
-}
+/// Height of a FOB flag pole. The flag and its lamp hang at the top.
+pub const FOB_POLE: f32 = 170.0;
 
 /// A settings file in the user's config folder. `None` in the browser.
 #[cfg(not(target_arch = "wasm32"))]
@@ -96,17 +81,6 @@ pub fn config_file(name: &str) -> Option<std::path::PathBuf> {
 #[cfg(target_arch = "wasm32")]
 pub fn config_file(_: &str) -> Option<std::path::PathBuf> {
     None
-}
-
-pub fn bomb_beat(time: Res<Time>, sim: Res<Sim>, mut beat: ResMut<BombBeat>) {
-    let BombState::Planted { fuse } = sim.0.bomb.state else {
-        *beat = BombBeat::default();
-        return;
-    };
-    let phase = beat.phase + time.delta_secs() / (0.12 + 0.9 * fuse / BOMB_SECONDS);
-    beat.beeped = !beat.planted || phase >= 1.0;
-    beat.phase = if beat.planted { phase.fract() } else { 0.0 };
-    beat.planted = true;
 }
 
 /// How close over the head a bullet must pass to be heard whizzing by.
@@ -215,9 +189,7 @@ fn main() {
         .insert_resource(LocalPlayer(me))
         .insert_resource(Time::<Fixed>::from_hz(TICK_HZ as f64))
         .init_resource::<PrevPositions>()
-        .init_resource::<BombBeat>()
         .insert_resource(graphics::Graphics::load())
-        .add_systems(FixedUpdate, bomb_beat.after(TickSet::Step))
         .add_systems(FixedUpdate, near_misses.after(TickSet::Step))
         .add_message::<SimEvent>()
         .add_message::<NearMiss>()

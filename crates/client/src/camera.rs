@@ -22,8 +22,6 @@ const SHAKE_DECAY: f32 = 1.5;
 const SHAKE_OFFSET: f32 = 30.0;
 const SHAKE_ANGLE: f32 = 0.035;
 const SWITCH_SECS: f32 = 1.5;
-/// How much wider the view gets at the height of a bomb blast.
-const BLAST_PULL: f32 = 0.9;
 const SCREEN_LAYER: usize = 1;
 
 #[derive(Component)]
@@ -61,8 +59,6 @@ struct ScreenImage;
 #[derive(Resource, Default)]
 pub struct Shake {
     pub trauma: f32,
-    /// Seconds into a bomb blast, which pulls the camera back to show it. `None` otherwise.
-    pub blast: Option<f32>,
     /// A blast shoves the view away from it, then it springs back.
     punch: Vec2,
     punch_age: f32,
@@ -282,25 +278,10 @@ fn follow(
         }
     }
     let Some(mut center) = *focus else { return };
-    // Out fast, hold while the cloud rises, then ease back in.
-    let pull = shake.blast.map_or(0.0, |t| {
-        if t < 0.5 {
-            1.0 - (1.0 - t / 0.5).powi(3)
-        } else {
-            1.0 - ((t - 3.0) / 3.5).clamp(0.0, 1.0).powi(2)
-        }
-    });
-    shake.blast = shake.blast.map(|t| t + time.delta_secs()).filter(|&t| t < 6.5);
-    // The ground keeps rumbling while the cloud climbs.
-    if let Some(t) = shake.blast {
-        shake.trauma = shake.trauma.max(0.75 * (1.0 - t / 3.5));
-    }
-    let scale = 1.0 + BLAST_PULL * pull;
     if let Projection::Orthographic(o) = &mut **projection {
-        o.scale = scale;
         o.scaling_mode = ScalingMode::FixedHorizontal { viewport_width: width };
     }
-    center.y = center.y.max(LOWEST_VIEW + width * scale / aspect * 0.5);
+    center.y = center.y.max(LOWEST_VIEW + width / aspect * 0.5);
 
     shake.trauma = (shake.trauma.min(1.0) - SHAKE_DECAY * time.delta_secs()).max(0.0);
     let amount = shake.trauma * shake.trauma;

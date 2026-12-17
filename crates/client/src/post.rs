@@ -37,10 +37,8 @@ pub struct PostFx {
     pub low_health: f32,
     /// 0 outside smoke, 1 deep inside a cloud.
     pub smoke: f32,
-    /// 1 at a bomb blast, fading: the screen burns out white.
-    pub whiteout: f32,
     /// Recent blasts: world position and age.
-    heat: Vec<(Vec2, f32, f32)>,
+    heat: Vec<(Vec2, f32)>,
 }
 
 #[derive(Component, ExtractComponent, ShaderType, Clone, Copy, Default)]
@@ -52,7 +50,6 @@ struct PostSettings {
     low_health: f32,
     hit_dir: Vec2,
     smoke: f32,
-    whiteout: f32,
     /// 1 on Ultra: god rays, lens streaks, heat haze, lens dirt and sharpening.
     cinematic: f32,
     /// The sun on screen, uv with y down.
@@ -98,19 +95,13 @@ fn update_fx(
 ) {
     let dt = time.delta_secs();
     fx.damage = (fx.damage - DAMAGE_DECAY * dt).max(0.0);
-    fx.whiteout = (fx.whiteout - dt / 1.6).max(0.0);
     for h in &mut fx.heat {
         h.1 += dt;
     }
     fx.heat.retain(|h| h.1 < HEAT_SECONDS);
     for SimEvent(event) in events.read() {
-        match event {
-            Event::Explosion { pos, .. } => fx.heat.push((*pos, 0.0, HEAT_RADIUS)),
-            Event::BombExploded { pos } => {
-                fx.heat.push((*pos, 0.0, HEAT_RADIUS * 4.0));
-                fx.whiteout = 1.0;
-            }
-            _ => {}
+        if let Event::Explosion { pos, .. } = event {
+            fx.heat.push((*pos, 0.0));
         }
         if let Event::Hit { victim, damage, dir, .. } = event
             && *victim == me.0
@@ -155,13 +146,12 @@ fn sync(
     let to_uv = |p: Vec2| Vec2::new(0.5 + p.x / size.x, 0.5 - p.y / size.y);
     let sun = Vec2::new(0.3 * size.x * 0.5, SUN_Y - CAM_REF_Y - SKY_PARALLAX * (cam.y - CAM_REF_Y));
     let mut heat = [Vec4::ZERO; 4];
-    for (slot, (pos, age, radius)) in heat.iter_mut().zip(fx.heat.iter().rev()) {
+    for (slot, (pos, age)) in heat.iter_mut().zip(fx.heat.iter().rev()) {
         let uv = to_uv(*pos - cam);
-        *slot = Vec4::new(uv.x, uv.y, radius / size.y, 1.0 - age / HEAT_SECONDS);
+        *slot = Vec4::new(uv.x, uv.y, HEAT_RADIUS / size.y, 1.0 - age / HEAT_SECONDS);
     }
     for mut s in &mut settings {
         s.cinematic = (*graphics == Graphics::Ultra) as u8 as f32;
-        s.whiteout = fx.whiteout;
         s.sun = to_uv(sun);
         s.aspect = size.x / size.y;
         s.heat = heat;

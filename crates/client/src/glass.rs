@@ -19,7 +19,6 @@ const WINDOW_X: (f32, f32) = (50.0, 100.0);
 const WINDOW_Y: (f32, f32) = (85.0, 165.0);
 const FRAME: f32 = 3.0;
 const BLAST_REACH: f32 = 230.0;
-const BOMB_REACH: f32 = 900.0;
 
 pub struct GlassPlugin;
 
@@ -122,7 +121,6 @@ fn break_panes(
     for SimEvent(event) in events.read() {
         let (pos, reach) = match *event {
             Event::Explosion { pos, .. } => (pos, BLAST_REACH),
-            Event::BombExploded { pos } => (pos, BOMB_REACH),
             _ => continue,
         };
         smash(&mut glass, &|p: &Pane| {

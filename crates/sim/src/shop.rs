@@ -87,13 +87,13 @@ pub fn buy(world: &mut World, id: PlayerId, c: Cosmetic) -> Result<(), BuyError>
     Ok(())
 }
 
-/// Puts the weapon in hand at once, in place of the primary or the pistol. Only alive and in buy time.
+/// Puts the weapon in hand at once, in place of the primary or the pistol. Only alive and on safe ground.
 pub fn buy_weapon(world: &mut World, id: PlayerId, kind: WeaponKind) -> Result<(), BuyError> {
-    let buy_time = world.buy_left > 0.0;
-    let s = world.soldier_mut(id).ok_or(BuyError::NoPlayer)?;
-    if !s.alive || !buy_time {
+    let s = world.soldier(id).ok_or(BuyError::NoPlayer)?;
+    if !crate::rules::can_buy(world, s) {
         return Err(BuyError::NotBuyTime);
     }
+    let s = world.soldier_mut(id).unwrap();
     let owned = if kind.is_secondary() { s.secondary.kind } else { s.weapon.kind };
     if owned == kind {
         return Err(BuyError::AlreadyOwned);
@@ -113,11 +113,11 @@ pub fn buy_weapon(world: &mut World, id: PlayerId, kind: WeaponKind) -> Result<(
 }
 
 pub fn buy_grenade(world: &mut World, id: PlayerId, kind: GrenadeKind) -> Result<(), BuyError> {
-    let buy_time = world.buy_left > 0.0;
-    let s = world.soldier_mut(id).ok_or(BuyError::NoPlayer)?;
-    if !s.alive || !buy_time {
+    let s = world.soldier(id).ok_or(BuyError::NoPlayer)?;
+    if !crate::rules::can_buy(world, s) {
         return Err(BuyError::NotBuyTime);
     }
+    let s = world.soldier_mut(id).unwrap();
     let count = &mut s.grenades[kind as usize];
     if *count >= GRENADE_LIMIT {
         return Err(BuyError::AlreadyOwned);
@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bought_weapon_is_in_hand_at_once_and_only_in_buy_time() {
+    fn a_bought_weapon_is_in_hand_at_once_and_only_on_safe_ground() {
         let (mut world, id) = player(3000);
         world.soldier_mut(id).unwrap().alive = true;
         assert_eq!(buy_weapon(&mut world, id, WeaponKind::Ak), Ok(()));
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!((s.held().kind, s.money), (WeaponKind::Ak, 300));
         assert_eq!(buy_weapon(&mut world, id, WeaponKind::Ak), Err(BuyError::AlreadyOwned));
         assert_eq!(buy_weapon(&mut world, id, WeaponKind::Smg), Err(BuyError::NotEnoughMoney));
-        world.buy_left = 0.0;
-        assert_eq!(buy_grenade(&mut world, id, GrenadeKind::Smoke), Err(BuyError::NotBuyTime));
+        world.soldier_mut(id).unwrap().pos = world.map.fobs[2];
+        assert_eq!(buy_grenade(&mut world, id, GrenadeKind::Smoke), Err(BuyError::NotBuyTime), "a FOB nobody holds");
     }
 }

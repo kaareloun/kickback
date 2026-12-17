@@ -2,7 +2,7 @@
 
 use std::f32::consts::TAU;
 
-use crate::{Bomb, BombState, Bounds, map::TerrainHit, Bullet, Event, GRENADE_LIMIT, Grenade, GrenadeKind, HitZone, Input, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
+use crate::{Bounds, map::TerrainHit, Bullet, Event, GRENADE_LIMIT, Grenade, GrenadeKind, HitZone, Input, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
 
 pub const MAX_SOLDIERS: usize = 64;
 pub const MAX_BULLETS: usize = 512;
@@ -56,10 +56,9 @@ pub struct Snapshot {
     pub score: [u32; 2],
     pub attackers: Team,
     pub freeze_left: f32,
-    pub buy_left: f32,
     pub round_left: f32,
     pub round_over_in: f32,
-    pub bomb: Bomb,
+    pub territory: [f32; crate::rules::FOBS],
     pub soldiers: Vec<SoldierState>,
     pub bullets: Vec<BulletState>,
     pub grenades: Vec<GrenadeState>,
@@ -98,6 +97,8 @@ pub struct SoldierState {
     pub secondary_ammo: u16,
     /// Revive progress of a dead soldier, 0..1.
     pub revive: f32,
+    /// Seconds until a dead soldier may respawn.
+    pub respawn_in: f32,
     pub secondary_reload_left: f32,
     pub grenades: [u8; 3],
     pub holding: Option<GrenadeKind>,
@@ -151,10 +152,9 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
         score: world.score,
         attackers: world.attackers,
         freeze_left: world.freeze_left,
-        buy_left: world.buy_left,
         round_left: world.round_left,
         round_over_in: world.round_over_in,
-        bomb: world.bomb.clone(),
+        territory: world.territory,
         soldiers: world
             .soldiers
             .iter()
@@ -185,6 +185,7 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 using_secondary: s.using_secondary,
                 secondary: s.secondary.kind,
                 revive: s.revive,
+                respawn_in: s.respawn_in,
                 secondary_ammo: s.secondary.ammo,
                 secondary_reload_left: s.secondary.reload_left,
                 grenades: s.grenades,
@@ -216,10 +217,9 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
     world.score = snap.score;
     world.attackers = snap.attackers;
     world.freeze_left = snap.freeze_left;
-    world.buy_left = snap.buy_left;
     world.round_left = snap.round_left;
     world.round_over_in = snap.round_over_in;
-    world.bomb = snap.bomb.clone();
+    world.territory = snap.territory;
     let mut old = std::mem::take(&mut world.soldiers);
     let mut soldiers = Vec::with_capacity(snap.soldiers.len());
     for st in &snap.soldiers {
@@ -258,6 +258,7 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.using_secondary = st.using_secondary;
         s.secondary.kind = st.secondary;
         s.revive = st.revive;
+        s.respawn_in = st.respawn_in;
         s.secondary.ammo = st.secondary_ammo;
         s.secondary.reload_left = st.secondary_reload_left;
         s.grenades = st.grenades;
@@ -537,24 +538,12 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
     w.var(snap.score[0]);
     w.var(snap.score[1]);
     w.u8(snap.attackers.index() as u8);
-    for t in [snap.freeze_left, snap.buy_left, snap.round_left, snap.round_over_in] {
+    for t in [snap.freeze_left, snap.round_left, snap.round_over_in] {
         w.var(ticks(t));
     }
-    match snap.bomb.state {
-        BombState::Loose => w.u8(0),
-        BombState::Carried(id) => {
-            w.u8(1);
-            w.var(id);
-        }
-        BombState::Planted { fuse } => {
-            w.u8(2);
-            w.var(ticks(fuse));
-        }
-        BombState::Defused => w.u8(3),
-        BombState::Exploded => w.u8(4),
+    for c in snap.territory {
+        w.u8((c * 127.0).round() as i8 as u8);
     }
-    w.pos(snap.bomb.pos);
-    w.u8((snap.bomb.progress * 255.0).round() as u8);
     let n = w.len(snap.soldiers.len(), MAX_SOLDIERS);
     for s in &snap.soldiers[..n] {
         w.var(s.id);
@@ -605,6 +594,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         }
         if !s.alive {
             w.u8((s.revive * 255.0).round() as u8);
+            w.var(ticks(s.respawn_in));
         }
     }
     let n = w.len(snap.bullets.len(), MAX_BULLETS);
@@ -652,16 +642,11 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
     let bounds = Bounds { left: b[0], right: b[1], target_left: b[2], target_right: b[3] };
     let score = [r.var()?, r.var()?];
     let attackers = r.team()?;
-    let (freeze_left, buy_left, round_left, round_over_in) = (r.secs()?, r.secs()?, r.secs()?, r.secs()?);
-    let state = match r.u8()? {
-        0 => BombState::Loose,
-        1 => BombState::Carried(r.var()?),
-        2 => BombState::Planted { fuse: r.secs()? },
-        3 => BombState::Defused,
-        4 => BombState::Exploded,
-        _ => return Err(DecodeError),
-    };
-    let bomb = Bomb { state, pos: r.pos()?, progress: r.u8()? as f32 / 255.0 };
+    let (freeze_left, round_left, round_over_in) = (r.secs()?, r.secs()?, r.secs()?);
+    let mut territory = [0.0; crate::rules::FOBS];
+    for c in &mut territory {
+        *c = (r.u8()? as i8 as f32 / 127.0).max(-1.0);
+    }
     let n = r.len(MAX_SOLDIERS)?;
     let mut soldiers = Vec::with_capacity(n);
     for _ in 0..n {
@@ -708,6 +693,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             overheated: more & OVERHEATED != 0,
             money: if flags & HAS_MONEY != 0 { Some(r.var()?) } else { None },
             revive: if flags & ALIVE == 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
+            respawn_in: if flags & ALIVE == 0 { r.secs()? } else { 0.0 },
         });
     }
     let n = r.len(MAX_BULLETS)?;
@@ -750,10 +736,9 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         score,
         attackers,
         freeze_left,
-        buy_left,
         round_left,
         round_over_in,
-        bomb,
+        territory,
         soldiers,
         bullets,
         grenades,
@@ -853,30 +838,14 @@ fn write_event(w: &mut Writer, e: &Event) {
             w.var(*owner);
             w.pos(*pos);
         }
-        Event::BombTaken { by } => {
+        Event::Captured { fob, team } => {
             w.u8(15);
-            w.var(*by);
-        }
-        Event::BombDropped { pos } => {
-            w.u8(16);
-            w.pos(*pos);
-        }
-        Event::BombPlanted { by, pos } => {
-            w.u8(17);
-            w.var(*by);
-            w.pos(*pos);
-        }
-        Event::BombDefused { by } => {
-            w.u8(18);
-            w.var(*by);
+            w.u8(*fob);
+            w.u8(team.index() as u8);
         }
         Event::RoundOver { winner } => {
             w.u8(19);
             w.u8(winner.index() as u8);
-        }
-        Event::BombExploded { pos } => {
-            w.u8(20);
-            w.pos(*pos);
         }
         Event::Flashbang { pos } => {
             w.u8(21);
@@ -931,12 +900,8 @@ fn read_event(r: &mut Reader) -> Res<Event> {
         12 => Event::GrenadeThrown { id: r.var()?, pos: r.pos()? },
         13 => Event::GrenadeBounced { pos: r.pos()?, speed: r.u16()? as f32 },
         14 => Event::Explosion { owner: r.var()?, pos: r.pos()? },
-        15 => Event::BombTaken { by: r.var()? },
-        16 => Event::BombDropped { pos: r.pos()? },
-        17 => Event::BombPlanted { by: r.var()?, pos: r.pos()? },
-        18 => Event::BombDefused { by: r.var()? },
+        15 => Event::Captured { fob: r.u8()?, team: r.team()? },
         19 => Event::RoundOver { winner: r.team()? },
-        20 => Event::BombExploded { pos: r.pos()? },
         21 => Event::Flashbang { pos: r.pos()? },
         22 => Event::SmokePopped { pos: r.pos()? },
         23 => Event::GunPickedUp { id: r.var()? },
@@ -1171,7 +1136,7 @@ mod tests {
             Event::ReloadStarted { id: 7 },
             Event::Jumped { id: 7 },
             Event::Landed { id: 7, speed: 612.0 },
-            Event::BombPlanted { by: 7, pos: Vec2::new(200.0, 64.0) },
+            Event::Captured { fob: 3, team: Team::Blue },
             Event::RoundOver { winner: Team::Blue },
         ];
         let ServerMsg::Events { tick, events: back } = server_round_trip(&ServerMsg::Events { tick: 77, events }) else { panic!() };

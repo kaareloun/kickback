@@ -35,7 +35,7 @@ pub struct Input {
     pub switch_weapon: bool,
     /// Number key held: 1 primary, 2 pistol, 3 frag, 4 flashbang, 5 smoke. 0 for none. Acts on the press.
     pub select: u8,
-    /// E: hold to plant the bomb on the site, or to defuse it.
+    /// E: hold next to a fallen teammate to revive, or press to take a gun from the ground.
     pub use_key: bool,
     /// World point the player aims at.
     pub aim: Vec2,
@@ -164,8 +164,10 @@ pub struct Soldier {
     pub recoil: f32,
     pub health: f32,
     pub alive: bool,
-    /// Joined after the round began. Spawns while buy time lasts, else waits for the next round.
+    /// Joined and not spawned yet. Spawns on the next tick of a running round.
     pub new_joiner: bool,
+    /// Seconds until a dead soldier may respawn.
+    pub respawn_in: f32,
     /// The server has no input from this player for this tick. The soldier then waits instead of moving
     /// on an old input, so the client's prediction of its own soldier stays exact.
     pub input_missing: bool,
@@ -260,25 +262,6 @@ pub struct Grenade {
     pub kind: GrenadeKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BombState {
-    Loose,
-    Carried(PlayerId),
-    /// Seconds left to the blast.
-    Planted { fuse: f32 },
-    Defused,
-    Exploded,
-}
-
-/// The attackers' bomb. One per round.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Bomb {
-    pub pos: Vec2,
-    pub state: BombState,
-    /// Plant or defuse progress, 0 to 1. Drops to 0 when the key is let go.
-    pub progress: f32,
-}
-
 #[derive(Clone, Debug)]
 pub struct Bullet {
     pub id: u32,
@@ -315,11 +298,8 @@ pub enum Event {
     Flashbang { pos: Vec2 },
     SmokePopped { pos: Vec2 },
     GunPickedUp { id: PlayerId },
-    BombTaken { by: PlayerId },
-    BombDropped { pos: Vec2 },
-    BombPlanted { by: PlayerId, pos: Vec2 },
-    BombDefused { by: PlayerId },
-    BombExploded { pos: Vec2 },
+    /// A team took a FOB.
+    Captured { fob: u8, team: Team },
     RoundOver { winner: Team },
 }
 
@@ -345,21 +325,20 @@ pub struct World {
     pub grenades: Vec<Grenade>,
     pub smokes: Vec<Smoke>,
     pub drops: Vec<drops::DroppedGun>,
-    pub bomb: Bomb,
     pub events: Vec<Event>,
     pub bounds: Bounds,
     /// Rounds won this match per team, indexed by `Team::index`.
     pub score: [u32; 2],
-    /// The team that plants. The other one defends its site.
+    /// The team that starts on the left. The teams swap sides at the half.
     pub attackers: Team,
     /// Rounds lost in a row per team. Each one adds to the loss money.
     pub loss_streak: [u32; 2],
     /// Seconds left of the round start, when nobody can move or shoot.
     pub freeze_left: f32,
-    /// Seconds left to buy weapons. Counts from the round start.
-    pub buy_left: f32,
-    /// Seconds left in the round. Stops while the bomb is planted.
+    /// Seconds left in the round. Then the team with more ground wins.
     pub round_left: f32,
+    /// Who holds each FOB, left to right: 1 Red, -1 Blue, between while it changes hands.
+    pub territory: [f32; rules::FOBS],
     /// Seconds left of the pause after a round. 0 = the round runs.
     pub round_over_in: f32,
     pub rng: fastrand::Rng,
@@ -373,8 +352,7 @@ impl World {
     pub fn new(seed: u64) -> World {
         let map = Map::generate(seed);
         let bounds = Bounds { left: 0.0, right: map.width, target_left: 0.0, target_right: map.width };
-        let mut rng = fastrand::Rng::with_seed(seed);
-        let bomb_pos = rules::resting_point(&map, map.spawn_point(Team::Red, &mut rng));
+        let rng = fastrand::Rng::with_seed(seed);
         World {
             tick: 0,
             map,
@@ -383,15 +361,14 @@ impl World {
             grenades: Vec::new(),
             smokes: Vec::new(),
             drops: Vec::new(),
-            bomb: Bomb { pos: bomb_pos, state: BombState::Loose, progress: 0.0 },
             events: Vec::new(),
             bounds,
             score: [0, 0],
             attackers: Team::Red,
             loss_streak: [0, 0],
             freeze_left: rules::FREEZE_SECONDS,
-            buy_left: rules::BUY_SECONDS,
             round_left: rules::ROUND_SECONDS,
+            territory: [0.0; rules::FOBS],
             round_over_in: 0.0,
             rng,
             next_id: 1,
@@ -438,6 +415,7 @@ impl World {
             health: 0.0,
             alive: false,
             new_joiner: true,
+            respawn_in: 0.0,
             input_missing: false,
             jet_fuel: 1.0,
             weapon: pistol.clone(),
