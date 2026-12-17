@@ -317,6 +317,25 @@ fn wood_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
     return col;
 }
 
+// Must match BATTERED in terrain.rs: 1 to 3 is hit harder and harder, 4 is broken down to a stub.
+// Soot, cracks, and dents knocked into the face, each with a lit lower lip. A stub has a raw top edge.
+fn battered(base: vec3<f32>, p: vec2<f32>, d: f32, level: f32) -> vec3<f32> {
+    var col = base * (1.0 - 0.08 * level);
+    let dent = voronoi(p * 0.1 + level * 3.1);
+    let size = 0.09 * level;
+    if dent.x < size && dent.y < 0.6 {
+        col *= 0.3;
+        // The lower edge of a dent catches the light.
+        col += vec3<f32>(0.05, 0.035, 0.025) * smoothstep(0.6, 1.0, dent.x / size) * step(dent.w, 0.0);
+    }
+    let crack = abs(noise(p * 0.07 + level * 1.7) - 0.5);
+    col *= 1.0 - 0.85 * (1.0 - smoothstep(0.0, 0.012 * level, crack));
+    if level > 3.5 && d < 3.0 {
+        col = mix(col, vec3<f32>(0.22, 0.12, 0.075), 0.75 * (1.0 - d / 3.0));
+    }
+    return col;
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = in.world_position.xy;
@@ -342,7 +361,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             rgb = ground_color(p, d);
         }
     } else {
-        rgb = platform_color(p, d, in.uv.y);
+        let level = floor(in.uv.y / 1000.0);
+        rgb = platform_color(p, d, in.uv.y - level * 1000.0);
+        if level > 0.5 {
+            rgb = battered(rgb, p, d, level);
+        }
     }
     var color = vec4<f32>(rgb, 1.0);
 

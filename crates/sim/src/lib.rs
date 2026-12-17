@@ -183,6 +183,8 @@ pub struct Soldier {
     pub kit: Kit,
     /// Seconds fire has been held with a grenade in hand, up to `grenades::WINDUP_SECONDS`.
     pub grenade_charge: f32,
+    /// Seconds the trigger has been held crouched with the LAW up. It fires at `weapons::LAW_AIM`.
+    pub law_aim: f32,
     /// Seconds of blindness left from a flashbang.
     pub flashed: f32,
     /// Seconds the head has been under water, less while it is out.
@@ -191,7 +193,7 @@ pub struct Soldier {
     pub bleed: f32,
     /// 0..1, how far a teammate got reviving this dead soldier.
     pub revive: f32,
-    /// Kill-spree points, spent on reward weapons and artillery. See `rules::MAX_SPREE`.
+    /// Kill-spree points, spent on artillery. See `rules::MAX_SPREE`.
     pub spree: u32,
     pub loadout: shop::Loadout,
     pub kills: u32,
@@ -459,6 +461,7 @@ impl World {
             grenades: [0; 3],
             kit: Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol, grenades: [0; 3] },
             grenade_charge: 0.0,
+            law_aim: 0.0,
             flashed: 0.0,
             under_water: 0.0,
             bleed: 0.0,
@@ -503,7 +506,6 @@ impl World {
         grenades::step(self);
         artillery::step(self);
         water::update(self);
-        rules::crush(self);
         drops::step(self);
         for s in &mut self.soldiers {
             s.prev_input = s.input;

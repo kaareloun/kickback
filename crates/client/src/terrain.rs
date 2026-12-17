@@ -17,6 +17,8 @@ const INTERIOR: f32 = -2.0;
 const MEDKIT: f32 = -4.0;
 /// Added to the edge distance of wooden solids.
 const WOOD: f32 = 10000.0;
+/// UV.y of a brick or metal block carries how battered it is, 0 to 4, in steps of this.
+const BATTERED: f32 = 1000.0;
 
 pub struct TerrainPlugin;
 
@@ -163,12 +165,65 @@ fn feet(sim: Res<Sim>, camera: Single<&Transform, With<MainCamera>>, mut materia
     }
 }
 
-/// Inside walls of the houses, drawn behind soldiers.
+/// How far a blast tears the inner wall, as a share of its crater.
+const HOLE: f32 = 0.7;
+/// Soot round a hole, as a share of the hole.
+const SCORCH: f32 = 1.45;
+/// Size of the cells a torn wall is cut into.
+const CELL: f32 = 3.0;
+
+/// Blasts on the map, for holes in inner walls.
+fn blasts(map: &Map) -> impl Iterator<Item = (Vec2, f32)> + '_ {
+    map.hits.iter().filter(|h| h.radius > 10.0).map(|h| (h.pos, h.radius * HOLE))
+}
+
+/// True when `q` is inside the ragged hole a blast at `pos` tore. `size` scales the hole, for the soot round it.
+fn torn(q: Vec2, (pos, r): (Vec2, f32), size: f32) -> bool {
+    let d = q - pos;
+    let a = d.y.atan2(d.x);
+    let s = pos.x * 0.013 + pos.y * 0.007;
+    let edge = r * size * (1.0 + 0.2 * (a * 3.0 + s).sin() + 0.12 * (a * 7.0 + s * 2.3).sin() + 0.08 * (a * 13.0 + s * 5.1).sin());
+    d.length() < edge
+}
+
+/// Runs of cells in each row of `min..max` that `keep` lets through, as rectangles.
+fn runs(min: Vec2, max: Vec2, keep: impl Fn(Vec2) -> bool, mut out: impl FnMut(Vec2, Vec2)) {
+    let mut y = min.y;
+    while y < max.y {
+        let top = (y + CELL).min(max.y);
+        let mut start = None;
+        let mut x = min.x;
+        while x < max.x {
+            let right = (x + CELL).min(max.x);
+            match (keep(Vec2::new((x + right) * 0.5, (y + top) * 0.5)), start) {
+                (true, None) => start = Some(x),
+                (false, Some(s)) => {
+                    out(Vec2::new(s, y), Vec2::new(x, top));
+                    start = None;
+                }
+                _ => {}
+            }
+            x = right;
+        }
+        if let Some(s) = start {
+            out(Vec2::new(s, y), Vec2::new(max.x, top));
+        }
+        y = top;
+    }
+}
+
+/// Inside walls of the houses, drawn behind soldiers. Blasts tear ragged holes in them, so a hit house shows the sky.
 fn back_mesh(map: &Map) -> Mesh {
     let mut back = Quads::default();
     for &(min, max) in &map.backdrops {
         // uv.y carries the distance from the left wall, for the windows.
-        back.rect(min, max, |q| Vec2::new(q.y - min.y, INTERIOR - (q.x - min.x)));
+        let uv = |q: Vec2| Vec2::new(q.y - min.y, INTERIOR - (q.x - min.x));
+        let near: Vec<_> = blasts(map).filter(|&(pos, r)| pos.clamp(min, max).distance(pos) < r * 1.5).collect();
+        if near.is_empty() {
+            back.rect(min, max, uv);
+            continue;
+        }
+        runs(min, max, |q| !near.iter().any(|&b| torn(q, b, 1.0)), |a, b| back.rect(a, b, uv));
     }
     let mut mesh = back.mesh();
     mesh.asset_usage = RenderAssetUsages::default();
@@ -275,8 +330,8 @@ fn crate_mesh(map: &Map) -> Mesh {
     mesh
 }
 
-/// Steel stairs on the back wall: a stringer, open treads, and a handrail on posts. Drawn behind the soldiers
-/// and the floors, like the wall they stand against.
+/// Soot round the holes in the inner walls, then steel stairs on the back wall: a stringer, open treads, and a
+/// handrail on posts. Drawn behind the soldiers and the floors, like the wall they stand against.
 fn stair_mesh(map: &Map) -> Mesh {
     let mut pos: Vec<[f32; 3]> = Vec::new();
     let mut col: Vec<[f32; 4]> = Vec::new();
@@ -290,6 +345,14 @@ fn stair_mesh(map: &Map) -> Mesh {
     let (stringer, tread, edge, rail) = (srgb(0.1, 0.1, 0.11), srgb(0.19, 0.19, 0.2), srgb(0.38, 0.38, 0.39), srgb(0.13, 0.13, 0.14));
     let band = |a: Vec2, b: Vec2, lo: f32, hi: f32| [a + Vec2::Y * lo, b + Vec2::Y * lo, b + Vec2::Y * hi, a + Vec2::Y * hi];
     let rect = |min: Vec2, max: Vec2| [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
+    for &(min, max) in &map.backdrops {
+        let near: Vec<_> = blasts(map).filter(|&(pos, r)| pos.clamp(min, max).distance(pos) < r * SCORCH * 1.5).collect();
+        // Two rings, so the soot is darkest at the torn edge.
+        for size in [SCORCH, 1.0 + (SCORCH - 1.0) * 0.4] {
+            let soot = |q: Vec2| near.iter().any(|&b| torn(q, b, size)) && !near.iter().any(|&b| torn(q, b, 1.0));
+            runs(min, max, soot, |a, b| quad(rect(a, b), Vec4::new(0.0, 0.0, 0.0, 0.45)));
+        }
+    }
     for st in &map.stairs {
         let (foot, top) = (st.foot, st.top);
         quad(band(foot, top, -13.0, -1.0), stringer);
@@ -406,9 +469,14 @@ fn terrain_mesh(map: &Map) -> Mesh {
             ]);
         }
     };
-    let wood = |m: Material| if m == Material::Wood { WOOD } else { 0.0 };
     for p in &map.platforms {
-        poly(&p.points, wood(p.material));
+        let tag = match p.material {
+            Material::Wood => WOOD,
+            _ if p.broken => 4.0 * BATTERED,
+            m if p.hp.is_finite() => ((1.0 - p.hp / m.hp()) * 4.0).ceil().clamp(0.0, 3.0) * BATTERED,
+            _ => 0.0,
+        };
+        poly(&p.points, tag);
     }
     // Rubble that lands on the same spot piles up, so a fallen house leaves a heap. Same order on every client.
     let mut heap: std::collections::HashMap<i32, f32> = std::collections::HashMap::new();
@@ -434,7 +502,7 @@ fn terrain_mesh(map: &Map) -> Mesh {
             *pile = (*pile + size.y * 0.3).min(70.0);
             let rot = Vec2::from_angle(angle);
             let corners = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)].map(|c| center + rot.rotate(c * size * 0.5));
-            poly(&corners, wood(r.material));
+            poly(&corners, if r.material == Material::Wood { WOOD } else { 0.0 });
         }
     }
 

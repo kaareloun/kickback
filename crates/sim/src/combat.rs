@@ -130,9 +130,13 @@ fn fire(world: &mut World) {
         let muzzle = s.muzzle();
         let dir = s.aim_dir();
         let (w, stats) = if s.using_secondary { (&mut s.secondary, &pistol) } else { (&mut s.weapon, &primary) };
-        let trigger = s.holding.is_none() && !busy.contains(&s.id) && if stats.automatic { held } else { pressed };
         // Sums of DT leave tiny float remainders; without the margin a shot slips one tick late.
         let ready = w.cooldown <= 1e-4;
+        let law = w.kind == WeaponKind::Rocket;
+        // The LAW is aimed crouched and held a second before it fires.
+        s.law_aim = if law && held && s.crouching && s.holding.is_none() && ready && w.ammo > 0 && w.reload_left <= 0.0 { s.law_aim + DT } else { 0.0 };
+        let pulled = if law { s.law_aim >= crate::weapons::LAW_AIM - 1e-4 } else if stats.automatic { held } else { pressed };
+        let trigger = s.holding.is_none() && !busy.contains(&s.id) && pulled;
         let fired = trigger && ready && w.ammo > 0 && w.reload_left <= 0.0 && !w.overheated;
         if fired {
             w.ammo -= 1;
@@ -486,14 +490,27 @@ mod tests {
     }
 
     #[test]
-    fn the_law_fires_once_then_the_slot_holds_a_pistol() {
+    fn the_law_fires_once_after_a_second_held_crouched_then_the_slot_holds_a_pistol() {
         let mut w = duel();
         let s = &mut w.soldiers[0];
         s.secondary = crate::WeaponState::new(WeaponKind::Rocket);
         s.using_secondary = true;
+        s.crouching = false;
         s.input.fire = true;
-        step(&mut w);
-        assert!(w.events.iter().any(|e| matches!(e, Event::Shot { weapon: WeaponKind::Rocket, .. })));
+        let fired = |w: &World| w.events.iter().any(|e| matches!(e, Event::Shot { weapon: WeaponKind::Rocket, .. }));
+        for _ in 0..120 {
+            step(&mut w);
+        }
+        assert!(!fired(&w), "not standing up");
+        w.soldiers[0].crouching = true;
+        for _ in 0..(crate::weapons::LAW_AIM / DT) as usize - 2 {
+            step(&mut w);
+        }
+        assert!(!fired(&w), "not before a second");
+        for _ in 0..4 {
+            step(&mut w);
+        }
+        assert!(fired(&w));
         assert!(!w.events.iter().any(|e| matches!(e, Event::ReloadStarted { .. })));
         assert_eq!(w.soldiers[0].secondary.kind, WeaponKind::Pistol);
     }

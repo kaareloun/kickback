@@ -86,14 +86,6 @@ impl WeaponKind {
         Self::SECONDARIES.contains(&self)
     }
 
-    pub fn price(self) -> u32 {
-        match self {
-            WeaponKind::GrenadeLauncher | WeaponKind::Lmg | WeaponKind::Rocket => 2,
-            WeaponKind::Minigun => 3,
-            _ => 0,
-        }
-    }
-
     /// Spare rounds on spawn and after a resupply: three magazines, two for the grenade launcher. The LAW has one shot.
     pub fn full_spare(self) -> u16 {
         match self {
@@ -225,7 +217,7 @@ impl WeaponKind {
                 automatic: false,
                 mag: 1,
                 reload: 3.5,
-                bullet_speed: 1100.0,
+                bullet_speed: 1900.0,
                 spread: 0.004,
                 kick: 0.105,
                 barrel: 34.0,
@@ -343,5 +335,7 @@ impl WeaponKind {
 
 /// Heat lost per second.
 pub const COOL_RATE: f32 = 0.32;
+/// The LAW fires after the trigger is held this long, so a launch is never a quick snap shot.
+pub const LAW_AIM: f32 = 1.0;
 /// An overheated gun fires again once it is down to this.
 pub const COOLED: f32 = 0.35;

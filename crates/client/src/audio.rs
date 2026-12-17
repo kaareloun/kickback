@@ -1071,19 +1071,29 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         }
         out.push((Sfx::Vent, finish(b, 0.7)));
     }
+    // A house coming down: the crack of the walls giving, a deep thump, a long low roar of masonry, stones
+    // and bricks that keep hitting the pile, then dust and grit trickling down.
     for _ in 0..2 {
-        let mut b = vec![0.0; idx(3.2)];
-        let mut rumble = Biquad::new(Pass::Low, 220.0, 0.7);
-        noise(&mut b, rng, 0.0, 1.0, 0.25, 1.1, |x| rumble.run(x));
-        for k in 0..40 {
-            let t = k as f32 * 0.05 + rng.f32() * 0.08;
-            let f0 = 180.0 + rng.f32() * 500.0;
-            knock(&mut b, rng, t, 0.35 * (-t / 1.2).exp(), f0);
+        let mut b = vec![0.0; idx(4.5)];
+        let mut crack = Biquad::new(Pass::Band, 900.0, 0.6);
+        noise(&mut b, rng, 0.0, 1.4, 0.0, 0.05, |x| crack.run(x));
+        thump(&mut b, 0.0, 90.0, 38.0, 0.25, 1.2, 0.6);
+        let mut roar = Biquad::new(Pass::Low, 110.0, 0.8);
+        let mut body = Biquad::new(Pass::Low, 420.0, 0.7);
+        noise(&mut b, rng, 0.05, 2.2, 0.35, 1.3, |x| roar.run(x));
+        noise(&mut b, rng, 0.1, 0.5, 0.25, 0.9, |x| body.run(x));
+        // Stones: dense at first, then fewer, smaller and higher as the pile settles.
+        for _ in 0..140 {
+            let settle = rng.f32().powf(1.8);
+            let t = 0.08 + settle * 3.6;
+            let mut stone = Biquad::new(Pass::Band, jitter(260.0 + 1400.0 * settle, 0.4), 1.4);
+            let amp = (0.25 + 0.5 * rng.f32()) * (1.0 - settle).powf(1.5);
+            let ring = 0.012 + 0.03 * rng.f32();
+            noise(&mut b, rng, t, amp, 0.002, ring, |x| stone.run(x));
         }
-        for k in 0..6 {
-            rustle(&mut b, rng, 0.3 + k as f32 * 0.25, 0.3);
-        }
-        drive(&mut b, 1.6);
+        let mut grit = Biquad::new(Pass::High, 2600.0, 0.6);
+        noise(&mut b, rng, 0.6, 0.12, 0.8, 1.4, |x| grit.run(x));
+        drive(&mut b, 1.3);
         out.push((Sfx::Collapse, finish(b, 0.9)));
     }
     for v in 0..8 {

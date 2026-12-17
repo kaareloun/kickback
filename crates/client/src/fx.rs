@@ -441,10 +441,14 @@ fn spawn_from_events(
             }
             Event::StrikeLanded { pos } => {
                 strike_blast(&mut fx, pos);
-                shake.trauma = 1.0;
-                shake.blast = Some(0.0);
+                // A barrage drops many shells. Only the close ones hit the view hard.
+                let near = me_pos.map_or(0.7, |p| (1.0 - p.distance(pos) / 1400.0).clamp(0.3, 1.0));
+                shake.trauma = shake.trauma.max(near);
+                if near > 0.5 {
+                    shake.blast = Some(0.0);
+                }
                 if let Some(p) = me_pos {
-                    shake.punch((p - pos).normalize_or(Vec2::Y) * 75.0);
+                    shake.punch((p - pos).normalize_or(Vec2::Y) * 75.0 * near);
                 }
             }
             Event::GrenadeBounced { pos, speed } => bounce(&mut fx, pos, speed),
@@ -1287,7 +1291,6 @@ fn draw(
     solid_mesh: Single<&Mesh2d, With<SolidMesh>>,
     scorch_mesh: Single<&Mesh2d, With<ScorchMesh>>,
     time: Res<Time>,
-    mut windup: Local<f32>,
     mut lights: MessageWriter<LightFlash>,
 ) {
     let alpha = fixed.overstep_fraction();
@@ -1444,16 +1447,6 @@ fn draw(
     smoke_clouds(&sim.0.smokes, now, &mut solid);
     blast_dome(&fx.blasts, &mut solid);
     strikes(&sim.0, me.0, cursor.0, now, &mut glow, &mut solid);
-    // Snapshots do not carry the throw charge, so online the client times the wind-up itself.
-    match sim.0.soldier(me.0).filter(|s| s.alive && s.holding.is_some() && s.input.fire) {
-        Some(s) => {
-            *windup = (*windup + time.delta_secs()).min(kickback_sim::grenades::WINDUP_SECONDS);
-            let mut s = s.clone();
-            s.grenade_charge = s.grenade_charge.max(*windup);
-            throw_arc(&kickback_sim::grenades::predict(&sim.0.map, &s), &mut solid);
-        }
-        None => *windup = 0.0,
-    }
     let mut scorch = Batch::default();
     contact_shadows(&sim.0.map, &mut scorch);
     for &(at, age) in &fx.prints {
@@ -1516,17 +1509,6 @@ fn contact_shadows(map: &Map, batch: &mut Batch) {
 }
 
 /// Dots along the path of the grenade in hand, fading out toward where it goes off.
-fn throw_arc(path: &[Vec2], solid: &mut Batch) {
-    let n = path.len().max(1) as f32;
-    for (i, &p) in path.iter().enumerate().step_by(3) {
-        let a = 0.85 - 0.55 * i as f32 / n;
-        solid.sprite(p, 7.0, Vec4::new(0.93, 0.92, 0.89, a));
-    }
-    if let Some(&end) = path.last() {
-        solid.sprite(end, 16.0, Vec4::new(0.81, 0.36, 0.24, 0.9));
-    }
-}
-
 /// Many soft blobs on fixed offsets, so the cloud is solid in the middle and hides soldiers behind it.
 fn smoke_clouds(smokes: &[kickback_sim::Smoke], now: f32, solid: &mut Batch) {
     for smoke in smokes {

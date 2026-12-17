@@ -16,6 +16,7 @@ const BOTTOM: f32 = -20000.0;
 const SKY: f32 = 0.0;
 const LAYER: f32 = 1.0;
 const FIRE: f32 = 2.0;
+const BATTLE: f32 = 3.0;
 /// The lowest the bottom of the view goes. Must match LOWEST_VIEW in camera.rs.
 const LOWEST_BOTTOM: f32 = 60.0;
 
@@ -34,7 +35,7 @@ impl Plugin for BackgroundPlugin {
 struct Backdrop {
     #[uniform(0)]
     color: LinearRgba,
-    /// Kind (sky, layer, fire), parallax, haze, fire seed or layer ground height.
+    /// Kind (sky, layer, fire, battle), parallax, haze, fire seed or layer ground height.
     #[uniform(0)]
     params: Vec4,
 }
@@ -45,7 +46,7 @@ impl Material2d for Backdrop {
     }
 
     fn alpha_mode(&self) -> AlphaMode2d {
-        if self.params.x == FIRE { AlphaMode2d::Blend } else { AlphaMode2d::Opaque }
+        if self.params.x >= FIRE { AlphaMode2d::Blend } else { AlphaMode2d::Opaque }
     }
 }
 
@@ -76,6 +77,13 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
         Mesh2d(meshes.add(Rectangle::new(40000.0, 40000.0))),
         MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(SKY, 0.0, 0.0, 0.0) })),
         Transform::from_xyz(0.0, 0.0, z::SKY),
+    ));
+    // The far battle, just in front of the ridge at parallax 0.12 so the fights sit on it.
+    commands.spawn((
+        Parallax(0.0),
+        Mesh2d(meshes.add(Rectangle::new(40000.0, 40000.0))),
+        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(BATTLE, 0.0, 0.0, 0.0) })),
+        Transform::from_xyz(0.0, 0.0, z::PARALLAX + 2.0 * 2.0 + 1.0),
     ));
 
     // Far to near. Each layer is darker and less hazy than the one behind it, so the ranges read as separate bands.

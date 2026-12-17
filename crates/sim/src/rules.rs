@@ -1,7 +1,7 @@
 use crate::{Bounds, DT, Event, Map, PlayerId, Team, Vec2, WeaponKind, WeaponState, World};
 
-const BOT_COUNT: usize = 5;
-const MIN_HUMANS_WITHOUT_BOTS: usize = 2;
+/// Bots fill the game up to this many soldiers, five a side. Each human who joins takes a bot's place.
+const MIN_SOLDIERS: usize = 10;
 const HEAL_PER_SECOND: f32 = 6.0;
 const HEAL_REACH: f32 = 45.0;
 const SUPPLY_HEAL_PER_SECOND: f32 = 20.0;
@@ -70,8 +70,6 @@ pub const REVIVE_REACH: f32 = 45.0;
 const REVIVE_HEALTH: f32 = crate::MAX_HEALTH * 0.5;
 /// A revived soldier takes back its own gun if it lies this close to the body.
 const OWN_GUN_REACH: f32 = 150.0;
-/// A falling building also crushes who stands in its doorways.
-const WALL_REACH: f32 = 25.0;
 
 /// Kill-spree points a soldier can hold. A kill or a capture adds one, death clears them.
 pub const MAX_SPREE: u32 = 10;
@@ -113,7 +111,7 @@ fn team_size(world: &World, team: Team) -> usize {
 
 fn fill_bots(world: &mut World) {
     let humans = world.soldiers.iter().filter(|s| !s.is_bot).count();
-    let wanted = if humans < MIN_HUMANS_WITHOUT_BOTS { BOT_COUNT } else { 0 };
+    let wanted = MIN_SOLDIERS.saturating_sub(humans);
     let mut bots = world.soldiers.len() - humans;
     while bots > wanted {
         let bigger = if team_size(world, Team::Red) >= team_size(world, Team::Blue) { Team::Red } else { Team::Blue };
@@ -233,18 +231,6 @@ fn capture(world: &mut World) {
 /// The ground under a point.
 pub(crate) fn resting_point(map: &Map, pos: Vec2) -> Vec2 {
     map.raycast(pos + Vec2::Y * 4.0, pos - Vec2::Y * 4000.0).map_or(pos, |h| h.point)
-}
-
-/// A building that fell in kills everyone inside it.
-pub(crate) fn crush(world: &mut World) {
-    for (min, max) in std::mem::take(&mut world.map.fallen) {
-        for i in 0..world.soldiers.len() {
-            let s = &world.soldiers[i];
-            if s.alive && s.pos.x > min.x - WALL_REACH && s.pos.x < max.x + WALL_REACH && s.pos.y > min.y - 5.0 && s.pos.y < max.y {
-                crate::combat::kill(world, i, None, None, None, Vec2::new(0.0, -300.0));
-            }
-        }
-    }
 }
 
 /// The nearest dead teammate `s` can revive.
@@ -481,7 +467,7 @@ fn spawn(world: &mut World, i: usize) {
         if kit.primary != WeaponKind::Pistol && !s.has_primary() {
             s.weapon = WeaponState::new(kit.primary);
         }
-        if kit.secondary != s.secondary.kind && s.secondary.kind.price() == 0 {
+        if kit.secondary != s.secondary.kind {
             s.secondary = WeaponState::new(kit.secondary);
         }
         for (have, want) in s.grenades.iter_mut().zip(kit.grenades) {
@@ -492,11 +478,10 @@ fn spawn(world: &mut World, i: usize) {
     world.events.push(Event::Spawned { id: s.id, pos: s.pos });
 }
 
-/// Bots pick a free primary at random. They throw no grenades.
+/// Bots pick a primary at random. They throw no grenades.
 fn bot_buys(s: &mut crate::Soldier, rng: &mut fastrand::Rng) {
     if !s.has_primary() {
-        let free: Vec<WeaponKind> = WeaponKind::PRIMARIES.into_iter().filter(|k| k.price() == 0).collect();
-        s.weapon = WeaponState::new(free[rng.usize(..free.len())]);
+        s.weapon = WeaponState::new(WeaponKind::PRIMARIES[rng.usize(..WeaponKind::PRIMARIES.len())]);
         s.using_secondary = false;
     }
 }
@@ -510,24 +495,24 @@ mod tests {
     }
 
     #[test]
-    fn one_human_gets_five_bots_and_even_teams() {
+    fn bots_fill_five_a_side_and_each_human_takes_a_bots_place() {
         let mut world = World::new(1);
         world.add_player("Kaarel", false);
         update(&mut world);
-        assert_eq!(bots(&world), 5);
-        assert_eq!(team_size(&world, Team::Red), 3);
-        assert_eq!(team_size(&world, Team::Blue), 3);
-    }
-
-    #[test]
-    fn two_humans_play_without_bots() {
-        let mut world = World::new(1);
-        world.add_player("h0", false);
-        update(&mut world);
-        world.add_player("h1", false);
-        update(&mut world);
+        assert_eq!(bots(&world), 9);
+        assert_eq!((team_size(&world, Team::Red), team_size(&world, Team::Blue)), (5, 5));
+        for n in 0..3 {
+            world.add_player(&format!("h{n}"), false);
+            update(&mut world);
+        }
+        assert_eq!(bots(&world), 6);
+        assert_eq!((team_size(&world, Team::Red), team_size(&world, Team::Blue)), (5, 5));
+        for n in 3..10 {
+            world.add_player(&format!("h{n}"), false);
+            update(&mut world);
+        }
         assert_eq!(bots(&world), 0);
-        assert_eq!(team_size(&world, Team::Red), 1);
+        assert_eq!(world.soldiers.len(), 11);
     }
 
     /// A 1 v 1 after the freeze: A is Red on the left, D is Blue on the right.
@@ -540,10 +525,9 @@ mod tests {
         spawn(&mut world, i);
         assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Ak, "the dropped gun comes back");
         crate::combat::kill(&mut world, i, None, None, None, Vec2::ZERO);
-        assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Shotgun), Ok(()));
-        assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Minigun), Err(crate::shop::BuyError::NotBuyTime), "rewards only alive");
+        assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Minigun), Ok(()));
         spawn(&mut world, i);
-        assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Shotgun);
+        assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Minigun);
     }
 
     fn duel() -> (World, crate::PlayerId, crate::PlayerId) {
@@ -688,22 +672,6 @@ mod tests {
         assert_eq!(world.attackers, Team::Blue);
         assert!(world.soldier(a).unwrap().pos.x > middle, "Red starts on the right now");
         assert!(world.soldier(d).unwrap().pos.x < middle);
-    }
-
-    #[test]
-    fn a_falling_building_crushes_who_is_inside() {
-        let mut world = World::new(3);
-        let id = world.add_player("inside", false);
-        let b = world.map.buildings[0];
-        let s = world.soldier_mut(id).unwrap();
-        s.alive = true;
-        s.pos = b.backdrop.0 + Vec2::new(40.0, 1.0);
-        let feet: Vec<Vec2> = world.map.platforms.iter().filter(|p| p.building == Some(0) && p.points[0].y == b.footing).map(|p| (p.points[0] + p.points[2]) * 0.5).collect();
-        for pos in feet {
-            world.map.hit(&[crate::map::TerrainHit { pos, radius: 12.0, power: 1000.0 }]);
-        }
-        crush(&mut world);
-        assert!(!world.soldier(id).unwrap().alive);
     }
 
     #[test]

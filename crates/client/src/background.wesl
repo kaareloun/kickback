@@ -2,7 +2,7 @@ import bevy_sprite_render::mesh2d::{vertex_output::VertexOutput, view_bindings::
 
 struct Backdrop {
     color: vec4<f32>,
-    // kind (0 sky, 1 layer, 2 fire), parallax, haze, seed or ground y
+    // kind (0 sky, 1 layer, 2 fire, 3 battle), parallax, haze, seed or ground y
     params: vec4<f32>,
 }
 
@@ -186,11 +186,130 @@ fn fire(uv: vec2<f32>) -> vec4<f32> {
     return vec4((smoke_col * smoke + light) / max(a, 0.001), a);
 }
 
+// Distance from `p` to the segment from `a` to `b`.
+fn segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let h = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-4), 0.0, 1.0);
+    return length(p - a - ab * h);
+}
+
+// Must match the parallax of the ridge the far fights sit on in background.rs.
+const BATTLE_PARALLAX: f32 = 0.12;
+const FIGHT_EVERY: f32 = 1400.0;
+
+// A war going on far away: tracers traded across a ridge, hits that leave smoke, and now and then a plane
+// high up with flak bursting round it. Light adds up, smoke and planes cover.
+fn battle(rel: vec2<f32>, cam: vec2<f32>) -> vec4<f32> {
+    let t = globals.time;
+    let x = rel.x + BATTLE_PARALLAX * cam.x;
+    let y = local_y(rel.y, cam.y, BATTLE_PARALLAX);
+    var light = vec3(0.0);
+    var dark = 0.0;
+
+    if y < 420.0 {
+        let cell = floor(x / FIGHT_EVERY);
+        for (var k = -1; k <= 1; k++) {
+            let c = cell + f32(k);
+            let a = vec2(c * FIGHT_EVERY + 200.0 + 300.0 * hash(vec2(c, 1.0)), 262.0 + 40.0 * hash(vec2(c, 2.0)));
+            let b = vec2(a.x + 350.0 + 300.0 * hash(vec2(c, 3.0)), 262.0 + 40.0 * hash(vec2(c, 4.0)));
+            if abs(x - (a.x + b.x) * 0.5) > 700.0 {
+                continue;
+            }
+            // Fire comes in bursts of a few seconds, then a lull.
+            let burst = floor(t / 3.0 + hash(vec2(c, 5.0)));
+            if hash(vec2(c, burst)) > 0.35 {
+                for (var n = 0; n < 8; n++) {
+                    let nf = f32(n);
+                    let run = t * 0.9 + hash(vec2(c, nf + 10.0));
+                    let s = fract(run);
+                    if hash(vec2(c * 7.0 + nf, floor(run))) < 0.4 {
+                        continue;
+                    }
+                    // Odd rounds go the other way.
+                    let src = select(a, b, n % 2 == 1);
+                    let dst = select(b, a, n % 2 == 1);
+                    let arc = vec2(0.0, sin(s * 3.14159) * (10.0 + 20.0 * hash(vec2(c, nf + 20.0))));
+                    let head = mix(src, dst, s) + arc;
+                    let tail = mix(src, dst, max(s - 0.03, 0.0)) + vec2(0.0, sin(max(s - 0.03, 0.0) * 3.14159) * arc.y / max(sin(s * 3.14159), 0.01));
+                    let d = segment(vec2(x, y), tail, head);
+                    light += vec3(1.0, 0.5, 0.18) * (exp(-d * d * 1.5) * 1.6 + exp(-d / 3.0) * 0.12);
+                    // The muzzle flashes as the round leaves.
+                    let m = length(vec2(x, y) - src);
+                    light += vec3(1.0, 0.7, 0.35) * exp(-m / 4.0) * smoothstep(0.04, 0.0, s) * 1.5;
+                }
+            }
+            // A heavier hit now and then: a flash, then smoke that climbs and spreads.
+            let slot = floor(t / 4.5 + hash(vec2(c, 6.0)));
+            for (var j = 0; j < 2; j++) {
+                let sl = slot - f32(j);
+                if hash(vec2(c, sl + 30.0)) < 0.5 {
+                    continue;
+                }
+                let age = t - (sl - hash(vec2(c, 6.0))) * 4.5;
+                let at = mix(a, b, hash(vec2(c, sl + 40.0)));
+                let o = vec2(x, y) - at;
+                light += vec3(1.0, 0.55, 0.2) * exp(-length(o * vec2(0.6, 1.0)) / 12.0) * exp(-age * 6.0) * 3.0;
+                let up = o.y - age * 9.0;
+                let r = 6.0 + age * 4.0;
+                let puff = exp(-dot(vec2(o.x - up * 0.25, up), vec2(o.x - up * 0.25, up)) / (r * r)) * exp(-age / 3.0);
+                dark = max(dark, puff * (0.5 + 0.5 * noise(vec2(x, y - t * 9.0) / 7.0)) * 0.7);
+            }
+        }
+    }
+
+    // A plane crosses every half minute or so, high and small. Some trail smoke and sink.
+    let lane = floor(t / 32.0);
+    if hash(vec2(lane, 50.0)) > 0.3 {
+        let age = t - lane * 32.0;
+        let dir = select(-1.0, 1.0, hash(vec2(lane, 51.0)) > 0.5);
+        let hit = hash(vec2(lane, 52.0)) > 0.6;
+        let half_width = 1.0 / view.clip_from_view[0][0];
+        let px = dir * (age * 110.0 - half_width - 300.0);
+        let py = 400.0 + 120.0 * hash(vec2(lane, 53.0)) - select(0.0, age * age * 0.12, hit);
+        let local = vec2((rel.x - px) * dir, local_y(rel.y, cam.y, SKY_PARALLAX) - py);
+        if abs(local.y) < 40.0 && local.x > -1200.0 && local.x < 40.0 {
+            let body = length(local * vec2(1.0 / 15.0, 1.0 / 2.6));
+            let fin = step(-14.0, local.x) * step(local.x, -8.0) * step(0.0, local.y) * step(local.y, (local.x + 14.0) * 1.2);
+            let wing = length((local - vec2(1.0, -1.0)) * vec2(1.0 / 7.0, 1.0 / 1.2));
+            dark = max(dark, max(max(smoothstep(1.1, 0.9, body), fin), smoothstep(1.1, 0.9, wing)) * 0.95);
+            if hit && local.x < -10.0 {
+                let back = -local.x;
+                let w = 2.0 + back * 0.02;
+                let trail = exp(-local.y * local.y / (w * w)) * exp(-back / 500.0) * (0.4 + 0.6 * noise(vec2(rel.x / 9.0, t)));
+                dark = max(dark, trail * 0.6);
+                light += vec3(1.0, 0.45, 0.1) * exp(-length(local + vec2(4.0, 0.0)) / 2.5) * (0.6 + 0.4 * noise(vec2(t * 20.0, 0.0)));
+            }
+        }
+        // Flak bursts round its path: a pop of light, then a small dark puff that hangs.
+        for (var f = 0; f < 5; f++) {
+            let ff = f32(f);
+            let born = floor(age / 0.7) * 0.7 - ff * 0.7;
+            let fa = age - born;
+            if born < 0.0 || hash(vec2(lane * 13.0 + born, 60.0)) < 0.45 {
+                continue;
+            }
+            let bx = dir * (born * 110.0 - half_width - 300.0) + dir * (60.0 + 80.0 * hash(vec2(born, lane + 61.0))) * (hash(vec2(born, lane + 62.0)) - 0.3);
+            let by = 400.0 + 120.0 * hash(vec2(lane, 53.0)) + 60.0 * (hash(vec2(born, lane + 63.0)) - 0.5);
+            let o = vec2(rel.x - bx, local_y(rel.y, cam.y, SKY_PARALLAX) - by);
+            light += vec3(1.0, 0.75, 0.4) * exp(-length(o) / 3.0) * exp(-fa * 14.0) * 2.0;
+            let r = 3.0 + fa * 3.0;
+            dark = max(dark, exp(-dot(o, o) / (r * r)) * exp(-fa / 2.5) * 0.8);
+        }
+    }
+
+    let a = clamp(dark + max(light.r, max(light.g, light.b)), 0.0, 1.0);
+    let smoke = vec3(0.025, 0.02, 0.022);
+    return vec4((smoke * dark + light) / max(a, 0.001), a);
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let cam = view.world_position.xy;
     let rel = in.world_position.xy - cam;
     let kind = material.params.x;
+    if kind > 2.5 {
+        return battle(rel, cam);
+    }
     if kind > 1.5 {
         return fire(in.uv);
     }

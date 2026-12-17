@@ -253,7 +253,7 @@ fn wheel_zoom(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn follow(
+pub(crate) fn follow(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     action: Option<Res<FollowAction>>,

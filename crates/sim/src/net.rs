@@ -28,7 +28,7 @@ const RECOIL_SCALE: f32 = 256.0;
 const TIME_SCALE: f32 = 60.0;
 
 /// Goes up whenever the wire format changes. The server turns away clients with another one.
-pub const PROTOCOL: u16 = 13;
+pub const PROTOCOL: u16 = 14;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {

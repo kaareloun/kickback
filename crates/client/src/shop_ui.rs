@@ -7,7 +7,7 @@ use bevy::{
 use kickback_sim::{
     Event, GRENADE_LIMIT, GrenadeKind, PlayerId, Soldier, Team, WeaponKind, World,
     net::ClientMsg,
-    rules::MAX_SPREE,
+    rules::{MAX_SPREE, STRIKE_COST},
     shop::{self, Cosmetic, Loadout, Slot},
     weapons::WeaponStats,
 };
@@ -236,20 +236,23 @@ fn apply(world: &mut World, me: PlayerId, action: Action, online: bool, to_serve
     act(world, me, action);
 }
 
-/// The free weapons of one slot, in key order.
-fn free(kinds: &[WeaponKind]) -> Vec<WeaponKind> {
-    kinds.iter().copied().filter(|k| k.price() == 0).collect()
-}
+/// Keys that pick the primaries in order, and their labels.
+const PICK_KEYS: [(KeyCode, &str); 11] = [
+    (KeyCode::Digit1, "1"),
+    (KeyCode::Digit2, "2"),
+    (KeyCode::Digit3, "3"),
+    (KeyCode::Digit4, "4"),
+    (KeyCode::Digit5, "5"),
+    (KeyCode::Digit6, "6"),
+    (KeyCode::Digit7, "7"),
+    (KeyCode::Digit8, "8"),
+    (KeyCode::Digit9, "9"),
+    (KeyCode::Digit0, "0"),
+    (KeyCode::Minus, "-"),
+];
 
-/// Weapons that cost spree points, cheapest first.
-fn rewards() -> Vec<WeaponKind> {
-    let mut all: Vec<WeaponKind> = WeaponKind::PRIMARIES.iter().chain(&WeaponKind::SECONDARIES).copied().filter(|k| k.price() > 0).collect();
-    all.sort_by_key(|k| k.price());
-    all
-}
-
-/// Left and right arrows switch tabs. On the weapons tab 1 to 9 pick a primary, Shift with a number a sidearm or grenade,
-/// Ctrl with a number a spree reward.
+/// Left and right arrows switch tabs. On the weapons tab 1 to 0 and minus pick a primary, Shift with a number a sidearm
+/// or grenade.
 fn keys_pick(
     keys: Res<ButtonInput<KeyCode>>,
     open: Res<ShopOpen>,
@@ -270,28 +273,15 @@ fn keys_pick(
     if *tab != Tab::Weapons {
         return;
     }
-    const DIGITS: [KeyCode; 9] = [
-        KeyCode::Digit1,
-        KeyCode::Digit2,
-        KeyCode::Digit3,
-        KeyCode::Digit4,
-        KeyCode::Digit5,
-        KeyCode::Digit6,
-        KeyCode::Digit7,
-        KeyCode::Digit8,
-        KeyCode::Digit9,
-    ];
-    let Some(n) = DIGITS.iter().position(|&k| keys.just_pressed(k)) else { return };
+    let Some(n) = PICK_KEYS.iter().position(|&(k, _)| keys.just_pressed(k)) else { return };
     let action = if keys.pressed(KeyCode::ShiftLeft) {
-        let sidearms = free(&WeaponKind::SECONDARIES);
+        let sidearms = WeaponKind::SECONDARIES;
         match sidearms.get(n) {
             Some(&kind) => Some(Action::BuyWeapon(kind)),
             None => GrenadeKind::ALL.get(n - sidearms.len()).map(|&kind| Action::BuyGrenade(kind)),
         }
-    } else if keys.pressed(KeyCode::ControlLeft) {
-        rewards().get(n).map(|&kind| Action::BuyWeapon(kind))
     } else {
-        free(&WeaponKind::PRIMARIES).get(n).map(|&kind| Action::BuyWeapon(kind))
+        WeaponKind::PRIMARIES.get(n).map(|&kind| Action::BuyWeapon(kind))
     };
     if let Some(action) = action {
         apply(&mut sim.0, me.0, action, online.is_some(), &mut to_server);
@@ -313,8 +303,7 @@ struct Shown {
     loadout: Loadout,
     spree: u32,
     team: Team,
-    can_buy: bool,
-    /// Free gear can also be picked while dead, for the next spawn.
+    /// Gear can also be picked while dead, for the next spawn.
     can_pick: bool,
     primary: Option<WeaponKind>,
     secondary: WeaponKind,
@@ -328,7 +317,6 @@ impl Shown {
             loadout: s.loadout.clone(),
             spree: s.spree,
             team: s.team,
-            can_buy,
             can_pick: can_buy || !s.alive,
             // A dead soldier sees the gear of the next spawn.
             primary: if s.alive { s.has_primary().then_some(s.weapon.kind) } else { (s.kit.primary != WeaponKind::Pistol).then_some(s.kit.primary) },
@@ -419,15 +407,15 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
     let owned = |kind: WeaponKind| shown.primary == Some(kind) || shown.secondary == kind;
     p.spawn(Node { column_gap: px(28), ..default() }).with_children(|p| {
         p.spawn(column()).with_children(|p| {
-            section_head(p, "PRIMARY", "FREE   1 TO 9", accent, true);
-            for (n, kind) in free(&WeaponKind::PRIMARIES).into_iter().enumerate() {
+            section_head(p, "PRIMARY", "FREE   1 TO 0, MINUS", accent, true);
+            for (&kind, (_, key)) in WeaponKind::PRIMARIES.iter().zip(PICK_KEYS) {
                 let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
-                weapon_row(p, kind, (n + 1).to_string(), owned(kind), pick, "FREE".into(), accent, top);
+                weapon_row(p, kind, key.to_string(), owned(kind), pick, "FREE".into(), accent, top);
             }
         });
         p.spawn(column()).with_children(|p| {
             section_head(p, "SIDEARM", "FREE   SHIFT 1 TO 9", accent, true);
-            let sidearms = free(&WeaponKind::SECONDARIES);
+            let sidearms = WeaponKind::SECONDARIES;
             for (n, &kind) in sidearms.iter().enumerate() {
                 let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
                 weapon_row(p, kind, format!("S{}", n + 1), owned(kind), pick, "FREE".into(), accent, top);
@@ -438,12 +426,16 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
                 grenade_row(p, kind, format!("S{}", sidearms.len() + i + 1), count, pick);
             }
             p.spawn(Node { height: px(22), ..default() });
-            section_head(p, "SPREE REWARDS", "CTRL 1 TO 9", GOLD, false);
-            for (n, kind) in rewards().into_iter().enumerate() {
-                let cost = kind.price();
-                let pick = (shown.can_buy && !owned(kind) && cost <= shown.spree).then_some(Action::BuyWeapon(kind));
-                weapon_row(p, kind, format!("C{}", n + 1), owned(kind), pick, format!("{cost} PTS"), GOLD, top);
-            }
+            section_head(p, "SPREE REWARD", "KILLS AND CAPTURES EARN POINTS", GOLD, false);
+            let ready = shown.spree >= STRIKE_COST;
+            shop_row(p, false, None, GOLD).with_children(|p| {
+                p.spawn((Node { width: px(28), ..default() }, children![keycap("T", if ready { GOLD } else { DIM })]));
+                p.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, row_gap: px(2), ..default() }).with_children(|p| {
+                    p.spawn((text("ARTILLERY BARRAGE", 17.0, if ready { INK } else { DIM }), TextLayout::no_wrap()));
+                    p.spawn(caps("SHELLS RAIN ON THE AREA UNDER YOUR CURSOR", 10.0, DIM));
+                });
+                p.spawn((Node { width: px(64), ..default() }, caps(format!("{STRIKE_COST} PTS"), 11.0, GOLD.with_alpha(if ready { 1.0 } else { 0.4 }))));
+            });
         });
     });
 }

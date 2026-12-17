@@ -7,7 +7,7 @@ use bevy::{
 use std::collections::HashMap;
 
 use kickback_sim::{
-    Event, GrenadeKind, HitZone, MAX_HEALTH, PlayerId, Team,
+    Event, GrenadeKind, HitZone, MAX_HEALTH, PlayerId, Team, WeaponKind,
     rules::{self, CAPTURE_SCORE, KILL_SCORE, MAX_SPREE, STRIKE_COST},
 };
 
@@ -742,6 +742,8 @@ fn weapon(
         format!("{name_caps}   OVERHEATED")
     } else if held.ammo == 0 && held.spare == 0 {
         format!("{name_caps}   REARM AT A FOB")
+    } else if held.kind == WeaponKind::Rocket && !s.crouching {
+        format!("{name_caps}   CROUCH AND HOLD FIRE")
     } else {
         name_caps
     };
@@ -906,6 +908,7 @@ fn crosshair(
     mut windup: Single<&mut Node, (With<WindupBar>, Without<Crosshair>, Without<HitMark>)>,
     mut marks: Query<(&HitMark, &mut Node, &mut BackgroundColor, &mut Outline), (Without<Crosshair>, Without<CrossLine>, Without<WindupBar>)>,
     mut gap: Local<f32>,
+    mut law: Local<f32>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
     #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
 ) {
@@ -945,7 +948,11 @@ fn crosshair(
     if !s.grounded {
         spread *= 3.0;
     }
-    windup.width = px(40.0 * s.grenade_charge / kickback_sim::grenades::WINDUP_SECONDS);
+    // Online the server times the LAW, so the bar times the held trigger here.
+    let held = s.held();
+    let aiming = held.kind == WeaponKind::Rocket && s.holding.is_none() && s.input.fire && s.crouching && held.ammo > 0 && held.reload_left <= 0.0;
+    *law = if aiming { (*law + time.delta_secs()).min(kickback_sim::weapons::LAW_AIM) } else { 0.0 };
+    windup.width = px(40.0 * (s.grenade_charge / kickback_sim::grenades::WINDUP_SECONDS).max(*law / kickback_sim::weapons::LAW_AIM));
     let target = (4.0 + spread * 500.0 + s.recoil * 40.0).min(60.0);
     *gap += (target - *gap) * (1.0 - (-20.0 * time.delta_secs()).exp());
     for (line, mut node) in &mut lines {

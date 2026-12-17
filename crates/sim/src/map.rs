@@ -15,7 +15,7 @@ const SURFACE: f32 = 300.0;
 /// Blasts dig the ground no lower than this, so a soldier can always climb out of a crater.
 const DIG_FLOOR: f32 = SURFACE - 110.0;
 /// A blast digs the ground over this share of its crater radius, and half as deep as wide.
-const EARTH_GIVE: f32 = 0.7;
+const EARTH_GIVE: f32 = 1.1;
 /// Largest side of a building block.
 const BLOCK: f32 = 40.0;
 /// Base building: inner wall x, slab and wall thickness, door height.
@@ -26,8 +26,6 @@ const DOOR: f32 = 100.0;
 /// Floor between a window and the hole in the floor.
 const LEDGE: f32 = 40.0;
 const STOREY: f32 = 250.0;
-/// A building falls in when less than this share of its blocks still stands.
-const COLLAPSE_SHARE: f32 = 0.6;
 
 /// A wall edge. `normal` points out of the solid side.
 #[derive(Clone, Copy, Debug)]
@@ -50,7 +48,7 @@ pub enum Material {
 
 impl Material {
     /// Damage a piece takes before it breaks.
-    fn hp(self) -> f32 {
+    pub fn hp(self) -> f32 {
         match self {
             Material::Metal => 320.0,
             Material::Brick => 120.0,
@@ -93,7 +91,8 @@ impl Platform {
         self.points = vec![lo, Vec2::new(hi.x, lo.y)];
         for k in (0..=4).rev() {
             let x = lo.x + (hi.x - lo.x) * k as f32 / 4.0;
-            self.points.push(Vec2::new(x, lo.y + h * (0.2 + 0.35 * next())));
+            // Most of the block stays, so a wall of broken blocks reads as cracked masonry with slits, not chips in the air.
+            self.points.push(Vec2::new(x, lo.y + h * (0.6 + 0.25 * next())));
         }
         self.hp = self.material.hp() * 0.5;
         self.broken = true;
@@ -155,8 +154,6 @@ pub struct Map {
     pub base_floors: Vec<f32>,
     pub buildings: Vec<Building>,
     pub stairs: Vec<Stair>,
-    /// Buildings that fell in since the world last looked: (min, max) of the room inside. The world crushes who is in it.
-    pub fallen: Vec<(Vec2, Vec2)>,
     /// Every hit on the terrain so far, in order. Clients replay them on the generated map.
     pub hits: Vec<TerrainHit>,
     /// Goes up whenever the solid shapes change, so the client knows to redraw them.
@@ -185,11 +182,6 @@ impl Stair {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Building {
-    /// Blocks when it was built.
-    pub blocks: u16,
-    /// Bottom of the lowest wall blocks, over the doors.
-    pub footing: f32,
-    pub middle: f32,
     /// Its interior wall in `Map::backdrops`.
     pub backdrop: (Vec2, Vec2),
 }
@@ -223,9 +215,7 @@ impl Half {
     }
 
     fn finish_building(&mut self, backdrop: (Vec2, Vec2)) {
-        let blocks: Vec<(Vec2, Vec2)> = self.platforms.iter().filter(|p| p.building == self.building).map(Platform::bounds).collect();
-        let (lo, hi) = blocks.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)));
-        self.buildings.push(Building { blocks: blocks.len() as u16, footing: lo.y, middle: (lo.x + hi.x) * 0.5, backdrop });
+        self.buildings.push(Building { backdrop });
         self.backdrops.push(backdrop);
         self.building = None;
     }
@@ -348,12 +338,11 @@ impl Map {
             base_floors: floors,
             buildings: Vec::new(),
             stairs: Vec::new(),
-            fallen: Vec::new(),
             hits: Vec::new(),
             revision: 0,
             grid: Vec::new(),
         };
-        let right = half.buildings.iter().map(|b| Building { middle: WIDTH - b.middle, backdrop: flip_box(b.backdrop), ..*b });
+        let right = half.buildings.iter().map(|b| Building { backdrop: flip_box(b.backdrop), ..*b });
         map.buildings = half.buildings.iter().copied().chain(right).collect();
         let mirrored = half.stairs.iter().map(|st| Stair { foot: flip(st.foot), top: flip(st.top), building: st.building.map(|b| b + half.buildings.len() as u16) });
         map.stairs = half.stairs.iter().copied().chain(mirrored).collect();
@@ -387,7 +376,6 @@ impl Map {
             base_floors: vec![height],
             buildings: Vec::new(),
             stairs: Vec::new(),
-            fallen: Vec::new(),
             hits: Vec::new(),
             revision: 0,
             grid: Vec::new(),
@@ -414,12 +402,12 @@ impl Map {
         let (radius, power) = ((hit.radius * 8.0).round() / 8.0, hit.power.round());
         self.hits.push(TerrainHit { pos: center, radius, power });
         let mut changed = false;
-        // Bullets only chip: they break a block down to a stub at most. A blast digs a shallow bowl
-        // with a ragged floor, knocks blocks out and can bring a building down.
+        // Bullets and blasts break a house block down to a stub at most. A blast also digs a shallow bowl
+        // with a ragged floor and takes loose pieces away.
         let blast = radius > 10.0;
         // A crater already dug down to the floor gets wider instead, so every blast on open ground leaves a mark.
         let mut wider = 1.0;
-        while blast && !changed && wider < 2.0 {
+        while blast && !changed && wider < 3.0 {
             let r = radius * EARTH_GIVE * wider;
             for (i, h) in self.ground.iter_mut().enumerate() {
                 let x = i as f32 * self.ground_step;
@@ -428,7 +416,11 @@ impl Map {
                     continue;
                 }
                 let round = (1.0 - u * u).sqrt();
-                let bottom = center.y - r * 0.5 * round * (0.7 + 0.6 * jag(x, center));
+                // Bumps a few columns wide, not spikes from one column to the next, so water in the crater has no
+                // teeth sticking out of it.
+                let (k, f) = ((x / 60.0).floor(), (x / 60.0).fract());
+                let bump = jag(k, center) + (jag(k + 1.0, center) - jag(k, center)) * f * f * (3.0 - 2.0 * f);
+                let bottom = center.y - r * 0.5 * round * (0.85 + 0.3 * bump);
                 if *h > bottom && *h < center.y + r * round {
                     let y = bottom.max(DIG_FLOOR).min(*h);
                     changed |= y != *h;
@@ -445,11 +437,13 @@ impl Map {
             if reach(p.bounds()) {
                 p.hp -= power;
                 damaged = true;
-                // A hit that just breaks a whole piece leaves its lower part standing. A big blast takes all of it.
-                if p.hp <= 0.0 && !p.broken && (!blast || p.hp > -p.material.hp()) {
+                // A hit that just breaks a whole piece leaves its lower part standing. A big blast takes all of a
+                // loose piece. A house block only ever breaks down to its stub, so houses get damaged but stand.
+                let house = p.building.is_some();
+                if p.hp <= 0.0 && !p.broken && (house || !blast || p.hp > -p.material.hp()) {
                     p.break_off();
                     broke = true;
-                } else if !blast {
+                } else if house || !blast {
                     p.hp = p.hp.max(1.0);
                 }
             }
@@ -460,9 +454,8 @@ impl Map {
         }
         self.platforms.retain(|p| p.hp > 0.0);
         // A bullet that breaks the crate under another one drops the top one too.
-        // A blast also finishes a building whose footings bullets already shot out.
         if blast || broke || before.0 != self.platforms.len() {
-            self.collapse(center, radius, blast);
+            self.drop_loose(center, radius);
         }
         if blast && power >= COVER_POWER {
             for &(min, max) in self.covers.iter().filter(|&&c| reach(c)) {
@@ -478,79 +471,31 @@ impl Map {
         changed
     }
 
-    /// After a blast, a building falls in when too few of its blocks still stand or both its walls lost their footing.
-    /// Else only what the blast broke comes down, with the pieces near it that now touch nothing.
-    /// What falls lies as rubble on the ground below it.
-    fn collapse(&mut self, center: Vec2, radius: f32, blast: bool) {
-        if !blast {
-            self.drop_loose(&[], center, radius);
-            return;
-        }
-        // Only buildings the blast reaches. Chips from bullets do not count until then.
-        let reached: Vec<u16> = (0..self.buildings.len() as u16)
-            .filter(|&b| {
-                let (min, max) = self.buildings[b as usize].backdrop;
-                center.clamp(min - Vec2::splat(BLOCK), max + Vec2::splat(BLOCK)).distance(center) <= radius
-            })
-            .collect();
-        let fallen: Vec<u16> = reached
-            .iter()
-            .copied()
-            .filter(|&b| {
-                let Building { blocks, footing, middle, .. } = self.buildings[b as usize];
-                let standing = || self.platforms.iter().filter(move |p| p.building == Some(b) && !p.broken);
-                let footed = |left: bool| standing().any(|p| p.bounds().0.y == footing && (p.bounds().0.x < middle) == left);
-                (standing().count() as f32) < blocks as f32 * COLLAPSE_SHARE || (!footed(true) && !footed(false))
-            })
-            .collect();
-        // A fallen building leaves the stub of its back wall.
-        for &b in &fallen {
-            let (min, max) = self.buildings[b as usize].backdrop;
-            for d in self.backdrops.iter_mut().filter(|d| d.0 == min) {
-                d.1.y = min.y + 50.0;
-                self.fallen.push((min, max));
-            }
-            for spot in self.heal_spots.iter_mut().filter(|p| p.x > min.x && p.x < max.x && p.y > min.y && p.y < max.y) {
-                spot.y = min.y;
-            }
-        }
-        self.stairs.retain(|st| !st.building.is_some_and(|b| fallen.contains(&b)));
-        self.drop_loose(&fallen, center, radius);
-        // A house that lost its top: the inner wall and the stairs end where the walls now end.
-        for b in reached.into_iter().filter(|b| !fallen.contains(b)) {
-            let min = self.buildings[b as usize].backdrop.0;
-            let top = self.platforms.iter().filter(|p| p.building == Some(b)).map(|p| p.bounds().1.y).fold(min.y, f32::max);
-            for d in self.backdrops.iter_mut().filter(|d| d.0 == min) {
-                d.1.y = d.1.y.min(top);
-            }
-            self.stairs.retain(|st| st.building != Some(b) || st.top.y <= top + 2.0);
-        }
-    }
-
-    /// The stairs nearest to feet at `pos`, and the step on them nearest to the feet.
-    pub fn stair_near(&self, pos: Vec2) -> Option<(Stair, Vec2)> {
+    /// The stairs nearest to feet at `pos`, and the step on them nearest to the feet. With `way` above 0 stairs
+    /// whose step is above the feet come first, below 0 stairs whose step is below them. On a landing between two
+    /// flights this picks the one the soldier wants to go on.
+    pub fn stair_near(&self, pos: Vec2, way: f32) -> Option<(Stair, Vec2)> {
+        let behind = |step: Vec2| (way > 0.0 && step.y < pos.y - 1.0) || (way < 0.0 && step.y > pos.y + 1.0);
         self.stairs
             .iter()
             .map(|st| {
                 let x = pos.x.clamp(st.foot.x.min(st.top.x), st.foot.x.max(st.top.x));
                 (*st, Vec2::new(x, st.height_at(x).unwrap()))
             })
-            .min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos)))
+            .min_by(|a, b| (behind(a.1), a.1.distance(pos)).partial_cmp(&(behind(b.1), b.1.distance(pos))).unwrap())
     }
 
-    /// Takes out the pieces of fallen buildings and the breakable pieces near the hit that touch nothing, as rubble.
+    /// Takes out the breakable pieces near the hit that touch nothing, as rubble. House blocks stay: a wall with a
+    /// broken block in it still holds what is above the hole.
     /// Only pieces near the hit can have lost their support, and checking all of them on every bullet costs too much.
-    fn drop_loose(&mut self, fallen: &[u16], center: Vec2, radius: f32) {
+    fn drop_loose(&mut self, center: Vec2, radius: f32) {
         let bounds: Vec<(Vec2, Vec2)> = self.platforms.iter().map(Platform::bounds).collect();
         let touches = |(a0, a1): (Vec2, Vec2), (b0, b1): (Vec2, Vec2)| a0.x <= b1.x + 0.5 && b0.x <= a1.x + 0.5 && a0.y <= b1.y + 0.5 && b0.y <= a1.y + 0.5;
         let loose: Vec<bool> = (0..bounds.len())
             .map(|i| {
                 let p = &self.platforms[i];
-                if !p.hp.is_finite() {
+                if !p.hp.is_finite() || p.building.is_some() {
                     return false;
-                }
-                if p.building.is_some_and(|b| fallen.contains(&b)) {
-                    return true;
                 }
                 let (lo, hi) = bounds[i];
                 if center.clamp(lo, hi).distance(center) > radius + 2.0 * BLOCK {
@@ -585,6 +530,14 @@ impl Map {
         for (a, b) in edges().filter(|&(a, b)| !all.contains(&key(b, a))) {
             // Counter-clockwise polygon: the outside is on the right of each edge.
             segs.push(Segment { a, b, normal: -(b - a).perp().normalize() });
+        }
+        // Cover crates are solid boxes: they stop bullets and soldiers, who vault or jump over them.
+        for &(min, max) in &self.covers {
+            let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
+            for k in 0..4 {
+                let (a, b) = (corners[k], corners[(k + 1) % 4]);
+                segs.push(Segment { a, b, normal: -(b - a).perp().normalize() });
+            }
         }
         self.grid = vec![Vec::new(); (self.width / CELL).ceil() as usize];
         for (i, s) in segs.iter().enumerate() {
@@ -913,7 +866,7 @@ mod tests {
         map.build_segments();
         let shot = TerrainHit { pos: Vec2::new(1020.0, 20.0), radius: 4.0, power: 120.0 };
         map.hit(&[shot]);
-        assert!(map.platforms[0].broken && map.platforms[0].bounds().1.y < 25.0);
+        assert!(map.platforms[0].broken && map.platforms[0].bounds().1.y < 36.0);
         assert!(map.rubble.is_empty());
         map.hit(&[TerrainHit { pos: Vec2::new(1020.0, 10.0), ..shot }]);
         assert!(map.platforms[0].broken, "bullets never take the last of a block");
@@ -1031,20 +984,23 @@ mod tests {
     }
 
     #[test]
-    fn bullets_chip_a_building_and_a_blast_then_brings_it_down() {
+    fn grenades_at_the_door_walls_and_a_shell_on_top_leave_the_house_standing() {
         let mut map = Map::generate(3);
-        let Building { footing, .. } = map.buildings[0];
-        let blocks = |m: &Map| m.platforms.iter().filter(|p| p.building == Some(0)).count();
+        let tall = (0..map.buildings.len()).max_by(|&a, &b| map.buildings[a].backdrop.1.y.total_cmp(&map.buildings[b].backdrop.1.y)).unwrap() as u16;
+        let blocks = |m: &Map| m.platforms.iter().filter(|p| p.building == Some(tall)).count();
         let total = blocks(&map);
-        let feet: Vec<Vec2> = map.platforms.iter().filter(|p| p.building == Some(0) && p.bounds().0.y == footing).map(|p| (p.bounds().0 + p.bounds().1) * 0.5).collect();
-        assert_eq!(feet.len(), 2);
-        for _ in 0..50 {
-            map.hit(&[TerrainHit { pos: feet[0], radius: 4.0, power: 40.0 }, TerrainHit { pos: feet[1], radius: 4.0, power: 40.0 }]);
+        let (min, max) = map.buildings[tall as usize].backdrop;
+        // The lowest wall blocks, over the doors.
+        let low = map.platforms.iter().filter(|p| p.building == Some(tall)).map(|p| p.bounds().0.y).filter(|&y| y > min.y + 10.0).fold(f32::MAX, f32::min);
+        let feet: Vec<Vec2> = map.platforms.iter().filter(|p| p.building == Some(tall) && p.bounds().0.y == low).map(|p| (p.bounds().0 + p.bounds().1) * 0.5).collect();
+        for _ in 0..3 {
+            for &pos in &feet {
+                map.hit(&[TerrainHit { pos, radius: 54.0, power: 200.0 }]);
+            }
         }
-        // The footings hang over the doors: their broken stubs touch nothing and drop.
-        assert_eq!(blocks(&map), total - feet.len(), "bullets never bring a building down");
-        map.hit(&[TerrainHit { pos: feet[0], radius: 12.0, power: 1000.0 }]);
-        assert_eq!(blocks(&map), 0, "a blast at the shot-out footings does");
-        assert!(map.rubble.len() >= total);
+        map.hit(&[TerrainHit { pos: Vec2::new((min.x + max.x) * 0.5, max.y), radius: 150.0, power: 3000.0 }]);
+        assert_eq!(blocks(&map), total, "blocks break down to stubs but stay");
+        assert_eq!(map.stairs.len(), Map::generate(3).stairs.len(), "the stairs still lead up");
+        assert!(map.backdrops.iter().any(|d| d.0 == min && d.1.y > min.y + 150.0), "the ground floor stands");
     }
 }

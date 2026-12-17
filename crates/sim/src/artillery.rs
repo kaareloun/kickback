@@ -8,10 +8,17 @@ pub const STRIKE_EVERY: f32 = 600.0;
 pub const FIRST_STRIKE: f32 = 60.0;
 /// Seconds from the call to the hit. The marker and the whistle give soldiers time to run.
 pub const FALL_SECONDS: f32 = 4.0;
-pub const RADIUS: f32 = 1000.0;
-const DAMAGE: f32 = 900.0;
-const CRATER: f32 = 240.0;
-const POWER: f32 = 5000.0;
+/// A strike is a barrage: this many shells over this many units each side of the call, one after another.
+pub(crate) const SHELLS: usize = 8;
+const SPREAD: f32 = 320.0;
+const SHELL_GAP: f32 = 0.35;
+/// One shell kills within about half this and hurts out to all of it.
+pub const RADIUS: f32 = 300.0;
+const DAMAGE: f32 = 300.0;
+const CRATER: f32 = 150.0;
+const POWER: f32 = 3000.0;
+/// Share of the damage that gets through a roof or wall between the shell and a soldier.
+const SHELTER: f32 = 0.35;
 
 /// A player who watches the fight and calls in artillery.
 #[derive(Clone, Debug)]
@@ -57,11 +64,15 @@ pub fn call(world: &mut World, id: PlayerId, x: f32) -> bool {
         };
         s.spree -= crate::rules::STRIKE_COST;
     }
-    let x = x.clamp(0.0, world.map.width);
-    let ground = Vec2::new(x, world.map.ground_height(x));
-    let pos = world.map.raycast(ground + Vec2::Y * 10000.0, ground - Vec2::Y * 10.0).map_or(ground, |h| h.point);
-    world.strikes.push(Strike { pos, left: FALL_SECONDS });
-    world.events.push(Event::StrikeCalled { pos });
+    let center = x.clamp(0.0, world.map.width);
+    for k in 0..SHELLS {
+        let x = (center + (world.rng.f32() * 2.0 - 1.0) * SPREAD).clamp(0.0, world.map.width);
+        let ground = Vec2::new(x, world.map.ground_height(x));
+        let pos = world.map.raycast(ground + Vec2::Y * 10000.0, ground - Vec2::Y * 10.0).map_or(ground, |h| h.point);
+        world.strikes.push(Strike { pos, left: FALL_SECONDS + k as f32 * SHELL_GAP * (0.6 + 0.8 * world.rng.f32()) });
+    }
+    let ground = Vec2::new(center, world.map.ground_height(center));
+    world.events.push(Event::StrikeCalled { pos: ground });
     true
 }
 
@@ -79,23 +90,25 @@ pub fn step(world: &mut World) {
     }
 }
 
-/// Hurts both teams, through walls. Nobody gets the kills.
+/// Hurts both teams. A roof or wall in between takes most of it. Nobody gets the kills.
 fn land(world: &mut World, pos: Vec2) {
     world.events.push(Event::StrikeLanded { pos });
     world.events.push(Event::Explosion { owner: 0, pos });
     for i in 0..world.soldiers.len() {
-        let s = &mut world.soldiers[i];
+        let s = &world.soldiers[i];
         let center = s.pos + Vec2::new(0.0, s.height() * 0.5);
         let near = 1.0 - center.distance(pos) / RADIUS;
         if !s.alive || near <= 0.0 {
             continue;
         }
-        s.health -= DAMAGE * near;
+        let shelter = if world.map.line_of_sight(pos, center) { 1.0 } else { SHELTER };
+        let s = &mut world.soldiers[i];
+        s.health -= DAMAGE * near * shelter;
         if s.health <= 0.0 {
             crate::combat::kill(world, i, None, None, None, ((center - pos).normalize_or(Vec2::Y) + Vec2::Y * 0.5) * 1700.0 * near);
         }
     }
-    // It breaks what is near the hit: a shell on a roof takes the top floors, not the whole house.
+    // It breaks what is near the hit: a shell on a roof takes the top floor, not the whole house.
     world.map.hit(&[TerrainHit { pos, radius: CRATER, power: POWER }]);
 }
 
@@ -104,7 +117,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_spectator_calls_one_strike_per_wait_and_it_kills_both_teams_near_it() {
+    fn a_spectator_calls_one_barrage_per_wait_and_it_kills_both_teams_near_it() {
         let mut w = World::new(7);
         let (a, b) = (w.add_player("a", false), w.add_player("b", false));
         let eye = w.add_spectator("eye");
@@ -118,8 +131,9 @@ mod tests {
             (s.alive, s.health, s.pos) = (true, crate::MAX_HEALTH, pos);
         }
         assert!(call(&mut w, eye, x));
+        assert_eq!(w.strikes.len(), SHELLS);
         assert!(!call(&mut w, eye, x), "one strike per wait");
-        for _ in 0..(FALL_SECONDS / DT) as usize + 2 {
+        for _ in 0..((FALL_SECONDS + SHELLS as f32 * SHELL_GAP * 1.4) / DT) as usize + 2 {
             w.step();
         }
         assert!(w.strikes.is_empty());
@@ -128,14 +142,25 @@ mod tests {
     }
 
     #[test]
-    fn a_strike_on_the_roof_of_the_tallest_house_takes_the_top_and_leaves_the_ground_floor() {
+    fn a_shell_on_a_roof_hurts_who_shelters_under_it_but_kills_who_stands_in_the_open() {
         let mut w = World::new(7);
         let tall = (0..w.map.buildings.len()).max_by(|&a, &b| w.map.buildings[a].backdrop.1.y.total_cmp(&w.map.buildings[b].backdrop.1.y)).unwrap();
         let (min, max) = w.map.buildings[tall].backdrop;
-        let roof = w.map.platforms.iter().filter(|p| p.building == Some(tall as u16)).map(|p| p.bounds()).max_by(|a, b| a.1.y.total_cmp(&b.1.y)).unwrap();
-        land(&mut w, Vec2::new((roof.0.x + roof.1.x) * 0.5, roof.1.y));
-        let blocks: Vec<_> = w.map.platforms.iter().filter(|p| p.building == Some(tall as u16)).map(|p| p.bounds()).collect();
-        assert!(blocks.iter().all(|b| b.1.y < max.y - 100.0), "the roof is gone");
-        assert!(blocks.iter().any(|b| b.0.y < min.y + 150.0), "the ground floor stands");
+        let mid = (min.x + max.x) * 0.5;
+        let roof = w.map.platforms.iter().filter(|p| p.building == Some(tall as u16)).map(|p| p.bounds()).filter(|b| b.1.y > max.y);
+        let roof = roof.min_by(|a, b| ((a.0.x + a.1.x) * 0.5 - mid).abs().total_cmp(&((b.0.x + b.1.x) * 0.5 - mid).abs())).unwrap();
+        let roof = Vec2::new((roof.0.x + roof.1.x) * 0.5, roof.1.y);
+        let (inside, outside) = (w.add_player("in", false), w.add_player("out", false));
+        for (id, dy) in [(inside, -100.0), (outside, 100.0)] {
+            let s = w.soldier_mut(id).unwrap();
+            s.alive = true;
+            s.health = crate::MAX_HEALTH;
+            s.pos = roof + Vec2::new(0.0, dy - s.height() * 0.5);
+        }
+        land(&mut w, roof);
+        let s = w.soldier(inside).unwrap();
+        assert!(s.alive && s.health < crate::MAX_HEALTH, "under the roof: {}", s.health);
+        assert!(!w.soldier(outside).unwrap().alive);
+        assert!(w.map.platforms.iter().any(|p| p.broken && p.building == Some(tall as u16)), "the roof is broken");
     }
 }

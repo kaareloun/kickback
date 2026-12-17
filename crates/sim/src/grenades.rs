@@ -1,6 +1,6 @@
 use glam::Vec2;
 
-use crate::{DT, Event, Grenade, GrenadeKind, HitZone, Map, Smoke, Soldier, World, map::{RayHit, TerrainHit}};
+use crate::{DT, Event, Grenade, GrenadeKind, HitZone, Smoke, Soldier, World, map::{RayHit, TerrainHit}};
 
 const FUSE_SECONDS: f32 = 2.5;
 const FLASH_FUSE_SECONDS: f32 = 1.6;
@@ -30,7 +30,7 @@ const KNOCKBACK: f32 = 700.0;
 /// The hole a blast leaves, as a share of its damage radius.
 const CRATER_SHARE: f32 = 0.3;
 /// Enough to break any crate or building block in reach.
-const BLAST_POWER: f32 = 1000.0;
+const BLAST_POWER: f32 = 200.0;
 
 /// Throws, grenade flight and explosions.
 pub fn step(world: &mut World) {
@@ -129,26 +129,6 @@ fn fuse(kind: GrenadeKind) -> f32 {
 fn launch_vel(s: &Soldier) -> Vec2 {
     let speed = MIN_THROW_SPEED + (MAX_THROW_SPEED - MIN_THROW_SPEED) * s.grenade_charge / WINDUP_SECONDS;
     (s.input.aim - s.shoulder()).normalize_or_zero() * speed + s.vel * INHERITED_VEL
-}
-
-/// Where the grenade in hand would fly if `s` let go now: one point per tick until its fuse runs out.
-pub fn predict(map: &Map, s: &Soldier) -> Vec<Vec2> {
-    let Some(kind) = s.holding else { return Vec::new() };
-    let (mut pos, mut vel) = (s.shoulder(), launch_vel(s));
-    let ticks = (fuse(kind) / DT) as usize;
-    let mut path = Vec::with_capacity(ticks);
-    for _ in 0..ticks {
-        vel.y -= GRAVITY * DT;
-        let to = pos + vel * DT;
-        match map.raycast(pos, to) {
-            Some(hit) => {
-                bounce(&mut pos, &mut vel, &hit);
-            }
-            None => pos = to,
-        }
-        path.push(pos);
-    }
-    path
 }
 
 /// Bounces off the terrain. Returns the speed into the surface when the hit is hard enough to hear.
@@ -291,27 +271,6 @@ mod tests {
             speeds.push(w.grenades[0].vel.length());
         }
         assert!(speeds[1] > speeds[0] * 2.0, "{speeds:?}");
-    }
-
-    #[test]
-    fn the_predicted_path_ends_where_the_grenade_lands() {
-        let mut w = World::new(3);
-        let a = w.add_player("a", false);
-        place(&mut w, a, 1000.0);
-        let y = w.map.ground_height(1000.0);
-        let s = w.soldier_mut(a).unwrap();
-        s.pos.y = y;
-        s.grenades = [1, 0, 0];
-        s.holding = Some(GrenadeKind::Frag);
-        s.grenade_charge = 0.6;
-        s.input.aim = s.shoulder() + Vec2::new(300.0, 200.0);
-        s.prev_input.fire = true;
-        let path = predict(&w.map, w.soldier(a).unwrap());
-        throw(&mut w);
-        for _ in 0..path.len() {
-            fly(&mut w);
-        }
-        assert!(w.grenades[0].pos.distance(*path.last().unwrap()) < 0.01);
     }
 
     #[test]

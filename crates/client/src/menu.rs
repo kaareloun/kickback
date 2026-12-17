@@ -7,7 +7,6 @@ use bevy::{
     ui::RelativeCursorPosition,
     prelude::*,
     text::LetterSpacing,
-    transform::TransformSystems,
     window::{CursorOptions, PrimaryWindow},
 };
 
@@ -40,7 +39,8 @@ impl Plugin for MenuPlugin {
             .add_systems(Update, (reopen, type_name, show).chain())
             .add_systems(Update, (hover, blink, graphics_options, slide_in, show_zoom.run_if(resource_changed::<ViewWidth>)))
             .add_systems(Update, (fetch_board, show_board.run_if(resource_changed::<Board>)).chain())
-            .add_systems(PostUpdate, pan_camera.before(TransformSystems::Propagate).run_if(menu_open))
+            // Right after the camera follows, so the background layers see this frame's view.
+            .add_systems(Update, pan_camera.after(crate::camera::follow).run_if(menu_open))
             .add_observer(on_click);
     }
 }

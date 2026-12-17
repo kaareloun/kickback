@@ -116,7 +116,8 @@ fn update_fx(
             Event::Explosion { pos, .. } => fx.heat.push((*pos, 0.0, HEAT_RADIUS)),
             Event::StrikeLanded { pos } => {
                 fx.heat.push((*pos, 0.0, HEAT_RADIUS * 4.0));
-                fx.whiteout = 1.0;
+                let near = sim.0.soldier(me.0).filter(|s| s.alive).map_or(0.7, |s| (1.0 - s.pos.distance(*pos) / 1400.0).clamp(0.2, 1.0));
+                fx.whiteout = fx.whiteout.max(near);
             }
             _ => {}
         }

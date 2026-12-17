@@ -324,7 +324,7 @@ fn roam(me: &Soldier, map: &Map, b: &mut Brain, objective: Vec2, input: &mut Inp
     }
     // On the stairs: walk up while the goal is higher, else back down.
     if me.on_stairs {
-        if let Some((st, _)) = map.stair_near(me.pos) {
+        if let Some((st, _)) = map.stair_near(me.pos, 0.0) {
             let up_x = (st.top.x - st.foot.x).signum() as i8;
             input.move_x = if goal.y > st.top.y - 60.0 { up_x } else { -up_x };
         }
