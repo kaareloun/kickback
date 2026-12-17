@@ -24,6 +24,13 @@ const SHAKE_ANGLE: f32 = 0.035;
 const SWITCH_SECS: f32 = 1.5;
 /// How much wider the view gets at the height of an artillery strike.
 const BLAST_PULL: f32 = 0.9;
+/// Seconds the camera stays on your killer before it moves to a teammate.
+const KILL_CAM: f32 = 3.0;
+/// How much wider the view gets in the break after a round.
+const ROUND_PULL: f32 = 0.45;
+/// Game speed right after the round-deciding moment. It eases back to full over `SLOW_SECONDS`.
+const SLOW_SPEED: f32 = 0.25;
+const SLOW_SECONDS: f32 = 2.2;
 const SCREEN_LAYER: usize = 1;
 
 #[derive(Component)]
@@ -70,7 +77,8 @@ pub struct Shake {
 
 impl Shake {
     pub fn punch(&mut self, shove: Vec2) {
-        self.punch = shove;
+        // Adds to what is left of the last shove, so small kicks do not cut off a blast.
+        self.punch = self.punch * (-self.punch_age * 7.0).exp() + shove;
         self.punch_age = 0.0;
     }
 }
@@ -115,7 +123,8 @@ impl Plugin for CameraPlugin {
             .add_systems(Startup, spawn_camera)
             .add_systems(PreUpdate, (fit_render_size, update_cursor_world).chain())
             .add_systems(PreUpdate, toggle_bloom.run_if(resource_changed::<Graphics>))
-            .add_systems(Update, (wheel_zoom, pick_fighter.run_if(resource_exists::<FollowAction>), follow).chain());
+            .add_systems(Update, (wheel_zoom, pick_fighter.run_if(resource_exists::<FollowAction>), follow).chain())
+            .add_systems(Update, slow_motion);
     }
 }
 
@@ -257,10 +266,24 @@ fn follow(
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     mut camera: Single<&mut Transform, With<MainCamera>>,
     mut projection: Single<&mut Projection, With<MainCamera>>,
-    mut focus: Local<Option<Vec2>>,
-    mut look: Local<Vec2>,
+    mut events: MessageReader<SimEvent>,
+    mut aim: Local<(Option<Vec2>, Vec2)>,
     mut width: Local<Option<f32>>,
+    mut drama: Local<(Option<(PlayerId, f32)>, f32)>,
 ) {
+    let (focus, look) = &mut *aim;
+    let (killer, round_pull) = &mut *drama;
+    for SimEvent(event) in events.read() {
+        if let Event::Killed { victim, killer: Some(by), .. } = *event
+            && victim == me.0
+            && by != me.0
+        {
+            *killer = Some((by, 0.0));
+        }
+    }
+    *killer = killer.map(|(id, t)| (id, t + time.delta_secs())).filter(|&(id, t)| {
+        t < KILL_CAM && sim.0.soldier(me.0).is_some_and(|s| !s.alive) && sim.0.soldier(id).is_some_and(|s| s.alive)
+    });
     let width = width.get_or_insert(view.0);
     width.smooth_nudge(&view.0, 10.0, time.delta_secs());
     let width = *width;
@@ -276,8 +299,12 @@ fn follow(
 
     let id = action.and_then(|a| a.target).unwrap_or(me.0);
     // The dead watch a living teammate until the next round.
+    // The dead first see who got them, then a living teammate.
     let watched = sim.0.soldier(id).and_then(|me| {
-        Some(me).filter(|s| s.alive).or_else(|| sim.0.soldiers.iter().find(|s| s.alive && s.team == me.team))
+        Some(me)
+            .filter(|s| s.alive)
+            .or_else(|| killer.and_then(|(k, _)| sim.0.soldier(k)))
+            .or_else(|| sim.0.soldiers.iter().find(|s| s.alive && s.team == me.team))
     });
     let aspect = window.as_ref().map_or(16.0 / 9.0, |w| w.width() / w.height());
     let spectating = sim.0.spectator(me.0).and(free.0);
@@ -302,7 +329,10 @@ fn follow(
     if let Some(t) = shake.blast {
         shake.trauma = shake.trauma.max(0.75 * (1.0 - t / 3.5));
     }
-    let scale = 1.0 + BLAST_PULL * pull;
+    round_pull.smooth_nudge(&if sim.0.round_over_in > 0.0 { 1.0 } else { 0.0 }, 1.5, time.delta_secs());
+    // The kill cam leans in on the killer.
+    let kill_cam = if killer.is_some() { -0.15 } else { 0.0 };
+    let scale = 1.0 + BLAST_PULL * pull + ROUND_PULL * *round_pull + kill_cam;
     if let Projection::Orthographic(o) = &mut **projection {
         o.scale = scale;
         o.scaling_mode = ScalingMode::FixedHorizontal { viewport_width: width };
@@ -319,6 +349,20 @@ fn follow(
     camera.translation.x = center.x + offset.x;
     camera.translation.y = center.y + offset.y;
     camera.rotation = Quat::from_rotation_z(noise(t, 13.1) * SHAKE_ANGLE * amount);
+}
+
+/// The moment a round is decided plays in slow motion, then the game eases back to full speed.
+fn slow_motion(real: Res<Time<Real>>, mut virt: ResMut<Time<Virtual>>, mut events: MessageReader<SimEvent>, mut since: Local<Option<f32>>) {
+    if events.read().any(|SimEvent(e)| matches!(e, Event::RoundOver { .. })) {
+        *since = Some(0.0);
+    }
+    let Some(t) = since.as_mut() else { return };
+    *t += real.delta_secs();
+    let k = (*t / SLOW_SECONDS).clamp(0.0, 1.0);
+    virt.set_relative_speed(SLOW_SPEED + (1.0 - SLOW_SPEED) * k * k);
+    if k >= 1.0 {
+        *since = None;
+    }
 }
 
 /// Smooth noise in -1..1 from sines: a slow sway under a fast rattle.

@@ -132,7 +132,7 @@ pub struct SoldierState {
     pub flashed: f32,
     pub recoil: f32,
     /// Only set for the soldier of the player who gets this snapshot.
-    pub money: Option<u32>,
+    pub spree: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,7 +222,7 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 holding: s.holding,
                 flashed: s.flashed,
                 recoil: s.recoil,
-                money: (s.id == you).then_some(s.money),
+                spree: (s.id == you).then_some(s.spree),
             })
             .collect(),
         bullets: world.bullets.iter().map(|b| BulletState { id: b.id, kind: b.kind, pos: b.pos, vel: b.vel }).collect(),
@@ -308,8 +308,8 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.holding = st.holding;
         s.flashed = st.flashed;
         s.recoil = st.recoil;
-        if let Some(money) = st.money {
-            s.money = money;
+        if let Some(spree) = st.spree {
+            s.spree = spree;
         }
         soldiers.push(s);
     }
@@ -581,7 +581,7 @@ const JET: u8 = 1 << 3;
 const BOT: u8 = 1 << 4;
 const BLUE: u8 = 1 << 5;
 const FACING_LEFT: u8 = 1 << 6;
-const HAS_MONEY: u8 = 1 << 7;
+const HAS_SPREE: u8 = 1 << 7;
 
 const PRONE: u8 = 1;
 const SECONDARY: u8 = 1 << 1;
@@ -634,7 +634,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
             | if s.is_bot { BOT } else { 0 }
             | if s.team == Team::Blue { BLUE } else { 0 }
             | if s.facing < 0.0 { FACING_LEFT } else { 0 }
-            | if s.money.is_some() { HAS_MONEY } else { 0 };
+            | if s.spree.is_some() { HAS_SPREE } else { 0 };
         w.u8(flags);
         let (roll, flip, reload, secondary_reload) =
             (ticks(s.roll_left), ticks(s.flip_left), ticks(s.reload_left), ticks(s.secondary_reload_left));
@@ -671,7 +671,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         if s.heat > 0.0 {
             w.u8((s.heat * 255.0).round().clamp(1.0, 255.0) as u8);
         }
-        if let Some(m) = s.money {
+        if let Some(m) = s.spree {
             w.var(m);
         }
         if !s.alive {
@@ -815,7 +815,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             secondary_reload_left: r.secs_if(more & SECONDARY_RELOADING)?,
             heat: if more & HOT != 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
             overheated: more & OVERHEATED != 0,
-            money: if flags & HAS_MONEY != 0 { Some(r.var()?) } else { None },
+            spree: if flags & HAS_SPREE != 0 { Some(r.var()?) } else { None },
             revive: if flags & ALIVE == 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
             respawn_in: if flags & ALIVE == 0 { r.secs()? } else { 0.0 },
         });
@@ -1315,7 +1315,7 @@ mod tests {
         for (a, b) in snap.soldiers.iter().zip(&back.soldiers) {
             assert_eq!((a.id, a.team, a.alive, a.weapon, a.ammo), (b.id, b.team, b.alive, b.weapon, b.ammo));
             assert!(a.pos.distance(b.pos) < 0.1);
-            assert_eq!(b.money.is_some(), a.id == 5);
+            assert_eq!(b.spree.is_some(), a.id == 5);
         }
 
         let events = vec![
@@ -1418,7 +1418,7 @@ mod tests {
             assert!(s.pos.distance(c.pos) < 0.1, "{} vs {}", s.pos, c.pos);
             assert!((s.health - c.health).abs() <= 0.5);
         }
-        assert_eq!(client.soldier(you).unwrap().money, server.soldier(you).unwrap().money);
+        assert_eq!(client.soldier(you).unwrap().spree, server.soldier(you).unwrap().spree);
         let ids = |w: &World| w.bullets.iter().map(|b| b.id).collect::<Vec<_>>();
         assert_eq!(ids(&client), ids(&server));
         let drop = &client.drops[0];

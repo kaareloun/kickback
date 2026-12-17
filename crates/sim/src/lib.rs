@@ -121,14 +121,6 @@ impl GrenadeKind {
             GrenadeKind::Smoke => "Smoke grenade",
         }
     }
-
-    pub fn price(self) -> u32 {
-        match self {
-            GrenadeKind::Frag => 300,
-            GrenadeKind::Flash => 200,
-            GrenadeKind::Smoke => 300,
-        }
-    }
 }
 
 /// A cloud from a smoke grenade. Nobody sees through it.
@@ -196,7 +188,8 @@ pub struct Soldier {
     pub bleed: f32,
     /// 0..1, how far a teammate got reviving this dead soldier.
     pub revive: f32,
-    pub money: u32,
+    /// Kill-spree points, spent on reward weapons and artillery. See `rules::MAX_SPREE`.
+    pub spree: u32,
     pub loadout: shop::Loadout,
     pub kills: u32,
     pub deaths: u32,
@@ -351,8 +344,6 @@ pub struct World {
     pub score: [u32; 2],
     /// The team that starts on the left. The teams swap sides at the half.
     pub attackers: Team,
-    /// Rounds lost in a row per team. Each one adds to the loss money.
-    pub loss_streak: [u32; 2],
     /// Seconds left of the round start, when nobody can move or shoot.
     pub freeze_left: f32,
     /// Seconds left in the round. Then the team with more ground wins.
@@ -390,7 +381,6 @@ impl World {
             bounds,
             score: [0, 0],
             attackers: Team::Red,
-            loss_streak: [0, 0],
             freeze_left: rules::FREEZE_SECONDS,
             round_left: rules::ROUND_SECONDS,
             territory: [0.0; rules::FOBS],
@@ -453,7 +443,7 @@ impl World {
             under_water: 0.0,
             bleed: 0.0,
             revive: 0.0,
-            money: rules::START_MONEY,
+            spree: 0,
             loadout,
             kills: 0,
             deaths: 0,

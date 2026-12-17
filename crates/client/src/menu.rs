@@ -20,7 +20,8 @@ use crate::{
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
 const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
 const FAINT: Color = Color::srgba(0.93, 0.92, 0.88, 0.16);
-const RUST: Color = Color::srgb(0.78, 0.34, 0.24);
+const RUST: Color = Color::srgb(0.84, 0.38, 0.27);
+const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
 const MAX_NAME: usize = 16;
 const COLUMN: f32 = 460.0;
 
@@ -36,7 +37,7 @@ impl Plugin for MenuPlugin {
             .add_systems(PostStartup, setup)
             .add_systems(PreUpdate, swallow_input.after(InputSystems).run_if(menu_open))
             .add_systems(Update, (reopen, type_name, show).chain())
-            .add_systems(Update, (hover, blink, show_zoom.run_if(resource_changed::<ViewWidth>)))
+            .add_systems(Update, (hover, blink, graphics_options, slide_in, show_zoom.run_if(resource_changed::<ViewWidth>)))
             .add_systems(PostUpdate, pan_camera.before(TransformSystems::Propagate).run_if(menu_open))
             .add_observer(on_click);
     }
@@ -78,12 +79,20 @@ struct MenuButton {
     spectate: bool,
 }
 
-/// Click to step through the graphics levels.
+/// Background of a menu button at rest and under the mouse.
 #[derive(Component)]
-struct GraphicsButton;
+struct Look {
+    idle: Color,
+    hot: Color,
+}
 
+/// One segment of the graphics setting.
 #[derive(Component)]
-struct GraphicsText;
+struct GraphicsOption(Graphics);
+
+/// The left column, which slides in when the menu opens.
+#[derive(Component)]
+struct MenuColumn;
 
 /// Drag along it to set the view width.
 #[derive(Component)]
@@ -91,6 +100,10 @@ struct ZoomBar;
 
 #[derive(Component)]
 struct ZoomFill;
+
+/// The filled part of the zoom track, left of the handle.
+#[derive(Component)]
+struct ZoomTrail;
 
 #[derive(Component)]
 struct ZoomText;
@@ -109,14 +122,14 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                 height: percent(100),
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::Center,
-                padding: UiRect::new(px(128), px(0), px(0), px(40)),
+                padding: UiRect::new(px(120), px(0), px(0), px(24)),
                 ..default()
             },
             BackgroundGradient(vec![
                 LinearGradient::to_right(vec![
-                    ColorStop::percent(shade(0.94), 0),
-                    ColorStop::percent(shade(0.72), 38),
-                    ColorStop::percent(shade(0.12), 100),
+                    ColorStop::percent(shade(0.95), 0),
+                    ColorStop::percent(shade(0.78), 36),
+                    ColorStop::percent(shade(0.1), 100),
                 ])
                 .into(),
                 // Letterbox bands dim the HUD at the top and bottom edges.
@@ -133,146 +146,174 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
             UiTargetCamera(*camera),
         ))
         .with_children(|p| {
-            wordmark(p);
-            p.spawn(Node { width: px(COLUMN), column_gap: px(14), align_items: AlignItems::Center, margin: UiRect::top(px(10)), ..default() })
-                .with_children(|p| {
-                    p.spawn((Node { width: px(56), height: px(3), ..default() }, BackgroundColor(RUST)));
+            p.spawn((MenuColumn, Node { flex_direction: FlexDirection::Column, ..default() }, UiTransform::default())).with_children(|p| {
+                wordmark(p);
+                p.spawn(Node { width: px(COLUMN), column_gap: px(14), align_items: AlignItems::Center, margin: UiRect::top(px(6)), ..default() }).with_children(|p| {
+                    p.spawn((Node { width: px(56), height: px(4), ..default() }, BackgroundColor(RUST)));
+                    p.spawn(caps("TEAM SIDE SHOOTER", 12.0, INK));
                     p.spawn((Node { flex_grow: 1.0, height: px(1), ..default() }, BackgroundColor(FAINT)));
                 });
-            p.spawn((
-                Node { margin: UiRect::top(px(16)), ..default() },
-                caps("One server. Everyone on it. Hold the line.", 14.0, DIM),
-            ));
+                p.spawn((Node { margin: UiRect::top(px(14)), ..default() }, caps("ONE SERVER. EVERYONE ON IT. HOLD THE LINE.", 13.0, DIM)));
 
-            p.spawn(Node { margin: UiRect::top(px(72)), ..default() }).with_child(caps("CALLSIGN", 11.0, DIM));
-            p.spawn((
-                Node {
-                    width: px(COLUMN),
-                    align_items: AlignItems::Center,
-                    column_gap: px(3),
-                    padding: UiRect::new(px(0), px(0), px(8), px(10)),
-                    border: UiRect::bottom(px(1)),
-                    ..default()
-                },
-                BorderColor::all(FAINT),
-            ))
-            .with_children(|p| {
-                let (value, color) = name_label(&name.0);
-                p.spawn((NameText, text(value, 30.0, color), LetterSpacing::Px(2.0)));
-                p.spawn((Caret, Node { width: px(2), height: px(30), ..default() }, BackgroundColor(RUST)));
-            });
-
-            p.spawn(Node { flex_direction: FlexDirection::Column, margin: UiRect::top(px(24)), ..default() })
+                p.spawn(Node { margin: UiRect::new(px(0), px(0), px(56), px(8)), ..default() }).with_child(caps("CALLSIGN", 11.0, DIM));
+                p.spawn((
+                    Node {
+                        width: px(COLUMN),
+                        align_items: AlignItems::Center,
+                        column_gap: px(3),
+                        padding: UiRect::new(px(16), px(16), px(10), px(10)),
+                        border: UiRect::bottom(px(2)),
+                        ..default()
+                    },
+                    BackgroundColor(PANEL),
+                    BorderColor::all(RUST),
+                ))
                 .with_children(|p| {
+                    let (value, color) = name_label(&name.0);
+                    p.spawn((NameText, text(value, 28.0, color), LetterSpacing::Px(1.5)));
+                    p.spawn((Caret, Node { width: px(2), height: px(28), ..default() }, BackgroundColor(RUST)));
+                });
+
+                p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(6), margin: UiRect::top(px(22)), ..default() }).with_children(|p| {
                     button(p, "PLAY", "ENTER", false);
                     button(p, "SPECTATE", "CALL ARTILLERY", true);
-                    p.spawn((
-                        GraphicsButton,
-                        Hovered::default(),
-                        Node {
-                            width: px(COLUMN),
-                            align_items: AlignItems::Center,
-                            column_gap: px(20),
-                            padding: UiRect::new(px(16), px(16), px(13), px(13)),
-                            border: UiRect::new(px(2), px(0), px(0), px(1)),
-                            ..default()
-                        },
-                        BorderColor { left: Color::NONE, bottom: FAINT, ..BorderColor::all(Color::NONE) },
-                        BackgroundColor(Color::NONE),
-                    ))
-                    .with_children(|p| {
-                        p.spawn((Node { flex_grow: 1.0, ..default() }, caps("GRAPHICS", 13.0, DIM)));
-                        p.spawn((GraphicsText, caps(graphics.label(), 13.0, INK)));
-                    });
-                    p.spawn((
-                        Node {
-                            width: px(COLUMN),
-                            align_items: AlignItems::Center,
-                            column_gap: px(20),
-                            padding: UiRect::new(px(16), px(16), px(13), px(13)),
-                            border: UiRect::bottom(px(1)),
-                            ..default()
-                        },
-                        BorderColor::all(FAINT),
-                    ))
-                    .with_children(|p| {
-                        p.spawn((Node { flex_grow: 1.0, ..default() }, caps("ZOOM", 13.0, DIM)));
-                        p.spawn((ZoomBar, RelativeCursorPosition::default(), Node { width: px(170), height: px(20), align_items: AlignItems::Center, ..default() }))
-                            .with_child((Node { width: percent(100), height: px(3), ..default() }, BackgroundColor(FAINT)))
-                            .with_children(|p| {
-                                p.spawn((ZoomFill, Node { position_type: PositionType::Absolute, left: percent((view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN) * 100.0), width: px(3), height: px(14), ..default() }, BackgroundColor(RUST)));
-                            })
-                            .observe(|_: On<PointerPress>, mut commands: Commands| commands.run_system_cached(set_zoom))
-                            .observe(|_: On<PointerDrag>, mut commands: Commands| commands.run_system_cached(set_zoom))
-                            .observe(|_: On<PointerRelease>, view: Res<ViewWidth>| view.save());
-                        p.spawn((ZoomText, Node { width: px(44), justify_content: JustifyContent::End, ..default() }, caps(format!("{:.0}", view.0), 13.0, INK)));
+                });
+
+                section(p, "SETTINGS");
+                p.spawn(setting_row()).with_children(|p| {
+                    p.spawn((Node { flex_grow: 1.0, ..default() }, caps("GRAPHICS", 12.0, DIM)));
+                    p.spawn((Node { column_gap: px(2), ..default() }, BackgroundColor(PANEL))).with_children(|p| {
+                        let mut level = Graphics::Low;
+                        for _ in 0..4 {
+                            let on = level == *graphics;
+                            p.spawn((
+                                GraphicsOption(level),
+                                Hovered::default(),
+                                Node { width: px(70), justify_content: JustifyContent::Center, padding: UiRect::vertical(px(7)), ..default() },
+                                BackgroundColor(if on { RUST } else { Color::NONE }),
+                            ))
+                            .with_child(caps(level.label().to_uppercase(), 11.0, if on { INK } else { DIM }));
+                            level = level.next();
+                        }
                     });
                 });
-            p.spawn((NoticeText, Node { margin: UiRect::top(px(16)), ..default() }, caps("", 11.0, RUST)));
-
-            p.spawn(Node {
-                width: px(COLUMN),
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(22),
-                row_gap: px(10),
-                margin: UiRect::top(px(20)),
-                ..default()
-            })
-            .with_children(|p| {
-                let controls = [
-                    ("A D", "MOVE"),
-                    ("W", "JUMP"),
-                    ("RMB", "JETPACK"),
-                    ("S", "CROUCH"),
-                    ("X", "PRONE"),
-                    ("1 TO 5", "GUNS AND GRENADES"),
-                    ("Q", "LAST GUN"),
-                    ("E", "REVIVE AND TAKE GUN"),
-                    ("1 TO 5 DOWN", "PICK RESPAWN FOB"),
-                    ("R", "RELOAD"),
-                    ("RUN + S", "ROLL"),
-                    ("BACK + W", "BACKFLIP"),
-                    ("B", "BUY"),
-                    ("TAB", "SCORES"),
-                    ("M", "MUSIC"),
-                ];
-                for (key, action) in controls {
-                    p.spawn(Node { column_gap: px(8), ..default() }).with_children(|p| {
-                        p.spawn(caps(key, 11.0, INK));
-                        p.spawn(caps(action, 11.0, DIM));
-                    });
-                }
+                p.spawn(setting_row()).with_children(|p| {
+                    p.spawn((Node { flex_grow: 1.0, ..default() }, caps("ZOOM", 12.0, DIM)));
+                    let at = (view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN) * 100.0;
+                    p.spawn((ZoomBar, RelativeCursorPosition::default(), Node { width: px(226), height: px(24), align_items: AlignItems::Center, ..default() }))
+                        .with_child((Node { width: percent(100), height: px(3), ..default() }, BackgroundColor(FAINT)))
+                        .with_children(|p| {
+                            p.spawn((ZoomTrail, Node { position_type: PositionType::Absolute, width: percent(at), height: px(3), ..default() }, BackgroundColor(RUST)));
+                            p.spawn((ZoomFill, Node { position_type: PositionType::Absolute, left: percent(at), width: px(4), height: px(16), margin: UiRect::left(px(-2)), ..default() }, BackgroundColor(INK)));
+                        })
+                        .observe(|_: On<PointerPress>, mut commands: Commands| commands.run_system_cached(set_zoom))
+                        .observe(|_: On<PointerDrag>, mut commands: Commands| commands.run_system_cached(set_zoom))
+                        .observe(|_: On<PointerRelease>, view: Res<ViewWidth>| view.save());
+                    p.spawn((ZoomText, Node { width: px(48), justify_content: JustifyContent::End, ..default() }, text(format!("{:.0}", view.0), 15.0, INK)));
+                });
+                p.spawn((NoticeText, Node { margin: UiRect::top(px(16)), ..default() }, caps("", 11.0, RUST)));
             });
+
+            p.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(64),
+                    bottom: px(56),
+                    width: px(460),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(12),
+                    padding: UiRect::new(px(20), px(20), px(14), px(18)),
+                    border: UiRect::top(px(2)),
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+                BorderColor::all(RUST),
+            ))
+            .with_children(|p| {
+                p.spawn((text("CONTROLS", 12.0, INK), LetterSpacing::Px(3.0)));
+                p.spawn(Node { display: Display::Grid, grid_template_columns: vec![RepeatedGridTrack::flex(2, 1.0)], column_gap: px(16), row_gap: px(7), ..default() })
+                    .with_children(|p| {
+                        let controls = [
+                            ("A D", "MOVE"),
+                            ("W", "JUMP"),
+                            ("RMB", "JETPACK"),
+                            ("S", "CROUCH"),
+                            ("X", "PRONE"),
+                            ("1 TO 5", "GUNS AND GRENADES"),
+                            ("Q", "LAST GUN"),
+                            ("E", "REVIVE AND TAKE GUN"),
+                            ("1 TO 5 DOWN", "PICK RESPAWN FOB"),
+                            ("R", "RELOAD"),
+                            ("RUN + S", "ROLL"),
+                            ("BACK + W", "BACKFLIP"),
+                            ("B", "LOADOUT"),
+                            ("T", "ARTILLERY"),
+                            ("TAB", "SCORES"),
+                            ("M", "MUSIC"),
+                        ];
+                        for (key, action) in controls {
+                            p.spawn(Node { column_gap: px(8), align_items: AlignItems::Center, ..default() }).with_children(|p| {
+                                p.spawn((
+                                    Node { min_width: px(20), justify_content: JustifyContent::Center, padding: UiRect::axes(px(5), px(1)), border: px(1).all(), ..default() },
+                                    BorderColor::all(DIM),
+                                    children![(caps(key, 10.0, INK), TextLayout::no_wrap())],
+                                ));
+                                p.spawn((caps(action, 10.0, DIM), TextLayout::no_wrap()));
+                            });
+                        }
+                    });
+            });
+            p.spawn((
+                Node { position_type: PositionType::Absolute, left: px(120), bottom: px(28), ..default() },
+                caps(format!("VERSION {}", env!("CARGO_PKG_VERSION")), 10.0, FAINT),
+            ));
         });
 }
 
-/// Monospace caps, spaced wide, with a rust copy offset behind for a printed, misregistered look.
+/// Tall condensed caps with a rust copy offset behind, cut through by a thin stencil line.
 fn wordmark(p: &mut ChildSpawnerCommands) {
-    let letters = |color: Color| (text("KICKBACK", 132.0, color), LetterSpacing::Px(10.0));
-    p.spawn(Node { margin: UiRect::left(px(-6)), ..default() }).with_children(|p| {
-        p.spawn((Node { position_type: PositionType::Absolute, left: px(5), top: px(4), ..default() }, letters(RUST.with_alpha(0.55))));
-        p.spawn((letters(INK), TextShadow { offset: Vec2::new(0.0, 2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.5) }));
+    let letters = |color: Color| (text("KICKBACK", 156.0, color), LetterSpacing::Px(6.0));
+    p.spawn(Node { margin: UiRect::left(px(-8)), align_self: AlignSelf::FlexStart, ..default() }).with_children(|p| {
+        p.spawn((Node { position_type: PositionType::Absolute, left: px(6), top: px(5), ..default() }, letters(RUST.with_alpha(0.7))));
+        p.spawn((letters(INK), TextShadow { offset: Vec2::new(0.0, 3.0), color: Color::srgba(0.0, 0.0, 0.0, 0.5) }));
+        p.spawn((Node { position_type: PositionType::Absolute, left: px(0), right: px(0), top: percent(57), height: px(4), ..default() }, BackgroundColor(shade(0.92))));
     });
 }
 
+fn section(p: &mut ChildSpawnerCommands, title: &str) {
+    p.spawn(Node { width: px(COLUMN), column_gap: px(12), align_items: AlignItems::Center, margin: UiRect::new(px(0), px(0), px(30), px(6)), ..default() }).with_children(|p| {
+        p.spawn((text(title, 11.0, INK), LetterSpacing::Px(3.0)));
+        p.spawn((Node { flex_grow: 1.0, height: px(1), ..default() }, BackgroundColor(FAINT)));
+    });
+}
+
+fn setting_row() -> impl Bundle {
+    (
+        Node { width: px(COLUMN), align_items: AlignItems::Center, column_gap: px(16), padding: UiRect::new(px(16), px(12), px(9), px(9)), ..default() },
+        BackgroundColor(PANEL.with_alpha(0.4)),
+    )
+}
+
 fn button(p: &mut ChildSpawnerCommands, label: &str, hint: &str, spectate: bool) {
+    let (idle, hot) = if spectate { (PANEL, INK.with_alpha(0.04)) } else { (RUST, RUST.lighter(0.06)) };
     p.spawn((
         MenuButton { spectate },
+        Look { idle, hot },
         Hovered::default(),
         Node {
             width: px(COLUMN),
             align_items: AlignItems::Center,
             column_gap: px(20),
-            padding: UiRect::new(px(16), px(16), px(17), px(17)),
-            border: UiRect::new(px(2), px(0), px(0), px(1)),
+            padding: UiRect::new(px(18), px(16), px(15), px(15)),
+            border: UiRect::left(px(3)),
             ..default()
         },
-        BorderColor { left: Color::NONE, bottom: FAINT, ..BorderColor::all(Color::NONE) },
-        BackgroundColor(Color::NONE),
+        BorderColor::all(Color::NONE),
+        BackgroundColor(idle),
     ))
     .with_children(|p| {
-        p.spawn((Node { flex_grow: 1.0, ..default() }, text(label, 19.0, INK), LetterSpacing::Px(4.0)));
-        p.spawn(caps(hint, 11.0, DIM));
+        p.spawn((Node { flex_grow: 1.0, ..default() }, text(label, 24.0, INK), LetterSpacing::Px(5.0)));
+        p.spawn(caps(hint, 11.0, if spectate { DIM } else { INK.with_alpha(0.8) }));
     });
 }
 
@@ -285,11 +326,11 @@ fn shade(alpha: f32) -> Color {
 }
 
 fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (Text::new(value), TextFont::from_font_size(size), TextColor(color))
+    (Text::new(value), crate::ui_font(size), TextColor(color))
 }
 
 fn caps(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (text(value, size, color), LetterSpacing::Px(1.6))
+    (text(value, size, color), LetterSpacing::Px(1.8))
 }
 
 /// Keys typed into the name field must not also open the shop, toggle music or move the soldier.
@@ -351,19 +392,17 @@ fn type_name(
 fn on_click(
     click: On<PointerClick>,
     buttons: Query<&MenuButton>,
-    graphics_buttons: Query<&GraphicsButton>,
+    options: Query<&GraphicsOption>,
     mut graphics: ResMut<Graphics>,
-    mut graphics_text: Single<&mut Text, With<GraphicsText>>,
     mut commands: Commands,
     mut open: ResMut<MenuOpen>,
     name: Res<PlayerName>,
     mut sim: ResMut<Sim>,
     me: Res<LocalPlayer>,
 ) {
-    if graphics_buttons.contains(click.entity) {
-        *graphics = graphics.next();
+    if let Ok(option) = options.get(click.entity) {
+        *graphics = option.0;
         graphics.save();
-        graphics_text.0 = graphics.label().into();
     }
     if let Ok(button) = buttons.get(click.entity) {
         leave(&mut commands, &mut open, &name.0, &mut sim, me.0, button.spectate);
@@ -405,19 +444,49 @@ fn set_zoom(bar: Single<&RelativeCursorPosition, With<ZoomBar>>, mut view: ResMu
 }
 
 /// Also follows the mouse wheel, which zooms in game.
-fn show_zoom(view: Res<ViewWidth>, mut fill: Single<&mut Node, With<ZoomFill>>, mut label: Single<&mut Text, With<ZoomText>>) {
-    fill.left = percent((view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN) * 100.0);
+fn show_zoom(
+    view: Res<ViewWidth>,
+    mut fill: Single<&mut Node, With<ZoomFill>>,
+    mut trail: Single<&mut Node, (With<ZoomTrail>, Without<ZoomFill>)>,
+    mut label: Single<&mut Text, With<ZoomText>>,
+) {
+    let at = (view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN) * 100.0;
+    fill.left = percent(at);
+    trail.width = percent(at);
     label.0 = format!("{:.0}", view.0);
 }
 
-fn hover(
-    mut buttons: Query<(&Hovered, &mut BorderColor, &mut BackgroundColor), (Or<(With<MenuButton>, With<GraphicsButton>)>, Changed<Hovered>)>,
-) {
-    for (hovered, mut border, mut background) in &mut buttons {
+fn hover(mut buttons: Query<(&Look, &Hovered, &mut BorderColor, &mut BackgroundColor), Changed<Hovered>>) {
+    for (look, hovered, mut border, mut background) in &mut buttons {
         let on = hovered.get();
-        border.left = if on { RUST } else { Color::NONE };
-        background.0 = if on { INK.with_alpha(0.06) } else { Color::NONE };
+        border.left = if on { INK } else { Color::NONE };
+        background.0 = if on { look.hot } else { look.idle };
     }
+}
+
+/// The chosen level is filled with rust, a hovered one lights up.
+fn graphics_options(graphics: Res<Graphics>, mut options: Query<(&GraphicsOption, &Hovered, &mut BackgroundColor, &Children)>, mut labels: Query<&mut TextColor>) {
+    for (option, hovered, mut background, children) in &mut options {
+        let on = option.0 == *graphics;
+        background.set_if_neq(BackgroundColor(if on { RUST } else if hovered.get() { INK.with_alpha(0.04) } else { Color::NONE }));
+        for &child in children {
+            if let Ok(mut color) = labels.get_mut(child) {
+                color.set_if_neq(TextColor(if on || hovered.get() { INK } else { DIM }));
+            }
+        }
+    }
+}
+
+/// Slides the left column in each time the menu opens.
+fn slide_in(time: Res<Time>, open: Res<MenuOpen>, mut column: Single<&mut UiTransform, With<MenuColumn>>, mut t: Local<f32>) {
+    if open.is_changed() && open.0 {
+        *t = 0.0;
+    }
+    if *t >= 1.0 {
+        return;
+    }
+    *t = (*t + time.delta_secs() / 0.5).min(1.0);
+    column.translation = Val2::px(-48.0 * (1.0 - *t).powi(3), 0.0);
 }
 
 fn blink(time: Res<Time>, mut caret: Single<&mut Visibility, With<Caret>>) {

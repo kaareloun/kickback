@@ -22,6 +22,10 @@ const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
 const RUST: Color = Color::srgb(0.62, 0.16, 0.1);
 const SLATE: Color = Color::srgb(0.16, 0.26, 0.55);
 const PALE: Color = Color::srgb(0.92, 0.88, 0.8);
+const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.8);
+/// Team colours for the panel edge, brighter than the flag cloth.
+const RUST_EDGE: Color = Color::srgb(0.84, 0.38, 0.27);
+const SLATE_EDGE: Color = Color::srgb(0.5, 0.62, 0.84);
 const CELL: f32 = 17.0;
 /// Online, a drawing goes to the server at most this often while the mouse is down.
 const SEND_EVERY: f32 = 0.15;
@@ -67,7 +71,7 @@ struct Clear;
 struct Field(Part);
 
 fn caps(value: &str, size: f32, color: Color) -> impl Bundle {
-    (Text::new(value), TextFont::from_font_size(size), TextColor(color), LetterSpacing::Px(2.4))
+    (Text::new(value), crate::ui_font(size), TextColor(color), LetterSpacing::Px(2.4))
 }
 
 fn setup(mut commands: Commands) {
@@ -76,9 +80,10 @@ fn setup(mut commands: Commands) {
         (
             Field(part),
             Hovered::default(),
-            Node { width: px(FLAG_W as f32 * CELL + 12.0), padding: UiRect::axes(px(10), px(6)), ..default() },
-            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.6)),
-            children![(Text::new(""), TextFont::from_font_size(18.0), TextColor(INK), LetterSpacing::Px(2.6))],
+            Node { width: px(FLAG_W as f32 * CELL + 12.0), padding: UiRect::new(px(12), px(12), px(8), px(8)), border: UiRect::bottom(px(2)), ..default() },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.45)),
+            BorderColor::all(DIM),
+            children![(Text::new(""), crate::ui_font(20.0), TextColor(INK), LetterSpacing::Px(2.6))],
         )
     };
     commands
@@ -89,20 +94,23 @@ fn setup(mut commands: Commands) {
                 position_type: PositionType::Absolute,
                 right: px(36),
                 top: px(170),
-                padding: UiRect::all(px(20)),
+                padding: UiRect::new(px(22), px(22), px(16), px(22)),
+                border: UiRect::top(px(2)),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
                 row_gap: px(18),
                 display: Display::None,
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.02, 0.025, 0.03, 0.72)),
+            BackgroundColor(PANEL),
+            BorderColor::all(INK),
             GlobalZIndex(80),
         ))
         .with_children(|p| {
             p.spawn(caps("YOUR TEAM BANNER FOR NEXT ROUND", 11.0, DIM));
+            p.spawn((Node { width: percent(100), height: px(1), ..default() }, BackgroundColor(INK.with_alpha(0.12))));
             p.spawn(section(Part::Flag)).with_children(|p| {
-                p.spawn(caps("DRAW THE FLAG", 16.0, INK));
+                p.spawn(caps("DRAW THE FLAG", 18.0, INK));
                 p.spawn((
                     Node { display: Display::Grid, grid_template_columns: RepeatedGridTrack::px(FLAG_W as u16, CELL), padding: UiRect::all(px(6)), ..default() },
                     BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
@@ -118,24 +126,32 @@ fn setup(mut commands: Commands) {
                 });
             });
             p.spawn(section(Part::Name)).with_children(|p| {
-                p.spawn(caps("NAME THE TEAM", 16.0, INK));
+                p.spawn(caps("NAME THE TEAM", 18.0, INK));
                 p.spawn(field(Part::Name));
             });
             p.spawn(section(Part::Motto)).with_children(|p| {
-                p.spawn(caps("WRITE THE MOTTO", 16.0, INK));
+                p.spawn(caps("WRITE THE MOTTO", 18.0, INK));
                 p.spawn(field(Part::Motto));
             });
         });
 }
 
-fn show(sim: Res<Sim>, me: Res<LocalPlayer>, mut draft: ResMut<Draft>, panel: Single<&mut Node, With<Panel>>, mut sections: Query<(&Section, &mut Node), Without<Panel>>) {
+fn show(
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    mut draft: ResMut<Draft>,
+    panel: Single<(&mut Node, &mut BorderColor), With<Panel>>,
+    mut sections: Query<(&Section, &mut Node), Without<Panel>>,
+) {
     let world = &sim.0;
     let team = world.soldier(me.0).map(|s| s.team).filter(|_| rules::making_any(world, me.0));
-    panel.into_inner().display = if team.is_some() { Display::Flex } else { Display::None };
+    let (mut node, mut edge) = panel.into_inner();
+    node.display = if team.is_some() { Display::Flex } else { Display::None };
     let Some(team) = team else {
         draft.open = false;
         return;
     };
+    edge.set_if_neq(BorderColor::all(if team == world.attackers { RUST_EDGE } else { SLATE_EDGE }));
     for (section, mut node) in &mut sections {
         node.display = if rules::making(world, me.0, section.0) { Display::Flex } else { Display::None };
     }
@@ -213,7 +229,7 @@ fn type_text(
     online: Option<Res<NetStatus>>,
     mut to_server: MessageWriter<ToServer>,
     mut draft: ResMut<Draft>,
-    fields: Query<(&Field, &Hovered, &Children)>,
+    mut fields: Query<(&Field, &Hovered, &Children, &mut BorderColor)>,
     mut texts: Query<&mut Text>,
 ) {
     let mine = |p| rules::making(&sim.0, me.0, p);
@@ -221,7 +237,7 @@ fn type_text(
         keys.clear();
         return;
     }
-    for (field, hovered, _) in &fields {
+    for (field, hovered, _, _) in &fields {
         if hovered.get() && mouse.just_pressed(MouseButton::Left) && mine(field.0) {
             draft.typing = Some(field.0);
         }
@@ -259,7 +275,8 @@ fn type_text(
             to_server.write(ToServer(ClientMsg::Banner(edit)));
         }
     }
-    for (field, _, children) in &fields {
+    for (field, _, children, mut edge) in &mut fields {
+        edge.set_if_neq(BorderColor::all(if draft.typing == Some(field.0) { INK } else { DIM.with_alpha(0.25) }));
         if let Some(mut text) = children.first().and_then(|&c| texts.get_mut(c).ok()) {
             let value = if field.0 == Part::Name { &draft.name } else { &draft.motto };
             let caret = if draft.typing == Some(field.0) { "_" } else { "" };

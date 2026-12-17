@@ -10,6 +10,11 @@ import bevy_render::color_operations::linear_rgb_to_oklab;
 // Must match GRASS_OVERHANG in terrain.rs.
 const GRASS: f32 = 7.0;
 const RIM: vec3<f32> = vec3<f32>(0.95, 0.62, 0.38);
+// Cool sky seen in wet surfaces.
+const SHEEN: vec3<f32> = vec3<f32>(0.30, 0.36, 0.46);
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> wet: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> feet: array<vec4<f32>, 8>;
 
 fn hash12(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
@@ -124,12 +129,28 @@ fn ground_color(p: vec2<f32>, d: f32) -> vec3<f32> {
 
     // Rim light where the surface meets the sky.
     col += RIM * 0.06 * (1.0 - smoothstep(0.0, 2.5, d));
+
+    // Rain soaks the top soil: darker mud with a glossy skin and wet stones that catch the sky.
+    let w = wet.x * (1.0 - smoothstep(10.0, 90.0, d));
+    col *= 1.0 - 0.4 * w;
+    let gloss = pow(noise(p * vec2<f32>(0.08, 0.5) + vec2<f32>(0.0, wet.y * 0.05)), 4.0);
+    col += SHEEN * w * (0.08 * (1.0 - smoothstep(0.0, 3.0, d)) + 0.06 * gloss);
+    if v.y < mix(0.3, 0.12, soil_to_rock) && v.x < radius * 0.5 && v.w > 0.0 {
+        col += SHEEN * w * 0.05;
+    }
     return col;
 }
 
 fn grass(p: vec2<f32>, d: f32) -> vec3<f32> {
     // Above the ground line: blades in tufts, or nothing.
-    let lean = (noise(vec2<f32>(p.x * 0.05, 1.0)) - 0.5) * 0.9;
+    var lean = (noise(vec2<f32>(p.x * 0.05, 1.0)) - 0.5) * 0.9;
+    // Blades lie away from a soldier's feet and sweep along with a running soldier.
+    for (var i = 0u; i < 8u; i++) {
+        let f = feet[i];
+        let dx = p.x - f.x;
+        let near = (1.0 - smoothstep(6.0, 34.0, abs(dx))) * (1.0 - smoothstep(10.0, 30.0, abs(p.y - f.y)));
+        lean += near * (sign(dx) * 1.4 + clamp(f.z / 300.0, -1.0, 1.0) * 0.8);
+    }
     let x = p.x + d * lean;
     let col_id = floor(x / 1.2);
     let tuft = smoothstep(0.3, 0.8, noise(vec2<f32>(x * 0.06, 7.0)));
@@ -142,6 +163,7 @@ fn grass(p: vec2<f32>, d: f32) -> vec3<f32> {
     var c = mix(vec3<f32>(0.030, 0.040, 0.015), vec3<f32>(0.11, 0.085, 0.035), dry);
     c *= 0.6 + 0.6 * (up / GRASS);
     c += RIM * 0.12 * (1.0 - smoothstep(0.0, 1.5, blade - up));
+    c = mix(c, c * vec3<f32>(0.7, 0.85, 0.7), wet.x) + SHEEN * 0.05 * wet.x * (1.0 - smoothstep(0.0, 1.5, blade - up));
     return c;
 }
 
@@ -191,7 +213,17 @@ fn platform_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
     // Ambient occlusion along the sides and bottom, not the sky-lit top.
     let top_nearest = 1.0 - smoothstep(0.0, 1.5, d - e);
     let ao = mix(0.35 + 0.65 * smoothstep(0.0, 12.0, e), 1.0, top_nearest);
-    return col * ao;
+    col *= ao;
+
+    // In rain the outside walls darken and thin rivulets run down them.
+    if wet.x > 0.0 {
+        col *= 1.0 - 0.3 * wet.x;
+        let lane = floor(p.x / 5.0);
+        let run = fract(p.y * 0.004 + wet.y * (0.25 + 0.3 * hash12(vec2<f32>(lane, 4.0))) + hash12(vec2<f32>(lane, 9.0)));
+        let rivulet = step(0.8, hash12(vec2<f32>(lane, 6.0))) * smoothstep(0.75, 1.0, run) * (1.0 - smoothstep(1.0, 2.2, abs(fract(p.x / 5.0) * 5.0 - 2.5)));
+        col += SHEEN * wet.x * (0.05 * rivulet + 0.05 * (1.0 - smoothstep(0.0, 4.0, d)));
+    }
+    return col;
 }
 
 // Must match the storey height of houses in map.rs.

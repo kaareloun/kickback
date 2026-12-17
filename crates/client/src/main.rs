@@ -67,6 +67,42 @@ pub struct LocalPlayer(pub PlayerId);
 #[derive(Resource, Default)]
 pub struct PrevPositions(pub HashMap<PlayerId, Vec2>);
 
+/// Fira Sans Condensed SemiBold, cut down to Latin (SIL Open Font License 1.1). The HUD and all menus use it.
+pub const UI_FONT: Handle<Font> = bevy::asset::uuid_handle!("6f1c2a43-0d1e-4b7a-9a52-3c8e1f0b7d21");
+
+/// The UI font with tabular figures, so changing numbers do not shift sideways.
+pub fn ui_font(size: f32) -> TextFont {
+    TextFont { font: UI_FONT.into(), font_size: FontSize::Px(size), font_features: [bevy::text::FontFeatureTag::TABULAR_FIGURES].into(), ..default() }
+}
+
+/// Multiplies the alpha of every colour under `root`. The caller rebuilds the tree each frame while it fades.
+pub fn fade_tree(
+    root: Entity,
+    alpha: f32,
+    children: &Query<&Children>,
+    colors: &mut Query<(Option<&mut TextColor>, Option<&mut BackgroundColor>, Option<&mut BorderColor>, Option<&mut TextShadow>)>,
+) {
+    let fade = |c: &mut Color| c.set_alpha(c.alpha() * alpha);
+    for entity in children.iter_descendants(root) {
+        let Ok((text, background, border, shadow)) = colors.get_mut(entity) else { continue };
+        if let Some(mut c) = text {
+            fade(&mut c.0);
+        }
+        if let Some(mut c) = background {
+            fade(&mut c.0);
+        }
+        if let Some(mut c) = border {
+            let c = &mut *c;
+            for side in [&mut c.top, &mut c.right, &mut c.bottom, &mut c.left] {
+                fade(side);
+            }
+        }
+        if let Some(mut c) = shadow {
+            fade(&mut c.color);
+        }
+    }
+}
+
 /// Height of a FOB flag pole. The flag and its lamp hang at the top.
 pub const FOB_POLE: f32 = 170.0;
 
@@ -187,6 +223,7 @@ fn main() {
     }
     let mut app = App::new();
     let seed = shot::add_default_plugins(&mut app);
+    app.world_mut().resource_mut::<Assets<Font>>().insert(UI_FONT.id(), Font::from_bytes(include_bytes!("ui_font.ttf").to_vec())).unwrap();
     let mut world = World::new(seed);
     let me = world.add_player("You", false);
     app.insert_resource(Sim(world))

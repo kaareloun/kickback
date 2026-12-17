@@ -4,9 +4,13 @@ struct LightData {
     lights: array<vec4<f32>, 128>,
     ground: array<vec4<f32>, 32>,
     info: vec4<f32>,
+    solid: vec4<f32>,
+    sun: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> data: LightData;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var solid_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var solid_smp: sampler;
 
 // How deep light reaches into the ground below its surface.
 const SKIN: f32 = 30.0;
@@ -19,6 +23,40 @@ fn ground_at(x: f32) -> f32 {
     let f = clamp((x - data.info.y) / data.info.z, 0.0, 126.999);
     let i = u32(f);
     return mix(ground_sample(i), ground_sample(i + 1u), fract(f));
+}
+
+fn solid(p: vec2<f32>) -> f32 {
+    let uv = (p - data.solid.xy) / data.solid.zw;
+    return textureSampleLevel(solid_tex, solid_smp, uv, 0.0).r;
+}
+
+// Share of light that gets from p to l. The first steps are skipped, so the lit face of a wall stays lit.
+fn reach(p: vec2<f32>, l: vec2<f32>) -> f32 {
+    let d = l - p;
+    let len = length(d);
+    let steps = clamp(u32(len / 14.0), 3u, 24u);
+    let skip = min(22.0 / max(len, 1.0), 0.5);
+    var through = 1.0;
+    for (var i = 0u; i < steps; i++) {
+        let t = mix(skip, 0.94, (f32(i) + 0.5) / f32(steps));
+        through *= 1.0 - 0.85 * solid(p + d * t);
+        if through < 0.02 {
+            break;
+        }
+    }
+    return through;
+}
+
+// How much the sun is blocked at p, 0..1.
+fn sun_shade(p: vec2<f32>, depth: f32) -> f32 {
+    // Under the ground line, start where the sun ray leaves the ground, so the ground does not shade itself.
+    let start = 20.0 + max(depth, 0.0) / data.sun.y;
+    var through = 1.0;
+    for (var i = 0u; i < 14u; i++) {
+        let t = start + f32(i) * f32(i) * 4.0;
+        through *= 1.0 - 0.7 * solid(p + data.sun.xy * t);
+    }
+    return 1.0 - through;
 }
 
 @fragment
@@ -36,8 +74,20 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let window = (1.0 - d * d) * (1.0 - d * d);
         let fall = window / (1.0 + 6.0 * d * d);
         let light_depth = max(ground_at(l.x) - l.y, 0.0);
-        let shade = exp(-max(depth - light_depth, 0.0) / SKIN);
+        var shade = exp(-max(depth - light_depth, 0.0) / SKIN);
+        if f32(i) < data.info.w {
+            shade *= reach(p, l.xy);
+        }
         sum += data.lights[i * 2u + 1u].rgb * fall * shade;
     }
-    return vec4(sum, 1.0);
+    // Sun shadows lie on the ground and what stands on it, not on the sky and far hills.
+    var dark = 0.0;
+    if data.sun.z > 0.0 {
+        let near_ground = exp(-abs(depth) / 160.0);
+        dark = data.sun.z * near_ground * sun_shade(p, depth);
+    }
+    // Night darkens and cools everything the lights do not reach.
+    let night = data.sun.w;
+    sum += night * vec3(-0.05, -0.01, 0.12);
+    return vec4(sum, 1.0 - (1.0 - dark) * (1.0 - night));
 }

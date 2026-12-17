@@ -1,21 +1,28 @@
 use bevy::{
-    asset::{AssetPath, embedded_asset, embedded_path},
+    asset::{AssetPath, RenderAssetUsages, embedded_asset, embedded_path},
+    image::ImageSampler,
     mesh::MeshVertexBufferLayoutRef,
     prelude::*,
     render::render_resource::{
-        AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, RenderPipelineDescriptor, ShaderType,
-        SpecializedMeshPipelineError,
+        AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, Extent3d, RenderPipelineDescriptor,
+        ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
     },
     shader::ShaderRef,
     sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipeline, Material2dPlugin},
 };
-use kickback_sim::{Event, Team, WeaponKind};
+use kickback_sim::{Event, Team, WeaponKind, map::Map};
 
-use crate::{PrevPositions, Sim, SimEvent, camera::MainCamera, graphics::Graphics, lerp_pos, z};
+use crate::{PrevPositions, Sim, SimEvent, camera::MainCamera, graphics::Graphics, lerp_pos, weather::Weather, z};
 
 const MAX_LIGHTS: usize = 64;
 /// Ground heights around the camera that the shader gets, so light does not shine deep into the earth.
 const GROUND_SAMPLES: usize = 128;
+/// Solid map around the camera for shadows: OCC_W x OCC_H cells of OCC_CELL world units.
+const OCC_W: usize = 256;
+const OCC_H: usize = 128;
+const OCC_CELL: f32 = 16.0;
+/// Low evening sun up to the right, so houses throw long shadows to the left.
+const SUN_DIR: Vec2 = Vec2::new(0.86, 0.5);
 
 pub struct LightingPlugin;
 
@@ -49,14 +56,21 @@ struct LightData {
     /// Two per light: (x, y, radius, 0) and (r, g, b, 0).
     lights: [Vec4; MAX_LIGHTS * 2],
     ground: [Vec4; GROUND_SAMPLES / 4],
-    /// x: light count, y: x of the first ground sample, z: ground step.
+    /// x: light count, y: x of the first ground sample, z: ground step, w: lights that cast shadows.
     info: Vec4,
+    /// xy: world position of the solid map's corner, zw: its size.
+    solid: Vec4,
+    /// xy: direction to the sun, z: sun shadow strength, w: how much it is night, 0..1.
+    sun: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 struct LightMaterial {
     #[uniform(0)]
     data: LightData,
+    #[texture(1)]
+    #[sampler(2)]
+    solid: Handle<Image>,
 }
 
 impl Material2d for LightMaterial {
@@ -74,12 +88,12 @@ impl Material2d for LightMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         _key: Material2dKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        // scene + scene * light: lights brighten and tint what is there instead of painting over it.
+        // scene * (1 + light - shadow): lights brighten and tint what is there, alpha darkens it.
         if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets[0].as_mut()) {
             target.blend = Some(BlendState {
                 color: BlendComponent {
                     src_factor: BlendFactor::Dst,
-                    dst_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::OneMinusSrcAlpha,
                     operation: BlendOperation::Add,
                 },
                 alpha: BlendComponent { src_factor: BlendFactor::Zero, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
@@ -92,19 +106,34 @@ impl Material2d for LightMaterial {
 #[derive(Component)]
 struct LightLayer;
 
-fn spawn_light_layer(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<LightMaterial>>) {
+fn spawn_light_layer(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<LightMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
     let data = LightData {
         lights: [Vec4::ZERO; MAX_LIGHTS * 2],
         ground: [Vec4::ZERO; GROUND_SAMPLES / 4],
         info: Vec4::ZERO,
+        solid: Vec4::ZERO,
+        sun: Vec4::ZERO,
     };
+    let mut image = Image::new_fill(
+        Extent3d { width: OCC_W as u32, height: OCC_H as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[0],
+        TextureFormat::R8Unorm,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = ImageSampler::linear();
+    let solid = images.add(image);
     commands.spawn((
         LightLayer,
         Mesh2d(meshes.add(Rectangle::new(4000.0, 4000.0))),
-        MeshMaterial2d(materials.add(LightMaterial { data })),
+        MeshMaterial2d(materials.add(LightMaterial { data, solid })),
         // Below the fx glows, so flashes are not lit twice.
         Transform::from_xyz(0.0, 0.0, z::LIGHTS - 0.5),
-        Visibility::Hidden,
     ));
 }
 
@@ -149,20 +178,26 @@ fn draw_lights(
     prev: Res<PrevPositions>,
     fixed: Res<Time<Fixed>>,
     flashes: Res<Flashes>,
+    weather: Res<Weather>,
+    time: Res<Time>,
     camera: Single<&Transform, With<MainCamera>>,
-    layer: Single<(&mut Transform, &mut Visibility, &MeshMaterial2d<LightMaterial>), (With<LightLayer>, Without<MainCamera>)>,
+    layer: Single<(&mut Transform, &MeshMaterial2d<LightMaterial>), (With<LightLayer>, Without<MainCamera>)>,
     mut materials: ResMut<Assets<LightMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut built: Local<Option<(Vec2, u64, u32)>>,
+    mut night: Local<Option<f32>>,
 ) {
-    let (mut transform, mut visibility, material) = layer.into_inner();
+    let (mut transform, material) = layer.into_inner();
     let center = camera.translation.truncate();
     transform.translation = center.extend(z::LIGHTS - 0.5);
 
-    let mut lights: Vec<(Vec2, f32, LinearRgba)> = Vec::new();
+    // (pos, radius, colour, casts shadows)
+    let mut lights: Vec<(Vec2, f32, LinearRgba, bool)> = Vec::new();
     let alpha = fixed.overstep_fraction();
     for s in sim.0.soldiers.iter().filter(|s| s.alive && !s.grounded && s.input.jet && s.jet_fuel > 0.0) {
         let pos = lerp_pos(&prev, s.id, s.pos, alpha) + Vec2::new(-s.facing * 8.0, 14.0);
         let flicker = fastrand::f32().mul_add(0.4, 0.8);
-        lights.push((pos, 150.0, LinearRgba::rgb(1.0, 0.48, 0.16) * 2.5 * flicker));
+        lights.push((pos, 150.0, LinearRgba::rgb(1.0, 0.48, 0.16) * 2.5 * flicker, true));
     }
     // A lamp on each FOB flag in the colour of the team that holds it.
     for (fob, &control) in sim.0.map.fobs.iter().zip(&sim.0.territory) {
@@ -170,37 +205,96 @@ fn draw_lights(
             let holder = if control > 0.0 { Team::Red } else { Team::Blue };
             let team = if holder == sim.0.attackers { LinearRgba::rgb(1.0, 0.4, 0.18) } else { LinearRgba::rgb(0.3, 0.55, 1.0) };
             let color = LinearRgba::rgb(1.0, 0.8, 0.55) * 0.5 * (1.0 - control.abs()) + team * 1.6 * control.abs();
-            lights.push((*fob + Vec2::Y * crate::FOB_POLE, 300.0, color));
+            lights.push((*fob + Vec2::Y * crate::FOB_POLE, 300.0, color, true));
         }
     }
     let b = sim.0.bounds;
     for edge in [b.left, b.right] {
         if (edge - center.x).abs() < 1400.0 {
-            lights.push((Vec2::new(edge, center.y), 700.0, LinearRgba::rgb(0.55, 0.05, 0.03) * 1.2));
+            lights.push((Vec2::new(edge, center.y), 700.0, LinearRgba::rgb(0.55, 0.05, 0.03) * 1.2, false));
         }
     }
     for (f, age) in flashes.0.iter().rev() {
         let fade = if f.life > 0.0 { 1.0 - age / f.life } else { 1.0 };
-        lights.push((f.pos, f.radius, f.color * fade));
+        lights.push((f.pos, f.radius, f.color * fade, true));
     }
     lights.truncate(graphics.max_lights().min(MAX_LIGHTS));
+    // The shader traces shadows for the first lights only.
+    lights.sort_by_key(|l| !l.3);
+    let shadowed = lights.iter().filter(|l| l.3).count().min(graphics.shadow_lights());
 
-    let shown = if lights.is_empty() { Visibility::Hidden } else { Visibility::Inherited };
-    visibility.set_if_neq(shown);
-    if lights.is_empty() {
-        return;
-    }
+    let corner = ((center - Vec2::new(OCC_W as f32, OCC_H as f32) * OCC_CELL / 2.0) / OCC_CELL).floor() * OCC_CELL;
+    let map = &sim.0.map;
     let Some(mut material) = materials.get_mut(&material.0) else { return };
+    if *built != Some((corner, map.seed, map.revision))
+        && let Some(mut image) = images.get_mut(&material.solid)
+    {
+        *built = Some((corner, map.seed, map.revision));
+        image.data = Some(solid_cells(map, corner));
+    }
     let data = &mut material.data;
-    for (i, (pos, radius, color)) in lights.iter().enumerate() {
+    for (i, (pos, radius, color, _)) in lights.iter().enumerate() {
         data.lights[i * 2] = pos.extend(*radius).extend(0.0);
         data.lights[i * 2 + 1] = color.to_vec4().with_w(0.0);
     }
-    let map = &sim.0.map;
+    // Each round plays at another time of day: dusk, night, then dawn.
+    let round = (sim.0.score[0] + sim.0.score[1]) as usize;
+    let dark = [0.0, 0.62, 0.28][round % 3];
+    let night = night.get_or_insert(dark);
+    night.smooth_nudge(&dark, 0.8, time.delta_secs());
+    let w = weather.0;
+    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - *night);
+    data.solid = corner.extend(OCC_W as f32 * OCC_CELL).extend(OCC_H as f32 * OCC_CELL);
+    data.sun = SUN_DIR.normalize().extend(sun).extend(*night);
     let start = center.x - (GROUND_SAMPLES / 2) as f32 * map.ground_step;
     for i in 0..GROUND_SAMPLES {
         data.ground[i / 4][i % 4] = map.ground_height(start + i as f32 * map.ground_step);
     }
-    data.info = Vec4::new(lights.len() as f32, start, map.ground_step, 0.0);
+    data.info = Vec4::new(lights.len() as f32, start, map.ground_step, shadowed as f32);
+}
+
+/// How solid each cell around `corner` is, 0..255, bottom row first. Ground edges get partial cover so shadows stay soft.
+fn solid_cells(map: &Map, corner: Vec2) -> Vec<u8> {
+    let mut cells = vec![0u8; OCC_W * OCC_H];
+    for x in 0..OCC_W {
+        let ground = map.ground_height(corner.x + (x as f32 + 0.5) * OCC_CELL);
+        for y in 0..OCC_H {
+            let fill = ((ground - corner.y) / OCC_CELL - y as f32).clamp(0.0, 1.0);
+            cells[y * OCC_W + x] = (fill * 255.0) as u8;
+        }
+    }
+    let size = Vec2::new(OCC_W as f32, OCC_H as f32) * OCC_CELL;
+    for p in &map.platforms {
+        let (lo, hi) = p.points.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), q| (lo.min(*q), hi.max(*q)));
+        if hi.x < corner.x || hi.y < corner.y || lo.x > corner.x + size.x || lo.y > corner.y + size.y {
+            continue;
+        }
+        let x0 = (((lo.x - corner.x) / OCC_CELL).floor().max(0.0)) as usize;
+        let x1 = (((hi.x - corner.x) / OCC_CELL).ceil() as usize).min(OCC_W);
+        let y0 = (((lo.y - corner.y) / OCC_CELL).floor().max(0.0)) as usize;
+        let y1 = (((hi.y - corner.y) / OCC_CELL).ceil() as usize).min(OCC_H);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let q = corner + (Vec2::new(x as f32, y as f32) + 0.5) * OCC_CELL;
+                if inside(&p.points, q) {
+                    cells[y * OCC_W + x] = 255;
+                }
+            }
+        }
+    }
+    cells
+}
+
+/// Even-odd test, so concave pieces work too.
+fn inside(points: &[Vec2], q: Vec2) -> bool {
+    let n = points.len();
+    (0..n)
+        .filter(|&i| {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            (a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) / (b.y - a.y) * (b.x - a.x)
+        })
+        .count()
+        % 2
+        == 1
 }
 

@@ -6,7 +6,7 @@ use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use kickback_sim::map::{Map, Material};
 
-use crate::{Sim, z};
+use crate::{Sim, camera::MainCamera, weather::Weather, z};
 
 /// Grass blades stick out this far above the ground line.
 const GRASS_OVERHANG: f32 = 7.0;
@@ -24,12 +24,22 @@ impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "terrain.wesl");
         app.add_plugins(Material2dPlugin::<TerrainMaterial>::default())
-            .add_systems(Update, rebuild_terrain);
+            .init_resource::<Wet>()
+            .add_systems(Update, (rebuild_terrain, soak, feet));
     }
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
-struct TerrainMaterial {}
+struct TerrainMaterial {
+    /// x: how wet the outside surfaces are, 0..1. y: seconds, for running water.
+    #[uniform(0)]
+    wet: Vec4,
+    /// Feet of the soldiers nearest the camera: x, y, x speed. Grass bends away from them.
+    #[uniform(1)]
+    feet: [Vec4; FEET],
+}
+
+const FEET: usize = 8;
 
 impl Material2d for TerrainMaterial {
     fn fragment_shader() -> ShaderRef {
@@ -83,7 +93,7 @@ fn rebuild_terrain(
     for e in &old {
         commands.entity(e).despawn();
     }
-    let material = materials.add(TerrainMaterial {});
+    let material = materials.add(TerrainMaterial { wet: Vec4::ZERO, feet: [Vec4::ZERO; FEET] });
     let ground = meshes.add(terrain_mesh(map));
     let front = meshes.add(front_mesh(map));
     let crates = meshes.add(crate_mesh(map));
@@ -113,6 +123,34 @@ fn rebuild_terrain(
         MeshMaterial2d(material),
         Transform::from_xyz(0.0, 0.0, z::SOLDIERS + 2.0 - 0.5),
     ));
+}
+
+/// How wet things outside are, 0..1. `None` until the first frame, which starts at the current rain.
+#[derive(Resource, Default)]
+pub struct Wet(pub Option<f32>);
+
+/// Surfaces get wet over some seconds of rain and dry slower after it.
+fn soak(time: Res<Time>, weather: Res<Weather>, mut wet: ResMut<Wet>, mut materials: ResMut<Assets<TerrainMaterial>>) {
+    let rain = weather.0.rain;
+    let wet = wet.0.get_or_insert(rain);
+    let rate = if rain > *wet { 0.12 } else { 0.03 };
+    *wet += (rain - *wet) * (rate * time.delta_secs()).min(1.0);
+    for (_, m) in materials.iter_mut() {
+        m.wet = Vec4::new(*wet, time.elapsed_secs_wrapped(), 0.0, 0.0);
+    }
+}
+
+fn feet(sim: Res<Sim>, camera: Single<&Transform, With<MainCamera>>, mut materials: ResMut<Assets<TerrainMaterial>>) {
+    let center = camera.translation.truncate();
+    let mut near: Vec<_> = sim.0.soldiers.iter().filter(|s| s.alive).collect();
+    near.sort_by(|a, b| a.pos.distance_squared(center).total_cmp(&b.pos.distance_squared(center)));
+    let mut feet = [Vec4::new(0.0, -1e6, 0.0, 0.0); FEET];
+    for (f, s) in feet.iter_mut().zip(near) {
+        *f = Vec4::new(s.pos.x, s.pos.y, s.vel.x, 0.0);
+    }
+    for (_, m) in materials.iter_mut() {
+        m.feet = feet;
+    }
 }
 
 /// Inside walls of the houses, drawn behind soldiers.

@@ -23,7 +23,7 @@ impl Plugin for SoldierViewPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "soldier.wesl");
         app.add_plugins(Material2dPlugin::<SoldierMaterial>::default())
-            .add_systems(Startup, make_art).add_systems(Update, ((sync_rigs, animate).chain(), draw_drops));
+            .add_systems(Startup, make_art).add_systems(Update, ((sync_rigs, animate).chain(), draw_drops, soak));
     }
 }
 
@@ -33,6 +33,9 @@ pub struct SoldierMaterial {
     /// rgb multiplies the colours, alpha scales the rim.
     #[uniform(0)]
     tint: LinearRgba,
+    /// x: how wet the soldiers are, from the rain.
+    #[uniform(1)]
+    wet: Vec4,
 }
 
 impl Material2d for SoldierMaterial {
@@ -198,6 +201,17 @@ fn sync_rigs(
 }
 
 /// 0 for the attackers (red team), 1 for the defenders (blue team). The teams swap sides at half time.
+/// Rain darkens the cloth and leaves a cool sheen on the edges.
+fn soak(wet: Res<crate::terrain::Wet>, mut materials: ResMut<Assets<SoldierMaterial>>) {
+    let w = wet.0.unwrap_or(0.0);
+    if !wet.is_changed() {
+        return;
+    }
+    for (_, m) in materials.iter_mut() {
+        m.wet.x = w;
+    }
+}
+
 fn role(world: &kickback_sim::World, s: &Soldier) -> usize {
     (s.team != world.attackers) as usize
 }
@@ -833,7 +847,7 @@ fn make_art(
             // A sand shemagh: reads as a head against the dark, where a black balaclava was a blob.
             headgear: rgb(0.42, 0.36, 0.26),
             mask: true,
-            armband: rgb(0.55, 0.12, 0.08),
+            armband: rgb(0.78, 0.17, 0.08),
             vest: rgb(0.26, 0.22, 0.15),
         },
         Kit {
@@ -841,7 +855,7 @@ fn make_art(
             trousers: rgb(0.14, 0.16, 0.21),
             headgear: rgb(0.13, 0.15, 0.17),
             mask: false,
-            armband: rgb(0.22, 0.38, 0.62),
+            armband: rgb(0.2, 0.46, 0.9),
             vest: rgb(0.10, 0.11, 0.12),
         },
     ];
@@ -868,12 +882,17 @@ fn make_art(
         let mut torso = Shape::default();
         torso.inked(&rrect(-10.5, 0.5, -5.0, 11.0, 1.4), g(rgb(0.17, 0.17, 0.15)));
         torso.fill(&rrect(-9.8, 6.5, -5.6, 7.4, 0.3), flat(strap));
+        // Team colour on the pack flap and a chest patch, so a soldier reads red or blue at a glance from behind or in front.
+        torso.inked(&rrect(-10.8, 9.0, -4.8, 11.4, 1.0), g(k.armband));
+        torso.fill(&rrect(-10.2, 3.0, -9.0, 6.0, 0.3), flat(tone(gear, 0.9)));
         torso.inked(&poly(&[(-9.6, 0.8), (-6.4, 0.8), (-6.9, -1.2), (-9.1, -1.2)]), g(metal));
         torso.inked(&rrect(-5.0, -3.0, 5.0, 3.5, 2.4), g(k.trousers));
         let shirt = [(-5.2, 1.0), (4.6, 1.0), (5.4, 6.0), (4.8, 10.5), (2.0, 11.8), (-3.0, 11.8), (-5.6, 9.0)];
         torso.inked(&poly(&shirt), g(k.fatigue));
         let vest = [(-5.9, 2.8), (5.3, 2.8), (6.2, 6.5), (5.6, 10.0), (1.5, 10.6), (-4.0, 10.6), (-6.3, 8.0)];
         torso.inked(&poly(&vest), g(k.vest));
+        torso.fill(&rrect(-3.8, 7.2, -0.6, 9.2, 0.3), flat(k.armband));
+        torso.fill(&rrect(-3.4, 7.6, -1.0, 8.8, 0.2), flat(tone(k.armband, 1.3)));
         for y in [3.3, 5.7] {
             torso.inked(&rrect(5.0, y, 7.6, y + 2.1, 0.5), g(tone(k.vest, 1.12)));
             torso.fill(&rrect(5.2, y + 1.5, 7.4, y + 2.1, 0.2), flat(tone(k.vest, 0.7)));
@@ -896,6 +915,8 @@ fn make_art(
             head.inked(&poly(&[(6.2, 4.4), (6.0, 2.2), (4.2, 0.2), (-1.0, -0.4), (-3.2, 2.8), (0.0, 4.6)]), hg(tone(k.headgear, 0.92)));
             head.inked(&arc(vec2(0.0, 6.4), 5.6, 0.25, PI + 0.5, 16), hg(k.headgear));
             head.fill(&poly(&[(-4.6, 9.0), (3.6, 10.6), (3.8, 10.0), (-4.4, 8.3)]), flat(tone(k.headgear, 0.75)));
+            // A red scarf around the neck under the shemagh.
+            head.inked(&poly(&[(-2.6, 2.4), (3.6, 1.2), (5.2, -0.6), (-0.6, -1.4), (-4.8, 0.2)]), side(k.armband, 3.0));
         } else {
             head.inked(&face, hg(skin));
             head.fill(&poly(&[(5.3, 5.4), (6.6, 4.2), (5.5, 3.6)]), flat(tone(skin, 0.85)));
@@ -906,6 +927,8 @@ fn make_art(
             head.fill(&poly(&[(1.6, 6.6), (2.3, 6.6), (3.0, 1.0), (2.4, 0.9)]), flat(strap));
             head.inked(&poly(&[(4.9, 7.0), (7.4, 6.6), (7.3, 6.0), (4.7, 6.3)]), hg(k.headgear));
             head.inked(&arc(vec2(0.3, 7.9), 6.0, -0.17, PI + 0.17, 16), hg(k.headgear));
+            // A blue band around the helmet cover.
+            head.fill(&poly(&[(-5.5, 8.0), (6.0, 8.6), (5.9, 9.8), (-5.3, 9.3)]), flat(k.armband));
             // Night-vision mount on the helmet front.
             head.inked(&rrect(3.2, 11.0, 5.4, 12.6, 0.4), flat(rgb(0.08, 0.08, 0.09)));
         }
@@ -1160,8 +1183,8 @@ fn make_art(
             add(aug),
             add(vector),
         ],
-        lit: soldier_materials.add(SoldierMaterial { tint: LinearRgba::WHITE }),
-        shade: soldier_materials.add(SoldierMaterial { tint: Color::srgba(0.6, 0.6, 0.65, 0.5).into() }),
+        lit: soldier_materials.add(SoldierMaterial { tint: LinearRgba::WHITE, wet: Vec4::ZERO }),
+        shade: soldier_materials.add(SoldierMaterial { tint: Color::srgba(0.6, 0.6, 0.65, 0.5).into(), wet: Vec4::ZERO }),
         flame_material: materials.add(ColorMaterial::from_color(LinearRgba::new(3.0, 3.0, 3.0, 1.0))),
         shadow_material: materials.add(ColorMaterial::default()),
     };

@@ -12,7 +12,7 @@ use bevy::shader::ShaderRef;
 use kickback_sim::Event;
 use kickback_sim::grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS};
 
-use crate::{LocalPlayer, Sim, SimEvent, camera::MainCamera, graphics::Graphics};
+use crate::{LocalPlayer, Sim, SimEvent, camera::MainCamera, graphics::Graphics, weather::Weather};
 
 const DAMAGE_DECAY: f32 = 2.2;
 const DEATH_RATE: f32 = 6.0;
@@ -59,6 +59,8 @@ struct PostSettings {
     sun: Vec2,
     /// x / y of the screen.
     aspect: f32,
+    /// 0..1, drops on the lens.
+    rain: f32,
     /// Up to four hot spots: uv, radius in uv height, strength.
     heat: [Vec4; 4],
 }
@@ -145,6 +147,7 @@ fn sync(
     fx: Res<PostFx>,
     time: Res<Time>,
     graphics: Res<Graphics>,
+    weather: Res<Weather>,
     camera: Single<(&Transform, &Projection), With<MainCamera>>,
     mut settings: Query<&mut PostSettings>,
 ) {
@@ -164,6 +167,7 @@ fn sync(
         s.whiteout = fx.whiteout;
         s.sun = to_uv(sun);
         s.aspect = size.x / size.y;
+        s.rain = ((weather.0.rain - 0.2) / 0.8).clamp(0.0, 1.0);
         s.heat = heat;
         s.time = time.elapsed_secs_wrapped();
         s.damage = fx.damage;

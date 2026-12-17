@@ -2,12 +2,12 @@ use bevy::{
     prelude::*,
     window::{CursorOptions, PrimaryWindow},
 };
-use kickback_sim::{Input, net::ClientMsg};
+use kickback_sim::{Input, artillery, net::ClientMsg, rules::STRIKE_COST};
 
 use crate::{
     LocalPlayer, Sim, TickSet,
     camera::{CursorWorld, FreeLook, ViewWidth},
-    net_client::ToServer,
+    net_client::{NetStatus, ToServer},
 };
 
 pub struct InputPlugin;
@@ -16,7 +16,7 @@ impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, hide_cursor)
             .add_systems(FixedUpdate, send_input.in_set(TickSet::Input))
-            .add_systems(Update, spectate);
+            .add_systems(Update, (spectate, call_strike));
     }
 }
 
@@ -104,5 +104,24 @@ fn spectate(
     *at = at.clamp(Vec2::ZERO, Vec2::new(map.width, 4000.0));
     if mouse.just_pressed(MouseButton::Left) && spectator.strike_in <= 0.0 {
         out.write(ToServer(ClientMsg::Strike { x: cursor.0.x }));
+    }
+}
+
+/// T calls an artillery strike at the cursor for spree points.
+fn call_strike(
+    keys: Res<ButtonInput<KeyCode>>,
+    cursor: Res<CursorWorld>,
+    me: Res<LocalPlayer>,
+    mut sim: ResMut<Sim>,
+    online: Option<Res<NetStatus>>,
+    mut out: MessageWriter<ToServer>,
+) {
+    if !keys.just_pressed(KeyCode::KeyT) || !sim.0.soldier(me.0).is_some_and(|s| s.alive && s.spree >= STRIKE_COST) {
+        return;
+    }
+    if online.is_some() {
+        out.write(ToServer(ClientMsg::Strike { x: cursor.0.x }));
+    } else {
+        artillery::call(&mut sim.0, me.0, cursor.0.x);
     }
 }

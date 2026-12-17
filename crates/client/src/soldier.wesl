@@ -8,6 +8,7 @@ import bevy_render::color_operations::linear_to_srgb;
 import bevy_render::color_operations::linear_rgb_to_oklab;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> tint: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> wet: vec4<f32>;
 
 // The low sun behind the city, and the sky above.
 const SUN: vec3<f32> = vec3<f32>(1.25, 0.62, 0.30);
@@ -23,7 +24,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let edge = smoothstep(0.8, 1.0, length(n));
     let dir = n / max(length(n), 1e-4);
     let rim = SUN * pow(max(dot(dir, SUN_DIR), 0.0), 3.0) * 0.22 + SKY * max(dot(dir, SKY_DIR), 0.0) * 0.1;
-    var color = vec4<f32>(in.color.rgb * tint.rgb + rim * edge * tint.a, 1.0);
+    let sheen = SKY * max(dot(dir, SKY_DIR), 0.0) * 0.35 * wet.x;
+    var color = vec4<f32>(in.color.rgb * tint.rgb * (1.0 - 0.25 * wet.x) + (rim + sheen) * edge * tint.a, 1.0);
 
 @if(TONEMAP_IN_SHADER)
     color = tonemapping::tone_mapping(color, view.color_grading);

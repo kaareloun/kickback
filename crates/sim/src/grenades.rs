@@ -218,7 +218,7 @@ fn explode(world: &mut World, g: &Grenade) {
         s.vel += dir * KNOCKBACK * near;
         world.events.push(Event::Hit { victim: s.id, attacker: g.owner, pos: center, dir, zone: HitZone::Torso, damage });
         if s.health <= 0.0 {
-            // A thrower who kills himself gets no kill and no money.
+            // A thrower who kills himself gets no kill and no spree point.
             let killer = (s.id != g.owner).then_some(g.owner);
             crate::combat::kill(world, i, killer, g.weapon, None, Vec2::ZERO);
         }

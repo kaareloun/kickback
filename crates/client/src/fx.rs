@@ -22,12 +22,15 @@ use kickback_sim::{
 
 const ROCKET_SMOKE_EVERY: f32 = 0.012;
 
-use crate::{LocalPlayer, Scatter, ScatterKind, Sim, SimEvent, camera::{CursorWorld, Shake}, graphics::Graphics, sight::Seen, z};
+use crate::{LocalPlayer, Scatter, ScatterKind, Sim, SimEvent, camera::{CursorWorld, Shake}, graphics::Graphics, lighting::LightFlash, sight::Seen, weather::Weather, z};
 
 const MAX_SPARKS: usize = 400;
 const MAX_PUFFS: usize = 1400;
 const MAX_CASINGS: usize = 200;
 const MAX_CHIPS: usize = 900;
+const MAX_PRINTS: usize = 240;
+/// Seconds a boot print stays in the mud.
+const PRINT_LIFE: f32 = 30.0;
 const MAX_BLOCKS: usize = 400;
 const GRAVITY: f32 = 900.0;
 const MAX_SCORCHES: usize = 16;
@@ -167,7 +170,77 @@ struct Fx {
     blocks: Vec<Bit>,
     /// Rubble heaps that still smoke: middle, half width, seconds left.
     smolders: Vec<(Vec2, f32, f32)>,
+    lamps: Vec<Lamp>,
+    birds: Vec<Bird>,
+    /// Boot prints in wet ground: where, seconds old.
+    prints: Vec<(Vec2, f32)>,
+    /// x of each soldier's last boot print.
+    strides: HashMap<PlayerId, f32>,
+    /// Map seed and revision the lamps were hung for.
+    lamps_for: Option<(u64, u32)>,
 }
+
+/// A bare bulb on a cord under a ceiling. Blasts set it swinging and flickering.
+struct Lamp {
+    anchor: Vec2,
+    angle: f32,
+    spin: f32,
+    flicker: f32,
+}
+
+const CORD: f32 = 46.0;
+
+/// A crow on a roof. Shots and blasts nearby send the flock up and away; it comes back later.
+struct Bird {
+    perch: Vec2,
+    pos: Vec2,
+    vel: Vec2,
+    /// Seconds until it lands on its perch again, 0 while perched.
+    away: f32,
+    phase: f32,
+}
+
+/// A few crows on each roof.
+fn perch_birds(map: &Map) -> Vec<Bird> {
+    let mut rng = fastrand::Rng::with_seed(map.seed);
+    let mut birds = Vec::new();
+    for &(lo, hi) in &map.backdrops {
+        for _ in 0..rng.usize(2..6) {
+            let x = rng.f32() * (hi.x - lo.x) + lo.x;
+            let Some(roof) = map.raycast(Vec2::new(x, hi.y + 400.0), Vec2::new(x, lo.y)) else { continue };
+            birds.push(Bird { perch: roof.point, pos: roof.point, vel: Vec2::ZERO, away: 0.0, phase: rng.f32() * TAU });
+        }
+    }
+    birds
+}
+
+impl Lamp {
+    fn bulb(&self) -> Vec2 {
+        self.anchor + Vec2::from_angle(self.angle).rotate(Vec2::new(0.0, -CORD))
+    }
+}
+
+/// One lamp under each ceiling of each standing house, two in wide rooms.
+fn hang_lamps(map: &Map, old: &[Lamp]) -> Vec<Lamp> {
+    let mut lamps = Vec::new();
+    for &(lo, hi) in &map.backdrops {
+        let spots = if hi.x - lo.x > 600.0 { vec![lo.x + (hi.x - lo.x) / 3.0, hi.x - (hi.x - lo.x) / 3.0] } else { vec![(lo.x + hi.x) / 2.0] };
+        for x in spots {
+            let mut y = lo.y + 10.0;
+            while y + 120.0 < hi.y {
+                let Some(hit) = map.raycast(Vec2::new(x, y), Vec2::new(x, hi.y + 40.0)) else { break };
+                if hit.point.y - y > 110.0 {
+                    let kept = old.iter().find(|l| l.anchor.distance(hit.point) < 1.0);
+                    let (angle, spin) = kept.map_or((0.0, 0.0), |l| (l.angle, l.spin));
+                    lamps.push(Lamp { anchor: hit.point, angle, spin, flicker: 0.0 });
+                }
+                y = hit.point.y + 1.0;
+            }
+        }
+    }
+    lamps
+}
+
 
 fn set_limits(graphics: Res<Graphics>, mut fx: ResMut<Fx>) {
     fx.max_puffs = (MAX_PUFFS as f32 * graphics.particles()) as usize;
@@ -228,6 +301,31 @@ fn empty_mesh() -> Mesh {
     mesh
 }
 
+/// A puff of dust at the feet, with flecks of mud when it rains.
+fn kick(fx: &mut Fx, feet: Vec2, vel: Vec2, size: f32, rain: f32) {
+    let life = rand(0.6, 1.1);
+    let dust = Vec4::new(0.34, 0.29, 0.22, 0.22 * (1.0 - 0.7 * rain));
+    let puff = Puff { pos: feet + Vec2::Y * 3.0, vel, size, grow: size * 1.6, drift: Vec2::new(0.0, 6.0), color: dust, life, max_life: life };
+    push(&mut fx.puffs, fx.max_puffs, puff);
+    if rain > 0.3 {
+        for _ in 0..2 {
+            let chip = Bit {
+                pos: feet + Vec2::Y * 2.0,
+                vel: Vec2::new(vel.x * rand(1.5, 3.0), rand(80.0, 180.0)),
+                angle: rand(0.0, TAU),
+                spin: rand(-12.0, 12.0),
+                size: Vec2::splat(rand(1.5, 2.6)),
+                color: Vec4::new(0.07, 0.05, 0.035, 1.0),
+                bounces: 0,
+                resting: false,
+                life: rand(1.0, 2.0),
+                fade: 1.0,
+            };
+            push(&mut fx.chips, MAX_CHIPS, chip);
+        }
+    }
+}
+
 fn rand(lo: f32, hi: f32) -> f32 {
     lo + fastrand::f32() * (hi - lo)
 }
@@ -248,6 +346,8 @@ fn spawn_from_events(
     mut shake: ResMut<Shake>,
     mut seen_rubble: Local<Option<usize>>,
     mut scatters: MessageReader<Scatter>,
+    time: Res<Time>,
+    weather: Res<Weather>,
 ) {
     for s in scatters.read() {
         scatter(&mut fx, s);
@@ -255,6 +355,26 @@ fn spawn_from_events(
     let me_pos = sim.0.soldier(me.0).map(|s| s.pos);
     let events: Vec<&Event> = events.read().map(|e| &e.0).collect();
     let blasts: Vec<Vec2> = events.iter().filter_map(|e| if let Event::Explosion { pos, .. } | Event::StrikeLanded { pos } = **e { Some(pos) } else { None }).collect();
+    let map_key = (sim.0.map.seed, sim.0.map.revision);
+    if fx.lamps_for != Some(map_key) {
+        fx.lamps = hang_lamps(&sim.0.map, &fx.lamps);
+        if fx.lamps_for.is_none_or(|(seed, _)| seed != map_key.0) {
+            fx.birds = perch_birds(&sim.0.map);
+        }
+        fx.lamps_for = Some(map_key);
+    }
+    let dt = time.delta_secs().min(0.05);
+    for lamp in &mut fx.lamps {
+        for b in &blasts {
+            let d = lamp.anchor - *b;
+            let near = (1.0 - d.length() / 1100.0).max(0.0);
+            lamp.spin += d.x.signum() * near * 7.0;
+            lamp.flicker = lamp.flicker.max(near * 2.5);
+        }
+        lamp.spin += (-9.0 * lamp.angle.sin() - 0.5 * lamp.spin) * dt;
+        lamp.angle = (lamp.angle + lamp.spin * dt).clamp(-1.4, 1.4);
+        lamp.flicker = (lamp.flicker - dt).max(0.0);
+    }
     // Blocks that broke or fell come down as chunks in a cloud of dust. A new round starts a new map.
     let rubble = &sim.0.map.rubble;
     if let Some(fresh) = seen_rubble.and_then(|n| rubble.get(n..)) {
@@ -271,7 +391,7 @@ fn spawn_from_events(
         }
     }
     *seen_rubble = Some(rubble.len());
-    for event in events {
+    for &event in &events {
         match *event {
             Event::Shot { shooter, muzzle, dir, weapon } => {
                 shot(&mut fx, muzzle, dir, weapon);
@@ -291,6 +411,15 @@ fn spawn_from_events(
                         WeaponKind::Shotgun | WeaponKind::SawnOff => 0.22,
                         WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => 0.3,
                     };
+                    // The view kicks back against the shot.
+                    let kick = match weapon {
+                        WeaponKind::Minigun => 1.5,
+                        WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Vector => 3.0,
+                        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Revolver => 5.0,
+                        WeaponKind::Shotgun | WeaponKind::SawnOff => 12.0,
+                        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => 16.0,
+                    };
+                    shake.punch(-dir * kick);
                 }
             }
             Event::Impact { pos, normal, weapon } => {
@@ -322,7 +451,63 @@ fn spawn_from_events(
                 fx.glows.push(glow(GlowKind::Light(1100.0), 1.0, 0.6));
                 fx.glows.push(glow(GlowKind::Ring, 320.0, 0.25));
             }
+            Event::Landed { id, speed } if speed > 280.0 => {
+                if id == me.0 {
+                    shake.punch(Vec2::new(0.0, -(speed * 0.03).min(24.0)));
+                }
+                if let Some(s) = sim.0.soldier(id) {
+                    let k = ((speed - 280.0) / 500.0).clamp(0.2, 1.0);
+                    for side in [-1.0, 1.0] {
+                        kick(&mut fx, s.pos, Vec2::new(side * rand(60.0, 140.0) * k, rand(10.0, 40.0)), 10.0 + 10.0 * k, weather.0.rain);
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+    let noises: Vec<Vec2> = events
+        .iter()
+        .filter_map(|e| match **e {
+            Event::Shot { muzzle, .. } => Some(muzzle),
+            Event::Explosion { pos, .. } | Event::StrikeLanded { pos } => Some(pos),
+            _ => None,
+        })
+        .collect();
+    for b in &mut fx.birds {
+        if b.away <= 0.0 {
+            if let Some(n) = noises.iter().find(|n| n.distance(b.perch) < 1100.0) {
+                let away = (b.perch.x - n.x).signum();
+                b.vel = Vec2::new(away * rand(140.0, 260.0), rand(160.0, 280.0));
+                b.away = rand(35.0, 70.0);
+            }
+            continue;
+        }
+        b.away -= dt;
+        b.phase += dt * 15.0;
+        b.vel.y += (40.0 - b.vel.y) * dt * 0.6;
+        b.pos += b.vel * dt;
+        if b.away <= 0.0 {
+            b.pos = b.perch;
+        }
+    }
+    for p in &mut fx.prints {
+        p.1 += dt;
+    }
+    fx.prints.retain(|p| p.1 < PRINT_LIFE);
+    if weather.0.rain > 0.3 {
+        for s in sim.0.soldiers.iter().filter(|s| s.alive && s.grounded) {
+            let last = *fx.strides.entry(s.id).or_insert(s.pos.x);
+            if (s.pos.x - last).abs() > 26.0 {
+                fx.strides.insert(s.id, s.pos.x);
+                push(&mut fx.prints, MAX_PRINTS, (s.pos, 0.0));
+            }
+        }
+    }
+    // Running feet kick up dust, or mud when the ground is wet. Water splashes are in water.rs.
+    for s in sim.0.soldiers.iter().filter(|s| s.alive && s.grounded && s.vel.x.abs() > 180.0) {
+        let wading = kickback_sim::water::water_at(&sim.0.map, &sim.0.water, s.pos.x).is_some_and(|l| s.pos.y < l + 2.0);
+        if !wading && fastrand::f32() < dt * 7.0 {
+            kick(&mut fx, s.pos, Vec2::new(-s.vel.x.signum() * rand(20.0, 60.0), rand(8.0, 30.0)), 7.0, weather.0.rain);
         }
     }
 }
@@ -1100,6 +1285,7 @@ fn draw(
     scorch_mesh: Single<&Mesh2d, With<ScorchMesh>>,
     time: Res<Time>,
     mut windup: Local<f32>,
+    mut lights: MessageWriter<LightFlash>,
 ) {
     let alpha = fixed.overstep_fraction();
     let mut glow = Batch::default();
@@ -1119,8 +1305,16 @@ fn draw(
                 glow.streak(g.pos, tail, 1.3 * g.scale, c, c * Vec4::new(0.5, 0.25, 0.1, 0.0));
             }
             GlowKind::Light(radius) => {
-                glow.sprite(g.pos, radius * 2.0, Vec4::new(0.55, 0.22, 0.06, 0.45 * f));
-                glow.sprite(g.pos, radius * 0.7, Vec4::new(0.9, 0.42, 0.12, 0.5 * f));
+                // Big lights from blasts and fires light the scene with shadows. The sprite is only the glow in the air.
+                let haze = if radius >= 200.0 {
+                    let color = LinearRgba::rgb(1.0, 0.5, 0.2) * 5.0 * f;
+                    lights.write(LightFlash { pos: g.pos, color, radius: (radius * 1.5).min(2400.0), life: 0.0 });
+                    0.4
+                } else {
+                    1.0
+                };
+                glow.sprite(g.pos, radius * 2.0, Vec4::new(0.55, 0.22, 0.06, 0.45 * f * haze));
+                glow.sprite(g.pos, radius * 0.7, Vec4::new(0.9, 0.42, 0.12, 0.5 * f * haze));
             }
             GlowKind::Flash(kind) => flash(&mut glow, g.pos, g.dir, g.scale, kind, f),
             GlowKind::Blast => {
@@ -1162,6 +1356,36 @@ fn draw(
     }
 
     let mut solid = Batch::default();
+    for b in fx.birds.iter().filter(|b| (b.pos - cursor.0).length() < 2500.0) {
+        let ink = Vec4::new(0.025, 0.025, 0.03, 1.0);
+        if b.away <= 0.0 {
+            solid.solid(b.pos + Vec2::new(0.0, 3.0), Vec2::new(8.0, 4.0), 0.1, ink);
+            solid.solid(b.pos + Vec2::new(4.0, 5.5), Vec2::new(3.0, 3.0), 0.0, ink);
+            solid.solid(b.pos + Vec2::new(6.0, 5.5), Vec2::new(2.5, 1.0), 0.0, ink);
+        } else {
+            let flap = b.phase.sin() * 0.7;
+            let dir = b.vel.x.signum();
+            solid.solid(b.pos, Vec2::new(7.0, 3.0), 0.0, ink);
+            for side in [-1.0, 1.0] {
+                let a = side * (0.25 + flap);
+                let tip = b.pos + Vec2::new(side * 6.0 * a.cos().abs() * dir.abs(), 6.0 * a.sin() * side);
+                solid.solid((b.pos + tip) / 2.0, Vec2::new(8.0, 1.6), (tip - b.pos).to_angle(), ink);
+            }
+        }
+    }
+    for lamp in &fx.lamps {
+        if (lamp.anchor - cursor.0).length() > 2000.0 {
+            continue;
+        }
+        let bulb = lamp.bulb();
+        solid.solid((lamp.anchor + bulb) / 2.0, Vec2::new(1.6, CORD), lamp.angle, Vec4::new(0.05, 0.05, 0.05, 1.0));
+        solid.solid(bulb + Vec2::from_angle(lamp.angle).rotate(Vec2::new(0.0, 3.0)), Vec2::new(5.0, 6.0), lamp.angle, Vec4::new(0.09, 0.08, 0.07, 1.0));
+        // A shaken bulb stutters for a moment.
+        let on = if lamp.flicker > 0.0 && fastrand::f32() < 0.35 * lamp.flicker.min(1.0) { 0.15 } else { 1.0 };
+        glow.sprite(bulb, 10.0, Vec4::new(6.0, 4.2, 2.2, on));
+        glow.sprite(bulb, 70.0, Vec4::new(0.9, 0.5, 0.2, 0.25 * on));
+        lights.write(LightFlash { pos: bulb, color: LinearRgba::rgb(1.0, 0.68, 0.38) * 1.7 * on, radius: 420.0, life: 0.0 });
+    }
     for p in &fx.puffs {
         let f = p.life / p.max_life;
         // Fades in quickly, then out slowly.
@@ -1220,6 +1444,10 @@ fn draw(
     }
     let mut scorch = Batch::default();
     contact_shadows(&sim.0.map, &mut scorch);
+    for &(at, age) in &fx.prints {
+        let fade = 1.0 - age / PRINT_LIFE;
+        scorch.solid(at + Vec2::new(0.0, 1.0), Vec2::new(9.0, 2.2), 0.0, Vec4::new(0.02, 0.015, 0.01, 0.55 * fade));
+    }
     for s in &fx.scorches {
         let fade = (1.0 - s.age / SCORCH_LIFE).min(1.0);
         for &(c, size, _, color) in &s.blobs {

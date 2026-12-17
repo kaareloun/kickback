@@ -24,7 +24,6 @@ pub use crate::map::{FOB_REACH, FOBS};
 const CAPTURE_SECONDS: f32 = 10.0;
 const MAX_CAPTURERS: i32 = 3;
 /// Paid to each soldier at a FOB when the team takes it.
-const CAPTURE_MONEY: u32 = 300;
 pub const KILL_SCORE: u32 = 1;
 /// Each soldier in the area when the FOB turns gets this many points.
 const CAPTURE_SCORE: u32 = 3;
@@ -76,12 +75,10 @@ const OWN_GUN_REACH: f32 = 150.0;
 /// A falling building also crushes who stands in its doorways.
 const WALL_REACH: f32 = 25.0;
 
-pub const START_MONEY: u32 = 800;
-pub const MAX_MONEY: u32 = 16000;
-const WIN_MONEY: u32 = 3250;
-const LOSS_MONEY: u32 = 1400;
-const LOSS_STEP: u32 = 500;
-const MAX_LOSS_STEPS: u32 = 4;
+/// Kill-spree points a soldier can hold. A kill or a capture adds one, death clears them.
+pub const MAX_SPREE: u32 = 10;
+/// Spree points an artillery strike costs.
+pub const STRIKE_COST: u32 = 4;
 
 /// Match rules that run before anything moves: bots, sectors, round ends and spawns.
 pub fn update(world: &mut World) {
@@ -231,7 +228,7 @@ fn capture(world: &mut World) {
         world.territory[k] = (before + push).clamp(-1.0, 1.0);
         if world.territory[k] == sign(team) && before != sign(team) {
             for s in world.soldiers.iter_mut().filter(|s| s.alive && s.team == team && fob_at(&world.map, s.pos) == Some(k)) {
-                s.money = (s.money + CAPTURE_MONEY).min(MAX_MONEY);
+                s.spree = (s.spree + 1).min(MAX_SPREE);
                 s.score += CAPTURE_SCORE;
             }
             world.events.push(Event::Captured { fob: k as u8, team });
@@ -339,14 +336,6 @@ fn end_round_if_decided(world: &mut World) {
         _ if red > blue => Team::Red,
         _ => Team::Blue,
     };
-    let loser = winner.other();
-    let streak = world.loss_streak[loser.index()].min(MAX_LOSS_STEPS);
-    for s in &mut world.soldiers {
-        let pay = if s.team == winner { WIN_MONEY } else { LOSS_MONEY + LOSS_STEP * streak };
-        s.money = (s.money + pay).min(MAX_MONEY);
-    }
-    world.loss_streak[winner.index()] = 0;
-    world.loss_streak[loser.index()] += 1;
     world.score[winner.index()] += 1;
     world.round_over_in = if match_decided(world) {
         MATCH_OVER_SECONDS
@@ -412,7 +401,7 @@ pub fn half_time(world: &World) -> bool {
     world.score[0] + world.score[1] == HALF_ROUNDS
 }
 
-/// A fresh map. Survivors keep their weapons, the dead start with a pistol. A won match or the half resets the money.
+/// A fresh map. Survivors keep their weapons, the dead start with a pistol. A won match or the half clears the spree points.
 fn new_round(world: &mut World) {
     let match_over = match_decided(world);
     let half = half_time(world);
@@ -428,9 +417,8 @@ fn new_round(world: &mut World) {
         world.attackers = world.attackers.other();
     }
     if match_over || half {
-        world.loss_streak = [0, 0];
         for s in &mut world.soldiers {
-            s.money = START_MONEY;
+            s.spree = 0;
             s.alive = false;
         }
     }
@@ -494,18 +482,12 @@ fn spawn(world: &mut World, i: usize) {
     world.events.push(Event::Spawned { id: s.id, pos: s.pos });
 }
 
-/// Bots buy the best primary they can afford, with some luck in the pick. They throw no grenades.
+/// Bots pick a free primary at random. They throw no grenades.
 fn bot_buys(s: &mut crate::Soldier, rng: &mut fastrand::Rng) {
     if !s.has_primary() {
-        let mut affordable: Vec<WeaponKind> = WeaponKind::PRIMARIES.into_iter().filter(|k| k.price() <= s.money).collect();
-        affordable.sort_by_key(|k| k.price());
-        let best = &affordable[affordable.len().saturating_sub(3)..];
-        if !best.is_empty() {
-            let kind = best[rng.usize(..best.len())];
-            s.money -= kind.price();
-            s.weapon = WeaponState::new(kind);
-            s.using_secondary = false;
-        }
+        let free: Vec<WeaponKind> = WeaponKind::PRIMARIES.into_iter().filter(|k| k.price() == 0).collect();
+        s.weapon = WeaponState::new(free[rng.usize(..free.len())]);
+        s.using_secondary = false;
     }
 }
 
@@ -564,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_soldier_takes_a_fob_and_gets_paid() {
+    fn a_lone_soldier_takes_a_fob_and_earns_a_spree_point() {
         let (mut world, a, _) = duel();
         put_at_fob(&mut world, a, 1);
         let mut captured = false;
@@ -574,7 +556,7 @@ mod tests {
         }
         assert!(captured);
         assert_eq!(owner(&world, 1), Some(Team::Red));
-        assert_eq!(world.soldier(a).unwrap().money, START_MONEY + CAPTURE_MONEY);
+        assert_eq!(world.soldier(a).unwrap().spree, 1);
         assert_eq!(world.soldier(a).unwrap().score, CAPTURE_SCORE);
     }
 
@@ -597,8 +579,6 @@ mod tests {
         world.territory[2] = -0.5;
         update(&mut world);
         assert_eq!(world.score, [0, 1]);
-        let paid = |id| world.soldier(id).unwrap().money;
-        assert_eq!((paid(a), paid(d)), (START_MONEY + LOSS_MONEY, START_MONEY + WIN_MONEY));
         let art = [0b1010_0101; 20];
         assert!(!edit_banner(&mut world, a, Edit::Flag(art)), "the losers do not draw");
         assert!(edit_banner(&mut world, d, Edit::Flag(art)));

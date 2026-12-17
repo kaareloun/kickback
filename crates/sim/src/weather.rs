@@ -42,15 +42,16 @@ const fn kind(rain: f32, fog: f32, gloom: f32, wind: f32, storm: f32) -> Weather
 }
 
 /// Clear sky comes up most often.
+/// Kept mild: thick fog and dark storms were hard on the eyes.
 const KINDS: [Weather; 8] = [
     kind(0.0, 0.0, 0.0, 0.2, 0.0),
     kind(0.0, 0.0, 0.0, 0.3, 0.0),
-    kind(0.0, 0.1, 0.5, 0.4, 0.0),
-    kind(0.6, 0.1, 0.6, 0.5, 0.0),
-    kind(0.35, 0.0, 0.4, 0.3, 0.0),
-    kind(1.0, 0.2, 1.0, 1.0, 1.0),
-    kind(0.0, 1.0, 0.3, 0.05, 0.0),
-    kind(0.15, 0.7, 0.5, 0.1, 0.0),
+    kind(0.0, 0.05, 0.3, 0.4, 0.0),
+    kind(0.45, 0.05, 0.35, 0.5, 0.0),
+    kind(0.3, 0.0, 0.25, 0.3, 0.0),
+    kind(0.7, 0.1, 0.55, 0.8, 1.0),
+    kind(0.0, 0.35, 0.2, 0.05, 0.0),
+    kind(0.15, 0.25, 0.3, 0.1, 0.0),
 ];
 
 fn hash(n: u64) -> u64 {

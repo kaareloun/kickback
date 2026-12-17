@@ -530,8 +530,8 @@ mod tests {
                     let ids: Vec<_> = snap.soldiers.iter().map(|s| s.id).collect();
                     a_sees_both = ids.contains(&a_id) && ids.contains(&b_id) && snap.last_input_tick_for_you == 3;
                     if a_sees_both {
-                        assert!(snap.soldiers.iter().find(|s| s.id == a_id).unwrap().money.is_some());
-                        assert!(snap.soldiers.iter().find(|s| s.id == b_id).unwrap().money.is_none());
+                        assert!(snap.soldiers.iter().find(|s| s.id == a_id).unwrap().spree.is_some());
+                        assert!(snap.soldiers.iter().find(|s| s.id == b_id).unwrap().spree.is_none());
                     }
                 }
                 ServerMsg::PlayerList(list) if list.iter().any(|p| p.id == b_id) => {

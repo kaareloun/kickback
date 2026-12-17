@@ -7,6 +7,7 @@ use bevy::{
 use kickback_sim::{
     GRENADE_LIMIT, GrenadeKind, PlayerId, Soldier, Team, WeaponKind, World,
     net::ClientMsg,
+    rules::MAX_SPREE,
     shop::{self, Cosmetic, Loadout, Slot},
     weapons::WeaponStats,
 };
@@ -18,10 +19,14 @@ use crate::{
 
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
 const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
-const FAINT: Color = Color::srgba(0.93, 0.92, 0.88, 0.14);
-const RUST: Color = Color::srgb(0.78, 0.34, 0.24);
-const SLATE: Color = Color::srgb(0.47, 0.58, 0.76);
+const FAINT: Color = Color::srgba(0.93, 0.92, 0.88, 0.16);
+const RUST: Color = Color::srgb(0.84, 0.38, 0.27);
+const SLATE: Color = Color::srgb(0.5, 0.62, 0.84);
+const GOLD: Color = Color::srgb(0.93, 0.74, 0.36);
+const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
 const SHADE: Color = Color::srgb(0.02, 0.025, 0.03);
+const OPEN_TIME: f32 = 0.2;
+const CLOSE_TIME: f32 = 0.14;
 
 pub struct ShopUiPlugin;
 
@@ -30,7 +35,7 @@ impl Plugin for ShopUiPlugin {
         app.init_resource::<ShopOpen>()
             .init_resource::<Tab>()
             .add_systems(Startup, (setup, demo))
-            .add_systems(Update, (toggle, keys_pick, rebuild, hover, buy_clock).chain())
+            .add_systems(Update, (toggle, keys_pick, slide, rebuild, fade, hover).chain())
             .add_observer(on_click);
     }
 }
@@ -59,7 +64,8 @@ impl Tab {
 
 #[derive(Clone, Copy)]
 enum Action {
-    Buy(Cosmetic),
+    /// Unlocks a look and puts it on.
+    Wear(Cosmetic),
     BuyWeapon(WeaponKind),
     BuyGrenade(GrenadeKind),
     Equip(Cosmetic),
@@ -75,92 +81,113 @@ enum Press {
 #[derive(Component)]
 struct ShopButton(Press, Color, Color);
 
+/// How far the menu has slid in, 0 to 1.
 #[derive(Component)]
-struct ShopRoot;
-
-#[derive(Component)]
-struct BuyClock;
+struct ShopRoot(f32);
 
 /// Offline only. Online the server applies the action.
 fn act(world: &mut World, me: PlayerId, action: Action) {
-    // The shop shows only valid actions, so an error here changes nothing worth showing.
+    // The menu shows only valid actions, so an error here changes nothing worth showing.
     let _ = match action {
-        Action::Buy(item) => shop::buy(world, me, item),
+        Action::Wear(item) => shop::buy(world, me, item).and_then(|_| shop::equip(world, me, item)),
         Action::BuyWeapon(kind) => shop::buy_weapon(world, me, kind),
         Action::BuyGrenade(kind) => shop::buy_grenade(world, me, kind),
         Action::Equip(cosmetic) => shop::equip(world, me, cosmetic),
     };
 }
 
-fn client_msg(action: Action) -> ClientMsg {
+fn client_msgs(action: Action) -> Vec<ClientMsg> {
+    let equip = |c: Cosmetic| ClientMsg::Equip { slot: c.slot as u8, style: c.style };
     match action {
-        Action::Buy(item) => {
-            let index = shop::catalog().iter().position(|i| i.cosmetic == item).expect("shop shows only catalog items");
-            ClientMsg::Buy { item: index as u16 }
+        Action::Wear(item) => {
+            let index = shop::catalog().iter().position(|i| i.cosmetic == item).expect("menu shows only catalog items");
+            vec![ClientMsg::Buy { item: index as u16 }, equip(item)]
         }
-        Action::BuyWeapon(weapon) => ClientMsg::BuyWeapon { weapon },
-        Action::BuyGrenade(kind) => ClientMsg::BuyGrenade { kind },
-        Action::Equip(cosmetic) => ClientMsg::Equip { slot: cosmetic.slot as u8, style: cosmetic.style },
+        Action::BuyWeapon(weapon) => vec![ClientMsg::BuyWeapon { weapon }],
+        Action::BuyGrenade(kind) => vec![ClientMsg::BuyGrenade { kind }],
+        Action::Equip(cosmetic) => vec![equip(cosmetic)],
     }
 }
 
-/// `KICKBACK_SHOP_DEMO=weapons|cosmetics` opens the shop with a few things picked, for `--shot`.
+/// `KICKBACK_SHOP_DEMO=weapons|cosmetics` opens the menu with a few things picked, for `--shot`.
 fn demo(mut open: ResMut<ShopOpen>, mut tab: ResMut<Tab>, mut sim: ResMut<Sim>, me: Res<LocalPlayer>) {
     let Ok(value) = std::env::var("KICKBACK_SHOP_DEMO") else { return };
     open.0 = true;
     *tab = if value == "cosmetics" { Tab::Cosmetics } else { Tab::Weapons };
     let s = sim.0.soldier_mut(me.0).unwrap();
-    s.money = 9000;
+    s.spree = 3;
     s.alive = true;
-    let camo = Cosmetic { slot: Slot::Camo, style: 1 };
-    act(&mut sim.0, me.0, Action::Buy(camo));
-    act(&mut sim.0, me.0, Action::Equip(camo));
+    act(&mut sim.0, me.0, Action::Wear(Cosmetic { slot: Slot::Camo, style: 1 }));
     act(&mut sim.0, me.0, Action::BuyWeapon(WeaponKind::Rifle));
     act(&mut sim.0, me.0, Action::BuyGrenade(GrenadeKind::Frag));
     act(&mut sim.0, me.0, Action::BuyGrenade(GrenadeKind::Smoke));
-    sim.0.soldier_mut(me.0).unwrap().money = 3150;
+}
+
+fn backdrop(alpha: f32) -> BackgroundGradient {
+    // Dark behind the panel on the left, clear on the right, so the game stays in view.
+    BackgroundGradient::from(LinearGradient::to_right(vec![
+        ColorStop::percent(SHADE.with_alpha(0.88 * alpha), 0.0),
+        ColorStop::percent(SHADE.with_alpha(0.72 * alpha), 45.0),
+        ColorStop::percent(SHADE.with_alpha(0.0), 80.0),
+    ]))
 }
 
 fn setup(mut commands: Commands) {
     commands.spawn((
-        ShopRoot,
+        ShopRoot(0.0),
         Node {
             position_type: PositionType::Absolute,
             width: percent(100),
             height: percent(100),
             flex_direction: FlexDirection::Column,
-            padding: UiRect::new(px(72), px(72), px(48), px(48)),
+            padding: UiRect::new(px(72), px(72), px(48), px(40)),
             display: Display::None,
             ..default()
         },
-        // Dark behind the panel on the left, clear on the right, so the game stays in view.
-        BackgroundGradient::from(LinearGradient::to_right(vec![
-            ColorStop::percent(SHADE.with_alpha(0.86), 0.0),
-            ColorStop::percent(SHADE.with_alpha(0.7), 45.0),
-            ColorStop::percent(SHADE.with_alpha(0.0), 80.0),
-        ])),
+        backdrop(0.0),
         GlobalZIndex(100),
     ));
 }
 
 /// B opens and closes it.
-fn toggle(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut open: ResMut<ShopOpen>,
-    mut root: Single<&mut Node, With<ShopRoot>>,
-    cursor: Option<Single<&mut CursorOptions, With<PrimaryWindow>>>,
-) {
+fn toggle(keys: Res<ButtonInput<KeyCode>>, mut open: ResMut<ShopOpen>, cursor: Option<Single<&mut CursorOptions, With<PrimaryWindow>>>) {
     if keys.just_pressed(KeyCode::KeyB) {
         open.0 = !open.0;
     } else if open.0 && keys.just_pressed(KeyCode::Escape) {
         open.0 = false;
     }
-    if !open.is_changed() {
+    if open.is_changed()
+        && let Some(mut cursor) = cursor
+    {
+        cursor.visible = open.0;
+    }
+}
+
+/// Slides the menu in from the left and fades the backdrop with it.
+fn slide(time: Res<Time>, open: Res<ShopOpen>, root: Single<(&mut ShopRoot, &mut Node, &mut BackgroundGradient)>) {
+    let (mut root, mut node, mut gradient) = root.into_inner();
+    let step = time.delta_secs() / if open.0 { OPEN_TIME } else { -CLOSE_TIME };
+    let t = (root.0 + step).clamp(0.0, 1.0);
+    if t == root.0 {
         return;
     }
-    root.display = if open.0 { Display::Flex } else { Display::None };
-    if let Some(mut cursor) = cursor {
-        cursor.visible = open.0;
+    root.0 = t;
+    node.display = if t > 0.0 { Display::Flex } else { Display::None };
+    *gradient = backdrop(ease(t));
+}
+
+fn ease(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn fade(
+    root: Single<(Entity, &ShopRoot)>,
+    children: Query<&Children>,
+    mut colors: Query<(Option<&mut TextColor>, Option<&mut BackgroundColor>, Option<&mut BorderColor>, Option<&mut TextShadow>)>,
+) {
+    let (entity, root) = *root;
+    if root.0 > 0.0 && root.0 < 1.0 {
+        crate::fade_tree(entity, ease(root.0), &children, &mut colors);
     }
 }
 
@@ -190,12 +217,25 @@ fn on_click(
 /// Online the server decides. The change is also made here so the menu answers at once.
 fn apply(world: &mut World, me: PlayerId, action: Action, online: bool, to_server: &mut MessageWriter<ToServer>) {
     if online {
-        to_server.write(ToServer(client_msg(action)));
+        to_server.write_batch(client_msgs(action).into_iter().map(ToServer));
     }
     act(world, me, action);
 }
 
-/// Left and right arrows switch tabs. On the weapons tab 1 to 9 buy a primary, Shift with 1 to 4 a pistol, Shift with 5 to 7 a grenade.
+/// The free weapons of one slot, in key order.
+fn free(kinds: &[WeaponKind]) -> Vec<WeaponKind> {
+    kinds.iter().copied().filter(|k| k.price() == 0).collect()
+}
+
+/// Weapons that cost spree points, cheapest first.
+fn rewards() -> Vec<WeaponKind> {
+    let mut all: Vec<WeaponKind> = WeaponKind::PRIMARIES.iter().chain(&WeaponKind::SECONDARIES).copied().filter(|k| k.price() > 0).collect();
+    all.sort_by_key(|k| k.price());
+    all
+}
+
+/// Left and right arrows switch tabs. On the weapons tab 1 to 9 pick a primary, Shift with a number a sidearm or grenade,
+/// Ctrl with a number a spree reward.
 fn keys_pick(
     keys: Res<ButtonInput<KeyCode>>,
     open: Res<ShopOpen>,
@@ -216,7 +256,7 @@ fn keys_pick(
     if *tab != Tab::Weapons {
         return;
     }
-    const DIGITS: [KeyCode; 12] = [
+    const DIGITS: [KeyCode; 9] = [
         KeyCode::Digit1,
         KeyCode::Digit2,
         KeyCode::Digit3,
@@ -226,38 +266,34 @@ fn keys_pick(
         KeyCode::Digit7,
         KeyCode::Digit8,
         KeyCode::Digit9,
-        KeyCode::Digit0,
-        KeyCode::Minus,
-        KeyCode::Equal,
     ];
     let Some(n) = DIGITS.iter().position(|&k| keys.just_pressed(k)) else { return };
     let action = if keys.pressed(KeyCode::ShiftLeft) {
-        let sidearms = WeaponKind::SECONDARIES.len();
-        match WeaponKind::SECONDARIES.get(n) {
+        let sidearms = free(&WeaponKind::SECONDARIES);
+        match sidearms.get(n) {
             Some(&kind) => Some(Action::BuyWeapon(kind)),
-            None => GrenadeKind::ALL.get(n - sidearms).map(|&kind| Action::BuyGrenade(kind)),
+            None => GrenadeKind::ALL.get(n - sidearms.len()).map(|&kind| Action::BuyGrenade(kind)),
         }
+    } else if keys.pressed(KeyCode::ControlLeft) {
+        rewards().get(n).map(|&kind| Action::BuyWeapon(kind))
     } else {
-        WeaponKind::PRIMARIES.get(n).map(|&kind| Action::BuyWeapon(kind))
+        free(&WeaponKind::PRIMARIES).get(n).map(|&kind| Action::BuyWeapon(kind))
     };
     if let Some(action) = action {
         apply(&mut sim.0, me.0, action, online.is_some(), &mut to_server);
     }
 }
 
-fn buy_clock(sim: Res<Sim>, me: Res<LocalPlayer>, mut label: Query<&mut Text, With<BuyClock>>) {
-    let here = sim.0.soldier(me.0).is_some_and(|s| kickback_sim::rules::can_buy(&sim.0, s));
-    for mut text in &mut label {
-        text.set_if_neq(Text::new(if here { "YOU CAN BUY HERE" } else { "BUY IN YOUR BASE OR AT A FOB YOU HOLD" }));
-    }
+fn buy_clock(sim: &World, s: &Soldier) -> &'static str {
+    if kickback_sim::rules::can_buy(sim, s) { "YOU CAN CHANGE GEAR HERE" } else { "CHANGE GEAR IN YOUR BASE OR AT A FOB YOU HOLD" }
 }
 
-/// What the buy menu shows of a soldier. It is rebuilt when this changes.
+/// What the loadout menu shows of a soldier. It is rebuilt when this changes.
 #[derive(Clone, PartialEq)]
 struct Shown {
     tab: Tab,
     loadout: Loadout,
-    money: u32,
+    spree: u32,
     team: Team,
     can_buy: bool,
     primary: Option<WeaponKind>,
@@ -270,7 +306,7 @@ impl Shown {
         Shown {
             tab,
             loadout: s.loadout.clone(),
-            money: s.money,
+            spree: s.spree,
             team: s.team,
             can_buy,
             primary: s.has_primary().then_some(s.weapon.kind),
@@ -280,56 +316,74 @@ impl Shown {
     }
 }
 
-fn rebuild(
-    mut commands: Commands,
-    open: Res<ShopOpen>,
-    tab: Res<Tab>,
-    sim: Res<Sim>,
-    me: Res<LocalPlayer>,
-    root: Single<Entity, With<ShopRoot>>,
-    mut last: Local<Option<Shown>>,
-) {
+/// Rebuilt on change, and every frame while it slides so the fade starts from fresh colours.
+fn rebuild(mut commands: Commands, tab: Res<Tab>, sim: Res<Sim>, me: Res<LocalPlayer>, root: Single<(Entity, &ShopRoot)>, mut last: Local<Option<Shown>>) {
     let Some(s) = sim.0.soldier(me.0) else { return };
     let shown = Shown::of(*tab, s, kickback_sim::rules::can_buy(&sim.0, s));
-    if !open.0 || last.as_ref() == Some(&shown) {
+    let (root, ShopRoot(t)) = *root;
+    let sliding = *t > 0.0 && *t < 1.0;
+    if *t == 0.0 || (!sliding && last.as_ref() == Some(&shown)) {
         return;
     }
     *last = Some(shown.clone());
-    let (tab, money) = (shown.tab, shown.money);
+    let tab = shown.tab;
     let accent = if shown.team == Team::Red { RUST } else { SLATE };
+    let shift = -36.0 * (1.0 - ease(*t));
 
-    let panel = Node { width: percent(100), max_width: px(980), height: percent(100), flex_direction: FlexDirection::Column, ..default() };
-    commands.entity(*root).despawn_children().with_children(|p| {
-        p.spawn(panel).with_children(|p| {
-            p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::FlexEnd, ..default() }).with_children(|p| {
-                p.spawn(Node { align_items: AlignItems::FlexEnd, column_gap: px(28), ..default() }).with_children(|p| {
-                    p.spawn((text("BUY", 26.0, INK), LetterSpacing::Px(6.0), Node { margin: UiRect::right(px(16)), ..default() }));
+    let panel = Node { width: percent(100), max_width: px(1040), height: percent(100), flex_direction: FlexDirection::Column, ..default() };
+    commands.entity(root).despawn_children().with_children(|p| {
+        p.spawn((panel, UiTransform::from_translation(Val2::px(shift, 0.0)))).with_children(|p| {
+            p.spawn((
+                Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::FlexEnd, padding: UiRect::bottom(px(14)), border: UiRect::bottom(px(1)), ..default() },
+                BorderColor::all(FAINT),
+            ))
+            .with_children(|p| {
+                p.spawn(Node { align_items: AlignItems::FlexEnd, column_gap: px(24), ..default() }).with_children(|p| {
+                    p.spawn((text("LOADOUT", 40.0, INK), LetterSpacing::Px(4.0), Node { margin: UiRect::right(px(20)), ..default() }));
                     for t in Tab::ALL {
                         let active = t == tab;
                         p.spawn((
                             ShopButton(Press::Tab(t), INK.with_alpha(0.06), Color::NONE),
                             Hovered::default(),
-                            Node { padding: UiRect::new(px(4), px(4), px(6), px(8)), border: UiRect::bottom(px(2)), ..default() },
+                            Node { padding: UiRect::new(px(4), px(4), px(6), px(8)), border: UiRect::bottom(px(2)), margin: UiRect::bottom(px(4)), ..default() },
                             BorderColor::all(if active { accent } else { Color::NONE }),
                             BackgroundColor(Color::NONE),
                         ))
-                        .with_child(caps(t.name(), 13.0, if active { INK } else { DIM }));
+                        .with_child(caps(t.name(), 14.0, if active { INK } else { DIM }));
                     }
-                    p.spawn((caps("< >  ARROWS", 10.0, DIM), Node { margin: UiRect::bottom(px(10)), ..default() }));
+                    p.spawn((caps("ARROWS SWITCH", 10.0, DIM), Node { margin: UiRect::bottom(px(14)), ..default() }));
                 });
-                p.spawn(text(format!("$ {money}"), 22.0, INK));
+                spree_meter(p, shown.spree);
             });
 
-            p.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, padding: UiRect::vertical(px(20)), ..default() })
+            p.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, padding: UiRect::vertical(px(22)), ..default() })
                 .with_children(|p| match tab {
                     Tab::Weapons => weapons(p, &shown, accent),
-                    Tab::Cosmetics => cosmetics(p, &shown.loadout, money),
+                    Tab::Cosmetics => cosmetics(p, &shown.loadout, accent),
                 });
 
             p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, ..default() }).with_children(|p| {
-                p.spawn((BuyClock, caps("", 12.0, DIM)));
-                p.spawn(caps("B  CLOSE", 12.0, DIM));
+                p.spawn(caps(buy_clock(&sim.0, s), 12.0, if shown.can_buy { GOLD } else { DIM }));
+                p.spawn(Node { align_items: AlignItems::Center, column_gap: px(8), ..default() }).with_children(|p| {
+                    p.spawn(keycap("B", DIM));
+                    p.spawn(caps("CLOSE", 12.0, DIM));
+                });
             });
+        });
+    });
+}
+
+/// Spree points as gold pips, as on the HUD.
+fn spree_meter(p: &mut ChildSpawnerCommands, spree: u32) {
+    p.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::FlexEnd, row_gap: px(6), ..default() }).with_children(|p| {
+        p.spawn(Node { align_items: AlignItems::Baseline, column_gap: px(10), ..default() }).with_children(|p| {
+            p.spawn(caps("SPREE", 11.0, DIM));
+            p.spawn(text(spree.to_string(), 26.0, GOLD));
+        });
+        p.spawn(Node { column_gap: px(3), ..default() }).with_children(|p| {
+            for i in 0..MAX_SPREE {
+                p.spawn((Node { width: px(12), height: px(6), ..default() }, BackgroundColor(if i < spree { GOLD } else { FAINT })));
+            }
         });
     });
 }
@@ -340,38 +394,55 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
         let v = bars(&st);
         [m[0].max(v[0]), m[1].max(v[1]), m[2].max(v[2])]
     });
-    let sections = [
-        ("PRIMARY", "1 TO 0  -  =", &WeaponKind::PRIMARIES[..], shown.primary),
-        ("SIDEARM", "SHIFT 1 TO 7", &WeaponKind::SECONDARIES[..], Some(shown.secondary)),
-    ];
-    p.spawn(Node { column_gap: px(40), ..default() }).with_children(|p| {
-        for (title, keys, kinds, picked) in sections {
-            p.spawn(Node { flex_grow: 1.0, flex_basis: px(0), flex_direction: FlexDirection::Column, ..default() }).with_children(|p| {
-                p.spawn((
-                    Node { align_items: AlignItems::Baseline, column_gap: px(14), padding: UiRect::new(px(12), px(10), px(0), px(10)), border: UiRect::bottom(px(1)), ..default() },
-                    BorderColor::all(FAINT),
-                ))
-                .with_children(|p| {
-                    p.spawn((text(title, 13.0, INK), LetterSpacing::Px(3.0)));
-                    p.spawn((caps(keys, 10.0, DIM), TextLayout::no_wrap(), Node { flex_grow: 1.0, ..default() }));
-                    p.spawn((Node { width: px(64), ..default() }, caps("PRICE", 10.0, DIM)));
-                    for label in ["DMG", "RATE", "MAG"] {
-                        p.spawn((Node { width: px(52), ..default() }, caps(label, 10.0, DIM)));
-                    }
-                });
-                for (n, &kind) in kinds.iter().enumerate() {
-                    let owned = Some(kind) == picked;
-                    let buy = (shown.can_buy && !owned && kind.price() <= shown.money).then_some(Action::BuyWeapon(kind));
-                    weapon_row(p, kind, n + 1, owned, buy, accent, top);
-                }
-                if title == "SIDEARM" {
-                    for (i, kind) in GrenadeKind::ALL.into_iter().enumerate() {
-                        let count = shown.grenades[i];
-                        let buy = (shown.can_buy && count < GRENADE_LIMIT && kind.price() <= shown.money).then_some(Action::BuyGrenade(kind));
-                        grenade_row(p, kind, kinds.len() + i + 1, count, buy);
-                    }
-                }
-            });
+    let owned = |kind: WeaponKind| shown.primary == Some(kind) || shown.secondary == kind;
+    p.spawn(Node { column_gap: px(28), ..default() }).with_children(|p| {
+        p.spawn(column()).with_children(|p| {
+            section_head(p, "PRIMARY", "FREE   1 TO 9", accent, true);
+            for (n, kind) in free(&WeaponKind::PRIMARIES).into_iter().enumerate() {
+                let pick = (shown.can_buy && !owned(kind)).then_some(Action::BuyWeapon(kind));
+                weapon_row(p, kind, (n + 1).to_string(), owned(kind), pick, "FREE".into(), accent, top);
+            }
+        });
+        p.spawn(column()).with_children(|p| {
+            section_head(p, "SIDEARM", "FREE   SHIFT 1 TO 9", accent, true);
+            let sidearms = free(&WeaponKind::SECONDARIES);
+            for (n, &kind) in sidearms.iter().enumerate() {
+                let pick = (shown.can_buy && !owned(kind)).then_some(Action::BuyWeapon(kind));
+                weapon_row(p, kind, format!("S{}", n + 1), owned(kind), pick, "FREE".into(), accent, top);
+            }
+            for (i, kind) in GrenadeKind::ALL.into_iter().enumerate() {
+                let count = shown.grenades[i];
+                let pick = (shown.can_buy && count < GRENADE_LIMIT).then_some(Action::BuyGrenade(kind));
+                grenade_row(p, kind, format!("S{}", sidearms.len() + i + 1), count, pick);
+            }
+            p.spawn(Node { height: px(22), ..default() });
+            section_head(p, "SPREE REWARDS", "CTRL 1 TO 9", GOLD, false);
+            for (n, kind) in rewards().into_iter().enumerate() {
+                let cost = kind.price();
+                let pick = (shown.can_buy && !owned(kind) && cost <= shown.spree).then_some(Action::BuyWeapon(kind));
+                weapon_row(p, kind, format!("C{}", n + 1), owned(kind), pick, format!("{cost} PTS"), GOLD, top);
+            }
+        });
+    });
+}
+
+fn column() -> Node {
+    Node { flex_grow: 1.0, flex_basis: px(0), flex_direction: FlexDirection::Column, row_gap: px(2), ..default() }
+}
+
+/// A section title on a dark plate, with its accent line on top. Free sections show the stat column names.
+fn section_head(p: &mut ChildSpawnerCommands, title: &str, keys: &str, accent: Color, stats: bool) {
+    p.spawn((
+        Node { align_items: AlignItems::Center, column_gap: px(14), padding: UiRect::new(px(12), px(10), px(9), px(9)), border: UiRect::top(px(2)), margin: UiRect::bottom(px(4)), ..default() },
+        BackgroundColor(PANEL),
+        BorderColor::all(accent),
+    ))
+    .with_children(|p| {
+        p.spawn((text(title, 15.0, INK), LetterSpacing::Px(3.0), TextLayout::no_wrap()));
+        p.spawn((caps(keys, 10.0, DIM), TextLayout::no_wrap(), Node { flex_grow: 1.0, ..default() }));
+        p.spawn((Node { width: px(64), ..default() }, caps(if stats { "COST" } else { "" }, 10.0, DIM)));
+        for label in ["DMG", "RATE", "MAG"] {
+            p.spawn((Node { width: px(52), ..default() }, caps(if stats { label } else { "" }, 10.0, DIM)));
         }
     });
 }
@@ -382,32 +453,32 @@ fn bars(stats: &WeaponStats) -> [f32; 3] {
     [damage, 60.0 / stats.fire_interval, stats.mag as f32]
 }
 
-/// A row that can be bought is a button. An owned row is filled with the team colour. Others are dimmed.
-fn shop_row<'a>(p: &'a mut ChildSpawnerCommands, owned: bool, buy: Option<Action>, accent: Color) -> EntityCommands<'a> {
-    let base = if owned { accent.with_alpha(0.22) } else { Color::NONE };
+/// A row that can be picked is a button. An owned row is filled with the accent colour. Others are dimmed.
+fn shop_row<'a>(p: &'a mut ChildSpawnerCommands, owned: bool, pick: Option<Action>, accent: Color) -> EntityCommands<'a> {
+    let base = if owned { accent.with_alpha(0.12) } else { PANEL.with_alpha(0.35) };
     let node = Node {
         align_items: AlignItems::Center,
         column_gap: px(14),
-        padding: UiRect::new(px(10), px(10), px(9), px(9)),
+        padding: UiRect::new(px(10), px(10), px(7), px(7)),
         border: UiRect::left(px(2)),
         ..default()
     };
     let mut row = p.spawn((node, BorderColor::all(if owned { accent } else { Color::NONE }), BackgroundColor(base)));
-    if let Some(action) = buy {
-        row.insert((ShopButton(Press::Act(action), INK.with_alpha(0.07), base), Hovered::default()));
+    if let Some(action) = pick {
+        row.insert((ShopButton(Press::Act(action), INK.with_alpha(0.035), base), Hovered::default()));
     }
     row
 }
 
-const KEY_LABELS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
-
-fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, number: usize, owned: bool, buy: Option<Action>, accent: Color, top: [f32; 3]) {
+#[allow(clippy::too_many_arguments)]
+fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, key: String, owned: bool, pick: Option<Action>, cost: String, accent: Color, top: [f32; 3]) {
     let stats = kind.stats();
-    let ink = if owned || buy.is_some() { INK } else { DIM };
-    shop_row(p, owned, buy, accent).with_children(|p| {
-        p.spawn((Node { width: px(14), ..default() }, caps(KEY_LABELS[number - 1], 11.0, DIM)));
-        p.spawn((Node { flex_grow: 1.0, ..default() }, text(stats.name, 16.0, ink), TextLayout::no_wrap()));
-        p.spawn((Node { width: px(64), ..default() }, caps(if owned { "OWNED".to_string() } else { format!("$ {}", kind.price()) }, 11.0, ink)));
+    let ink = if owned || pick.is_some() { INK } else { DIM };
+    shop_row(p, owned, pick, accent).with_children(|p| {
+        p.spawn((Node { width: px(28), ..default() }, children![keycap(&key, DIM)]));
+        p.spawn((Node { flex_grow: 1.0, ..default() }, text(stats.name, 17.0, ink), TextLayout::no_wrap()));
+        let cost_color = if owned { ink } else if cost == "FREE" { DIM } else { accent.with_alpha(if pick.is_some() { 1.0 } else { 0.4 }) };
+        p.spawn((Node { width: px(64), ..default() }, caps(if owned { "IN KIT".to_string() } else { cost }, 11.0, cost_color)));
         for (value, max) in bars(&stats).into_iter().zip(top) {
             p.spawn((Node { width: px(52), height: px(3), ..default() }, BackgroundColor(FAINT))).with_child((
                 Node { width: percent((value / max).max(0.06) * 100.0), height: percent(100), ..default() },
@@ -417,43 +488,40 @@ fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, number: usize, own
     });
 }
 
-fn grenade_row(p: &mut ChildSpawnerCommands, kind: GrenadeKind, number: usize, count: u8, buy: Option<Action>) {
-    let ink = if buy.is_some() { INK } else { DIM };
-    shop_row(p, false, buy, INK).with_children(|p| {
-        p.spawn((Node { width: px(14), ..default() }, caps(KEY_LABELS[number - 1], 11.0, DIM)));
-        p.spawn((Node { flex_grow: 1.0, ..default() }, text(kind.name(), 16.0, ink), TextLayout::no_wrap()));
-        p.spawn((Node { width: px(64), ..default() }, caps(format!("$ {}", kind.price()), 11.0, ink)));
-        p.spawn((Node { width: px(184), ..default() }, caps(format!("{count} / {GRENADE_LIMIT}"), 11.0, ink)));
+fn grenade_row(p: &mut ChildSpawnerCommands, kind: GrenadeKind, key: String, count: u8, pick: Option<Action>) {
+    let ink = if pick.is_some() { INK } else { DIM };
+    shop_row(p, false, pick, INK).with_children(|p| {
+        p.spawn((Node { width: px(28), ..default() }, children![keycap(&key, DIM)]));
+        p.spawn((Node { flex_grow: 1.0, ..default() }, text(kind.name(), 17.0, ink), TextLayout::no_wrap()));
+        p.spawn((Node { width: px(64), ..default() }, caps("FREE", 11.0, DIM)));
+        p.spawn(Node { width: px(184), column_gap: px(3), align_items: AlignItems::Center, ..default() }).with_children(|p| {
+            for i in 0..GRENADE_LIMIT {
+                p.spawn((Node { width: px(10), height: px(10), border: px(1).all(), ..default() }, BorderColor::all(ink), BackgroundColor(if i < count { ink } else { Color::NONE })));
+            }
+        });
     });
 }
 
-fn cosmetics(p: &mut ChildSpawnerCommands, loadout: &Loadout, money: u32) {
-    p.spawn(Node { column_gap: px(48), ..default() }).with_children(|p| {
+fn cosmetics(p: &mut ChildSpawnerCommands, loadout: &Loadout, accent: Color) {
+    p.spawn(Node { column_gap: px(28), ..default() }).with_children(|p| {
         for slot in Slot::ALL {
-            p.spawn(Node { flex_grow: 1.0, flex_basis: px(0), flex_direction: FlexDirection::Column, ..default() })
-                .with_children(|p| {
-                    p.spawn((
-                        Node { padding: UiRect::bottom(px(10)), border: UiRect::bottom(px(1)), ..default() },
-                        BorderColor::all(FAINT),
-                    ))
-                    .with_child((text(slot_name(slot), 14.0, INK), LetterSpacing::Px(3.0)));
-                    for (style, (name, price)) in slot.styles().iter().enumerate() {
-                        let cosmetic = Cosmetic { slot, style: style as u8 };
-                        row(p, 11.0).with_children(|p| {
-                            p.spawn(text(*name, 16.0, INK));
-                            p.spawn(Node { align_items: AlignItems::Center, column_gap: px(16), ..default() }).with_children(|p| {
-                                if loadout.equipped(slot) == cosmetic {
-                                    status(p, "EQUIPPED", SLATE, 96.0);
-                                } else if loadout.owns(cosmetic) {
-                                    button(p, "EQUIP", SLATE, Some(Action::Equip(cosmetic)), 96.0);
-                                } else {
-                                    p.spawn(caps(format!("$ {price}"), 14.0, INK));
-                                    button(p, "BUY", RUST, (money >= *price).then_some(Action::Buy(cosmetic)), 96.0);
-                                }
-                            });
-                        });
-                    }
-                });
+            p.spawn(column()).with_children(|p| {
+                p.spawn((
+                    Node { padding: UiRect::new(px(12), px(10), px(9), px(9)), border: UiRect::top(px(2)), margin: UiRect::bottom(px(4)), ..default() },
+                    BackgroundColor(PANEL),
+                    BorderColor::all(accent),
+                ))
+                .with_child((text(slot_name(slot), 15.0, INK), LetterSpacing::Px(3.0)));
+                for (style, (name, _)) in slot.styles().iter().enumerate() {
+                    let cosmetic = Cosmetic { slot, style: style as u8 };
+                    let worn = loadout.equipped(slot) == cosmetic;
+                    let action = if loadout.owns(cosmetic) { Action::Equip(cosmetic) } else { Action::Wear(cosmetic) };
+                    shop_row(p, worn, (!worn).then_some(action), accent).with_children(|p| {
+                        p.spawn((Node { flex_grow: 1.0, ..default() }, text(*name, 17.0, INK)));
+                        p.spawn(caps(if worn { "WORN" } else { "WEAR" }, 11.0, if worn { INK } else { DIM }));
+                    });
+                }
+            });
         }
     });
 }
@@ -467,54 +535,17 @@ fn slot_name(slot: Slot) -> &'static str {
 }
 
 fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (Text::new(value), TextFont::from_font_size(size), TextColor(color))
+    (Text::new(value), crate::ui_font(size), TextColor(color))
 }
 
 fn caps(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (text(value, size, color), LetterSpacing::Px(1.6))
+    (text(value, size, color), LetterSpacing::Px(1.8))
 }
 
-fn row<'a>(p: &'a mut ChildSpawnerCommands, pad: f32) -> EntityCommands<'a> {
-    p.spawn((
-        Node {
-            justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
-            column_gap: px(24),
-            padding: UiRect::vertical(px(pad)),
-            border: UiRect::bottom(px(1)),
-            ..default()
-        },
-        BorderColor::all(FAINT),
-    ))
-}
-
-/// `None` draws the button greyed out, for things you cannot afford.
-fn button(p: &mut ChildSpawnerCommands, label: &str, color: Color, action: Option<Action>, width: f32) {
-    let node = Node {
-        width: px(width),
-        justify_content: JustifyContent::Center,
-        padding: UiRect::vertical(px(8)),
-        border: px(1).all(),
-        ..default()
-    };
-    match action {
-        Some(action) => {
-            p.spawn((
-                ShopButton(Press::Act(action), color.with_alpha(0.18), Color::NONE),
-                Hovered::default(),
-                node,
-                BorderColor::all(color),
-                BackgroundColor(Color::NONE),
-            ))
-            .with_child(caps(label, 12.0, color));
-        }
-        None => {
-            p.spawn((node, BorderColor::all(FAINT))).with_child(caps(label, 12.0, FAINT));
-        }
-    }
-}
-
-fn status(p: &mut ChildSpawnerCommands, label: &str, color: Color, width: f32) {
-    p.spawn(Node { width: px(width), justify_content: JustifyContent::Center, padding: UiRect::vertical(px(9)), ..default() })
-        .with_child(caps(label, 12.0, color));
+fn keycap(key: &str, color: Color) -> impl Bundle {
+    (
+        Node { min_width: px(18), justify_content: JustifyContent::Center, padding: UiRect::axes(px(4), px(1)), border: px(1).all(), ..default() },
+        BorderColor::all(color),
+        children![(Text::new(key), crate::ui_font(11.0), TextColor(color))],
+    )
 }

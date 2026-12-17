@@ -4,7 +4,10 @@ use bevy::{
     ui::{BackgroundGradient, ColorStop, Gradient, RadialGradient, RadialGradientShape, UiPosition},
     window::PrimaryWindow,
 };
-use kickback_sim::{Event, GRENADE_LIMIT, GrenadeKind, HitZone, MAX_HEALTH, Team, rules};
+use kickback_sim::{
+    Event, GrenadeKind, HitZone, MAX_HEALTH, Team,
+    rules::{self, MAX_SPREE, STRIKE_COST},
+};
 
 use crate::{
     LocalPlayer, NearMiss, Sim, SimEvent,
@@ -14,18 +17,22 @@ use crate::{
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
 const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
 const TRACK: Color = Color::srgba(0.93, 0.92, 0.88, 0.16);
-const RUST: Color = Color::srgb(0.86, 0.42, 0.3);
-const SLATE: Color = Color::srgb(0.55, 0.66, 0.85);
+const RUST: Color = Color::srgb(0.84, 0.38, 0.27);
+const SLATE: Color = Color::srgb(0.5, 0.62, 0.84);
 const BLOOD: Color = Color::srgb(0.88, 0.16, 0.12);
-const CASH: Color = Color::srgb(0.66, 0.78, 0.5);
+const GOLD: Color = Color::srgb(0.93, 0.74, 0.36);
+const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
 const SHADOW: TextShadow = TextShadow { offset: Vec2::new(0.0, 1.5), color: Color::srgba(0.0, 0.0, 0.0, 0.75) };
 
 const HURT_TIME: f32 = 0.6;
 const HIT_TIME: f32 = 0.18;
 const KILL_TIME: f32 = 0.4;
 const POP_TIME: f32 = 1.2;
+const ARC_TIME: f32 = 1.2;
+const ARC_RADIUS: f32 = 130.0;
 const FEED_LIFE: f32 = 5.0;
 const FEED_FADE: f32 = 0.6;
+const FEED_SLIDE: f32 = 0.18;
 const FEED_ROWS: usize = 5;
 /// The FOB strip under the clock stands for the whole map, this wide.
 const STRIP_WIDTH: f32 = 620.0;
@@ -36,9 +43,14 @@ pub struct HudPlugin;
 
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Flash>()
-            .add_systems(Startup, setup)
-            .add_systems(Update, ((read_events, (health, weapon, score, money, feed, crosshair, overlay, banner, objective, fob_strip)).chain(), hide_under_screens, soldier_only));
+        app.init_resource::<Flash>().add_systems(Startup, setup).add_systems(
+            Update,
+            (
+                (read_events, (health, weapon, slots, score, spree, feed, crosshair, overlay, banner, (mvp, mvp_fade).chain(), objective, fob_strip, damage_arcs, accents)).chain(),
+                hide_under_screens,
+                soldier_only,
+            ),
+        );
     }
 }
 
@@ -55,11 +67,16 @@ struct Flash {
 
 #[derive(Component)]
 struct HudRoot;
-/// Health, gun and money. Hidden for spectators.
+/// Health, gun and spree. Hidden for spectators.
 #[derive(Component)]
 struct SoldierOnly;
+/// A panel edge drawn in the local player's team colour.
+#[derive(Component)]
+struct TeamAccent;
 #[derive(Component)]
 struct HealthText;
+#[derive(Component)]
+struct HealthIcon;
 #[derive(Component)]
 struct HealthFill;
 #[derive(Component)]
@@ -75,24 +92,32 @@ struct ReloadFill;
 #[derive(Component)]
 struct ScoreText(Team);
 
-/// "RED" or "BLUE" next to a team's score, and its colour bar. Teams swap sides at half time.
+/// "RED" or "BLUE" next to a team's score, and its colour box. Teams swap sides at half time.
 #[derive(Component)]
 struct SideLabel(Team);
 
 #[derive(Component)]
 struct SideBar(Team);
 #[derive(Component)]
-struct MoneyText;
+struct SpreeText;
 #[derive(Component)]
-struct MoneyPop;
+struct SpreePop;
+#[derive(Component)]
+struct Pip(u32);
+/// The key cap and label of the artillery hint. Lit once the spree pays for a strike.
+#[derive(Component)]
+struct StrikePart;
 #[derive(Component)]
 struct Feed;
 /// Age in seconds.
 #[derive(Component)]
 struct FeedRow(f32);
-/// Full colour of one part of a feed row, before the fade.
+/// Full text or background colour of one part of a feed row, before the fade.
 #[derive(Component)]
 struct FeedPart(Color);
+/// Full border colour of one part of a feed row, before the fade.
+#[derive(Component)]
+struct FeedEdge(Color);
 #[derive(Component)]
 struct Crosshair;
 
@@ -102,26 +127,42 @@ struct WindupBar;
 /// Outward direction of one crosshair line.
 #[derive(Component)]
 struct CrossLine(Vec2);
+/// Outward diagonal of one hit marker tick.
 #[derive(Component)]
-struct HitMark;
+struct HitMark(Vec2);
+#[derive(Component)]
+struct ArcLayer;
+/// Red arc around the screen centre, toward where a hit on the local player came from.
+#[derive(Component)]
+struct DamageArc {
+    from: Vec2,
+    age: f32,
+}
 #[derive(Component)]
 struct Vignette;
 #[derive(Component)]
 struct DeathShade;
 #[derive(Component)]
 struct FlashWhite;
+/// The weapons the player carries, each with the number key that takes it in hand.
 #[derive(Component)]
-struct SlotsText;
+struct SlotsRow;
 #[derive(Component)]
 struct RespawnText;
 #[derive(Component)]
 struct RespawnLabel;
 #[derive(Component)]
 struct RoundBanner;
+/// The thin lines above and below the round banner.
+#[derive(Component)]
+struct BandLine;
 #[derive(Component)]
 struct RoundText;
 #[derive(Component)]
 struct RoundReason;
+/// How far the MVP card has faded in.
+#[derive(Component)]
+struct MvpCard(f32);
 #[derive(Component)]
 struct ClockText;
 #[derive(Component)]
@@ -143,11 +184,11 @@ struct FobFill(usize);
 struct YouMarker;
 
 fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (Text::new(value), TextFont::from_font_size(size), TextColor(color), SHADOW)
+    (Text::new(value), crate::ui_font(size), TextColor(color), SHADOW)
 }
 
 fn caps(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (text(value, size, color), LetterSpacing::Px(1.6))
+    (text(value, size, color), LetterSpacing::Px(1.8))
 }
 
 fn bar(width: f32, height: f32) -> impl Bundle {
@@ -156,6 +197,21 @@ fn bar(width: f32, height: f32) -> impl Bundle {
 
 fn fill(color: Color) -> impl Bundle {
     (Node { width: percent(100), height: percent(100), ..default() }, BackgroundColor(color))
+}
+
+/// A dark plate that fades out toward the screen centre, with the team accent on its outer edge.
+fn plate(left: bool) -> impl Bundle {
+    let stops = vec![ColorStop::percent(PANEL, 0.0), ColorStop::percent(PANEL.with_alpha(0.0), 100.0)];
+    let gradient = if left { LinearGradient::to_right(stops) } else { LinearGradient::to_left(stops) };
+    (BackgroundGradient::from(gradient), BorderColor::all(INK), TeamAccent)
+}
+
+fn keycap(key: &str, color: Color) -> impl Bundle {
+    (
+        Node { min_width: px(18), justify_content: JustifyContent::Center, padding: UiRect::axes(px(4), px(1)), border: px(1).all(), ..default() },
+        BorderColor::all(color),
+        children![(Text::new(key), crate::ui_font(11.0), TextColor(color))],
+    )
 }
 
 /// The attackers are the red team, the defenders the blue team, whichever players are on that side.
@@ -179,10 +235,21 @@ fn full_screen() -> Node {
     Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() }
 }
 
+/// Moves `t` toward 1 while `on`, else toward 0, over `seconds`.
+fn approach(t: &mut f32, on: bool, dt: f32, seconds: f32) {
+    let step = dt / seconds;
+    *t = (*t + if on { step } else { -step }).clamp(0.0, 1.0);
+}
+
+fn ease(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
 fn setup(mut commands: Commands) {
     let root = commands.spawn((HudRoot, full_screen())).id();
     commands.spawn((ChildOf(root), Vignette, full_screen(), BackgroundGradient::default()));
     commands.spawn((ChildOf(root), FlashWhite, full_screen(), BackgroundColor(Color::NONE)));
+    commands.spawn((ChildOf(root), ArcLayer, full_screen()));
 
     commands
         .spawn((
@@ -192,7 +259,7 @@ fn setup(mut commands: Commands) {
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
-                row_gap: px(6),
+                row_gap: px(4),
                 ..full_screen()
             },
             BackgroundColor(Color::srgba(0.02, 0.02, 0.03, 0.25)),
@@ -200,92 +267,141 @@ fn setup(mut commands: Commands) {
         ))
         .with_children(|p| {
             p.spawn((RespawnLabel, caps("", 13.0, DIM)));
-            p.spawn((RespawnText, text("", 40.0, INK)));
+            p.spawn((RespawnText, text("", 44.0, INK)));
         });
 
     commands
         .spawn((
             ChildOf(root),
             RoundBanner,
-            Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(6), top: percent(22), ..full_screen() },
+            Node {
+                position_type: PositionType::Absolute,
+                top: percent(17),
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                padding: UiRect::vertical(px(18)),
+                row_gap: px(4),
+                ..default()
+            },
+            BackgroundGradient::default(),
+            UiTransform::default(),
             Visibility::Hidden,
         ))
         .with_children(|p| {
-            p.spawn((RoundText, text("", 34.0, INK)));
+            for top in [true, false] {
+                let edge = if top { Node { top: px(0), ..default() } } else { Node { bottom: px(0), ..default() } };
+                p.spawn((BandLine, Node { position_type: PositionType::Absolute, width: percent(100), height: px(2), ..edge }, BackgroundGradient::default()));
+            }
+            p.spawn((RoundText, text("", 52.0, INK), LetterSpacing::Px(2.0)));
             p.spawn((RoundReason, caps("", 13.0, DIM)));
         });
 
+    commands.spawn((
+        ChildOf(root),
+        MvpCard(0.0),
+        Node { position_type: PositionType::Absolute, top: percent(37), width: percent(100), justify_content: JustifyContent::Center, display: Display::None, ..default() },
+    ));
+
+    // Health left of the centre line, the gun right of it, the weapon slots above both.
     commands
         .spawn((ChildOf(root), SoldierOnly, Node {
             position_type: PositionType::Absolute,
-            left: px(36),
-            bottom: px(32),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(7),
-            ..default()
-        }))
-        .with_children(|p| {
-            p.spawn(Node { align_items: AlignItems::Baseline, column_gap: px(8), ..default() }).with_children(|p| {
-                p.spawn((HealthText, text("100", 36.0, INK)));
-                p.spawn(caps("HP", 12.0, DIM));
-            });
-            p.spawn(bar(220.0, 4.0)).with_child((HealthFill, fill(INK)));
-            p.spawn(bar(220.0, 2.0)).with_child((FuelFill, fill(DIM)));
-        });
-
-    commands
-        .spawn((ChildOf(root), SoldierOnly, Node {
-            position_type: PositionType::Absolute,
-            right: px(36),
-            bottom: px(32),
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::FlexEnd,
-            row_gap: px(7),
-            ..default()
-        }))
-        .with_children(|p| {
-            p.spawn((SlotsText, caps("", 11.0, DIM)));
-            p.spawn((AmmoText, text("30", 36.0, INK))).with_child((
-                TextSpan::new(" / 30"),
-                TextFont::from_font_size(18.0),
-                TextColor(DIM),
-            ));
-            p.spawn((WeaponText, caps("RIFLE", 12.0, DIM)));
-            p.spawn((ReloadBar, bar(160.0, 2.0), Visibility::Hidden)).with_child((ReloadFill, fill(INK)));
-        });
-
-    commands
-        .spawn((ChildOf(root), Node {
-            position_type: PositionType::Absolute,
-            top: px(22),
+            bottom: px(22),
             width: percent(100),
-            justify_content: JustifyContent::Center,
+            flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
-            column_gap: px(14),
+            row_gap: px(8),
             ..default()
         }))
         .with_children(|p| {
-            p.spawn((SideLabel(Team::Red), caps("", 13.0, RUST)));
-            for team in [Team::Red, Team::Blue] {
-                p.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(3), ..default() })
-                    .with_children(|p| {
-                        p.spawn((ScoreText(team), text("0", 28.0, INK)));
-                        p.spawn((SideBar(team), Node { width: px(22), height: px(2), ..default() }, BackgroundColor(RUST)));
+            p.spawn((SlotsRow, Node { column_gap: px(4), ..default() }));
+            p.spawn(Node::default()).with_children(|p| {
+                let half = |left: bool| {
+                    let stops = vec![ColorStop::percent(PANEL, 0.0), ColorStop::percent(PANEL.with_alpha(0.0), 100.0)];
+                    (
+                        Node {
+                            width: px(300),
+                            flex_direction: FlexDirection::Column,
+                            align_items: if left { AlignItems::FlexEnd } else { AlignItems::FlexStart },
+                            row_gap: px(6),
+                            padding: UiRect::new(px(if left { 0 } else { 18 }), px(if left { 18 } else { 0 }), px(8), px(12)),
+                            ..default()
+                        },
+                        BackgroundGradient::from(if left { LinearGradient::to_left(stops) } else { LinearGradient::to_right(stops) }),
+                    )
+                };
+                p.spawn(half(true)).with_children(|p| {
+                    p.spawn(Node { align_items: AlignItems::Center, column_gap: px(10), ..default() }).with_children(|p| {
+                        p.spawn((caps("HP", 11.0, DIM), Node { margin: UiRect::top(px(12)), ..default() }));
+                        p.spawn((HealthText, text("100", 40.0, INK)));
+                        p.spawn(Node { width: px(16), height: px(16), ..default() }).with_children(|p| {
+                            p.spawn((HealthIcon, Node { position_type: PositionType::Absolute, left: px(6), width: px(4), height: px(16), ..default() }, BackgroundColor(INK)));
+                            p.spawn((HealthIcon, Node { position_type: PositionType::Absolute, top: px(6), width: px(16), height: px(4), ..default() }, BackgroundColor(INK)));
+                        });
                     });
-                if team == Team::Red {
-                    p.spawn(text(":", 22.0, DIM));
-                }
-            }
-            p.spawn((SideLabel(Team::Blue), caps("", 13.0, SLATE)));
+                    // Both bars drain toward the centre line.
+                    p.spawn((Node { width: px(240), height: px(6), justify_content: JustifyContent::FlexEnd, ..default() }, BackgroundColor(TRACK))).with_child((HealthFill, fill(INK)));
+                    p.spawn(Node { align_items: AlignItems::Center, column_gap: px(8), ..default() }).with_children(|p| {
+                        p.spawn(caps("JET", 10.0, DIM));
+                        p.spawn((Node { width: px(208), height: px(3), justify_content: JustifyContent::FlexEnd, ..default() }, BackgroundColor(TRACK))).with_child((FuelFill, fill(DIM)));
+                    });
+                });
+                p.spawn((TeamAccent, Node { width: px(2), border: UiRect::left(px(2)), ..default() }, BorderColor::all(INK)));
+                p.spawn(half(false)).with_children(|p| {
+                    p.spawn(Node { align_items: AlignItems::Center, column_gap: px(10), ..default() }).with_children(|p| {
+                        // A cartridge: round tip, straight case.
+                        p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(1), ..default() }).with_children(|p| {
+                            p.spawn((Node { width: px(6), height: px(6), border_radius: BorderRadius::top(px(3)), ..default() }, BackgroundColor(DIM)));
+                            p.spawn((Node { width: px(6), height: px(11), ..default() }, BackgroundColor(DIM)));
+                        });
+                        p.spawn((AmmoText, text("30", 40.0, INK))).with_child((TextSpan::new(" / 30"), crate::ui_font(18.0), TextColor(DIM)));
+                    });
+                    p.spawn((WeaponText, caps("RIFLE", 12.0, DIM)));
+                    p.spawn((ReloadBar, bar(180.0, 3.0), Visibility::Hidden)).with_child((ReloadFill, fill(INK)));
+                });
+            });
         });
 
+    // A score bug: team names, their scores on team colour, and the round clock between them.
     commands
-        .spawn((ChildOf(root), Node { position_type: PositionType::Absolute, top: px(66), width: percent(100), justify_content: JustifyContent::Center, ..default() }))
-        .with_child((ClockText, caps("", 15.0, INK)));
+        .spawn((ChildOf(root), Node { position_type: PositionType::Absolute, top: px(16), width: percent(100), justify_content: JustifyContent::Center, ..default() }))
+        .with_children(|p| {
+            p.spawn(Node { height: px(44), ..default() }).with_children(|p| {
+                let name_plate = |team: Team| {
+                    let stops = vec![ColorStop::percent(PANEL, 0.0), ColorStop::percent(PANEL.with_alpha(0.0), 100.0)];
+                    let red = team == Team::Red;
+                    (
+                        Node {
+                            width: px(150),
+                            align_items: AlignItems::Center,
+                            justify_content: if red { JustifyContent::FlexEnd } else { JustifyContent::FlexStart },
+                            padding: UiRect::horizontal(px(14)),
+                            ..default()
+                        },
+                        BackgroundGradient::from(if red { LinearGradient::to_left(stops) } else { LinearGradient::to_right(stops) }),
+                    )
+                };
+                let score_box = |team: Team| {
+                    (
+                        SideBar(team),
+                        Node { width: px(56), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
+                        BackgroundColor(RUST),
+                        children![(ScoreText(team), text("0", 30.0, INK))],
+                    )
+                };
+                p.spawn(name_plate(Team::Red)).with_child((SideLabel(Team::Red), caps("", 14.0, RUST)));
+                p.spawn(score_box(Team::Red));
+                p.spawn((Node { width: px(92), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() }, BackgroundColor(PANEL)))
+                    .with_child((ClockText, text("", 22.0, INK)));
+                p.spawn(score_box(Team::Blue));
+                p.spawn(name_plate(Team::Blue)).with_child((SideLabel(Team::Blue), caps("", 14.0, SLATE)));
+            });
+        });
 
     // The map from base to base, with each FOB at its place in the colour of the team that holds it.
     commands
-        .spawn((ChildOf(root), Node { position_type: PositionType::Absolute, top: px(92), width: percent(100), justify_content: JustifyContent::Center, ..default() }))
+        .spawn((ChildOf(root), Node { position_type: PositionType::Absolute, top: px(74), width: percent(100), justify_content: JustifyContent::Center, ..default() }))
         .with_children(|p| {
             p.spawn(Node { width: px(STRIP_WIDTH), height: px(BADGE + 8.0), ..default() }).with_children(|p| {
                 p.spawn((Node { position_type: PositionType::Absolute, top: px(BADGE * 0.5), width: percent(100), height: px(2), ..default() }, BackgroundColor(TRACK)));
@@ -305,7 +421,7 @@ fn setup(mut commands: Commands) {
                         BorderColor::all(Color::NONE),
                     ))
                     .with_children(|p| {
-                        p.spawn(text(FOB_NAMES[k], 17.0, INK));
+                        p.spawn(text(FOB_NAMES[k], 18.0, INK));
                         p.spawn((Node { position_type: PositionType::Absolute, left: px(-2), bottom: px(-8), width: px(BADGE), height: px(3), ..default() }, BackgroundColor(TRACK)))
                             .with_child((FobFill(k), fill(INK)));
                     });
@@ -317,7 +433,7 @@ fn setup(mut commands: Commands) {
     commands
         .spawn((ChildOf(root), Node {
             position_type: PositionType::Absolute,
-            bottom: px(120),
+            bottom: px(170),
             width: percent(100),
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
@@ -325,36 +441,54 @@ fn setup(mut commands: Commands) {
             ..default()
         }))
         .with_children(|p| {
-            p.spawn((ObjectiveText, caps("", 13.0, INK)));
+            p.spawn((ObjectiveText, caps("", 14.0, INK)));
             p.spawn((ObjectiveBar, bar(220.0, 4.0), Visibility::Hidden)).with_child((ObjectiveFill, fill(INK)));
         });
 
     commands
-        .spawn((ChildOf(root), SoldierOnly, Node {
+        .spawn((ChildOf(root), SoldierOnly, plate(true), Node {
             position_type: PositionType::Absolute,
-            left: px(36),
-            top: px(24),
-            align_items: AlignItems::Baseline,
-            column_gap: px(10),
+            left: px(24),
+            top: px(16),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+            padding: UiRect::new(px(16), px(64), px(8), px(12)),
+            border: UiRect::left(px(2)),
             ..default()
         }))
         .with_children(|p| {
-            p.spawn((MoneyText, text("$ 0", 22.0, INK)));
-            p.spawn((MoneyPop, text("", 16.0, CASH), Node { position_type: PositionType::Relative, ..default() }));
+            p.spawn(Node { align_items: AlignItems::Baseline, column_gap: px(10), ..default() }).with_children(|p| {
+                p.spawn(caps("SPREE", 11.0, DIM));
+                p.spawn((SpreeText, text("0", 24.0, INK)));
+                p.spawn((SpreePop, text("", 15.0, GOLD), Node { position_type: PositionType::Relative, ..default() }));
+            });
+            p.spawn(Node { align_items: AlignItems::FlexEnd, column_gap: px(3), ..default() }).with_children(|p| {
+                for i in 0..MAX_SPREE {
+                    // The pip that pays for a strike stands taller.
+                    let tall = i + 1 == STRIKE_COST;
+                    p.spawn((Pip(i), Node { width: px(12), height: px(if tall { 10 } else { 6 }), ..default() }, BackgroundColor(TRACK)));
+                }
+            });
+            p.spawn(Node { align_items: AlignItems::Center, column_gap: px(8), margin: UiRect::top(px(2)), ..default() }).with_children(|p| {
+                p.spawn((StrikePart, keycap("T", TRACK)));
+                p.spawn((StrikePart, caps("ARTILLERY", 10.0, TRACK)));
+                p.spawn((BuyHint, Node { align_items: AlignItems::Center, column_gap: px(8), margin: UiRect::left(px(10)), ..default() }, Visibility::Hidden)).with_children(|p| {
+                    p.spawn(keycap("B", GOLD));
+                    p.spawn(caps("LOADOUT", 10.0, GOLD));
+                });
+            });
         });
-
-    commands.spawn((ChildOf(root), BuyHint, Node { position_type: PositionType::Absolute, left: px(36), top: px(56), ..default() }, caps("", 11.0, CASH)));
 
     commands.spawn((
         ChildOf(root),
         Feed,
         Node {
             position_type: PositionType::Absolute,
-            right: px(36),
-            top: px(24),
+            right: px(24),
+            top: px(16),
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::FlexEnd,
-            row_gap: px(6),
+            row_gap: px(4),
             ..default()
         },
     ));
@@ -379,15 +513,8 @@ fn setup(mut commands: Commands) {
             }
             for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
                 p.spawn((
-                    HitMark,
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(x * 11.0 - 1.0),
-                        top: px(y * 11.0 - 5.0),
-                        width: px(2),
-                        height: px(10),
-                        ..default()
-                    },
+                    HitMark(Vec2::new(x, y).normalize()),
+                    Node { position_type: PositionType::Absolute, width: px(2), height: px(10), ..default() },
                     UiTransform::from_rotation(Rot2::degrees(if x * y > 0.0 { -45.0 } else { 45.0 })),
                     BackgroundColor(Color::NONE),
                     Outline::new(px(1), px(0), Color::NONE),
@@ -396,6 +523,31 @@ fn setup(mut commands: Commands) {
         });
 }
 
+/// One kill feed line: a dark plate with the first team's colour as a bar on its left.
+fn feed_row(p: &mut ChildSpawnerCommands, accent: Color, mine: bool, parts: impl FnOnce(&mut ChildSpawnerCommands)) {
+    let plate = if mine { Color::srgba(0.1, 0.1, 0.11, 0.86) } else { PANEL };
+    p.spawn((
+        FeedRow(0.0),
+        FeedPart(plate),
+        Node { align_items: AlignItems::Center, column_gap: px(8), padding: UiRect::new(px(0), px(12), px(4), px(5)), ..default() },
+        BackgroundColor(plate),
+        UiTransform::default(),
+    ))
+    .with_children(|p| {
+        p.spawn((FeedPart(accent), Node { width: px(3), align_self: AlignSelf::Stretch, margin: UiRect::right(px(4)), ..default() }, BackgroundColor(accent)));
+        if mine {
+            // Outlines the rows the local player is part of.
+            p.spawn((FeedEdge(INK.with_alpha(0.35)), Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), border: px(1).all(), ..default() }, BorderColor::all(INK.with_alpha(0.35))));
+        }
+        parts(p);
+    });
+}
+
+fn feed_text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
+    (FeedPart(color), Text::new(value), crate::ui_font(size), TextColor(color))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_events(
     mut commands: Commands,
     mut events: MessageReader<SimEvent>,
@@ -405,6 +557,8 @@ fn read_events(
     me: Res<LocalPlayer>,
     time: Res<Time>,
     feed: Single<Entity, With<Feed>>,
+    arc_layer: Single<Entity, With<ArcLayer>>,
+    mut arcs: Query<&mut DamageArc>,
 ) {
     let dt = time.delta_secs();
     flash.hurt = (flash.hurt - dt).max(0.0);
@@ -417,17 +571,43 @@ fn read_events(
 
     for SimEvent(event) in events.read() {
         match *event {
-            Event::Hit { victim, .. } if victim == me.0 => flash.hurt = HURT_TIME,
+            Event::Hit { victim, dir, .. } if victim == me.0 => {
+                flash.hurt = HURT_TIME;
+                let Some(from) = (-dir).try_normalize() else { continue };
+                // Hits from about the same side share one arc.
+                if let Some(mut arc) = arcs.iter_mut().find(|a| a.from.dot(from) > 0.9) {
+                    *arc = DamageArc { from, age: 0.0 };
+                    continue;
+                }
+                commands.spawn((
+                    ChildOf(*arc_layer),
+                    DamageArc { from, age: 0.0 },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: percent(50),
+                        top: percent(50),
+                        width: px(ARC_RADIUS * 2.0),
+                        height: px(ARC_RADIUS * 2.0),
+                        margin: UiRect::new(px(-ARC_RADIUS), px(0), px(-ARC_RADIUS), px(0)),
+                        border: px(6).all(),
+                        border_radius: BorderRadius::MAX,
+                        ..default()
+                    },
+                    BorderColor::all(Color::NONE),
+                    UiTransform::default(),
+                ));
+            }
             Event::Hit { attacker, .. } if attacker == me.0 => flash.hit = HIT_TIME,
             Event::RoundOver { winner } => flash.round_winner = Some(winner),
             Event::Captured { fob, team } => {
                 let color = team_color(&sim.0, team);
                 let who = side_name(&sim.0, team);
+                let mine = sim.0.soldier(me.0).is_some_and(|s| s.team == team);
                 commands.entity(*feed).with_children(|p| {
-                    p.spawn((FeedRow(0.0), Node { align_items: AlignItems::Center, column_gap: px(9), ..default() })).with_children(|p| {
-                        p.spawn((FeedPart(color), caps(who, 11.0, color)));
-                        p.spawn((FeedPart(DIM), caps("TOOK FOB", 11.0, DIM)));
-                        p.spawn((FeedPart(INK), text(FOB_NAMES[fob as usize], 15.0, INK)));
+                    feed_row(p, color, mine, |p| {
+                        p.spawn((feed_text(who, 15.0, color), LetterSpacing::Px(1.2)));
+                        p.spawn((feed_text("TOOK FOB", 11.0, DIM), LetterSpacing::Px(1.8)));
+                        p.spawn(feed_text(FOB_NAMES[fob as usize], 15.0, INK));
                     });
                 });
             }
@@ -437,24 +617,27 @@ fn read_events(
                 }
                 let name = |id| sim.0.soldier(id).map(|s| (s.name.clone(), team_color(&sim.0, s.team)));
                 let Some((victim_name, victim_color)) = name(victim) else { continue };
-                let killer = killer.and_then(name);
+                let mine = victim == me.0 || killer == Some(me.0);
+                let killer = killer.filter(|&k| k != victim).and_then(name);
                 let cause = weapon.map_or("BOUNDS".to_string(), |w| w.stats().name.to_uppercase());
+                let accent = killer.as_ref().map_or(victim_color, |k| k.1);
                 commands.entity(*feed).with_children(|p| {
-                    p.spawn((FeedRow(0.0), Node { align_items: AlignItems::Center, column_gap: px(9), ..default() }))
-                        .with_children(|p| {
-                            if let Some((killer_name, killer_color)) = killer {
-                                p.spawn((FeedPart(killer_color), text(killer_name, 15.0, killer_color)));
-                            }
-                            p.spawn((FeedPart(DIM), caps(cause, 11.0, DIM)));
-                            if zone == Some(HitZone::Head) {
-                                p.spawn((
-                                    FeedPart(INK),
-                                    Node { width: px(8), height: px(8), border: px(1).all(), border_radius: BorderRadius::MAX, ..default() },
-                                    BorderColor::all(INK),
-                                ));
-                            }
-                            p.spawn((FeedPart(victim_color), text(victim_name, 15.0, victim_color)));
-                        });
+                    feed_row(p, accent, mine, |p| {
+                        if let Some((killer_name, killer_color)) = killer {
+                            p.spawn(feed_text(killer_name, 15.0, killer_color));
+                        }
+                        p.spawn((feed_text(cause, 11.0, DIM), LetterSpacing::Px(1.8)));
+                        if zone == Some(HitZone::Head) {
+                            // A ring with a red dot: the shot went to the head.
+                            p.spawn((
+                                FeedEdge(INK),
+                                Node { width: px(11), height: px(11), border: px(2).all(), border_radius: BorderRadius::MAX, justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
+                                BorderColor::all(INK),
+                            ))
+                            .with_child((FeedPart(BLOOD), Node { width: px(3), height: px(3), ..default() }, BackgroundColor(BLOOD)));
+                        }
+                        p.spawn(feed_text(victim_name, 15.0, victim_color));
+                    });
                 });
             }
             _ => {}
@@ -462,12 +645,14 @@ fn read_events(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn health(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     flash: Res<Flash>,
     mut number: Single<(&mut Text, &mut TextColor), With<HealthText>>,
     mut health: Single<(&mut Node, &mut BackgroundColor), With<HealthFill>>,
+    mut icon: Query<&mut BackgroundColor, (With<HealthIcon>, Without<HealthFill>)>,
     mut fuel: Single<&mut Node, (With<FuelFill>, Without<HealthFill>)>,
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
@@ -478,6 +663,9 @@ fn health(
     number.1.0 = color;
     health.0.width = percent(hp / MAX_HEALTH * 100.0);
     health.1.0 = color;
+    for mut bg in &mut icon {
+        bg.0 = color;
+    }
     fuel.width = percent(s.jet_fuel * 100.0);
 }
 
@@ -487,17 +675,13 @@ fn weapon(
     mut writer: TextUiWriter,
     ammo: Single<Entity, With<AmmoText>>,
     name: Single<Entity, With<WeaponText>>,
-    slots: Single<Entity, With<SlotsText>>,
     mut reload: Single<&mut Visibility, With<ReloadBar>>,
     mut reload_fill: Single<&mut Node, With<ReloadFill>>,
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
-    let owned = GrenadeKind::ALL.into_iter().zip(s.grenades).filter(|&(_, n)| n > 0);
-    let list: Vec<String> = owned.map(|(kind, n)| format!("{}  {} x{n}", kind as u8 + 3, short(kind))).collect();
-    writer.text(*slots, 0).set_if_neq(list.join("     "));
     if let Some(kind) = s.holding {
         writer.text(*ammo, 0).set_if_neq(format!("{}", s.grenades[kind as usize]));
-        writer.text(*ammo, 1).set_if_neq(format!(" / {GRENADE_LIMIT}"));
+        writer.text(*ammo, 1).set_if_neq(format!(" / {}", kickback_sim::GRENADE_LIMIT));
         writer.color(*ammo, 0).set_if_neq(TextColor(INK));
         writer.text(*name, 0).set_if_neq(kind.name().to_uppercase());
         reload.set_if_neq(Visibility::Hidden);
@@ -526,6 +710,41 @@ fn weapon(
     reload_fill.width = percent(100.0 * if reloading { 1.0 - held.reload_left / stats.reload } else { held.heat.min(1.0) });
 }
 
+/// Rebuilt when the carried weapons or the one in hand change. Keys as in the sim: 1 primary, 2 sidearm, 3 to 5 grenades.
+fn slots(mut commands: Commands, sim: Res<Sim>, me: Res<LocalPlayer>, row: Single<Entity, With<SlotsRow>>, mut last: Local<Vec<(String, String, bool)>>) {
+    let Some(s) = sim.0.soldier(me.0) else { return };
+    let gun_out = s.holding.is_none();
+    let mut now = Vec::new();
+    if s.has_primary() {
+        now.push(("1".to_string(), s.weapon.kind.stats().name.to_uppercase(), gun_out && !s.using_secondary));
+    }
+    now.push(("2".to_string(), s.secondary.kind.stats().name.to_uppercase(), gun_out && s.using_secondary));
+    for (i, kind) in GrenadeKind::ALL.into_iter().enumerate() {
+        let n = s.grenades[i];
+        if n > 0 {
+            now.push(((i + 3).to_string(), format!("{} x{n}", short(kind)), s.holding == Some(kind)));
+        }
+    }
+    if *last == now {
+        return;
+    }
+    commands.entity(*row).despawn_children().with_children(|p| {
+        for (key, name, held) in &now {
+            let ink = if *held { INK } else { DIM };
+            p.spawn((
+                Node { align_items: AlignItems::Center, column_gap: px(7), padding: UiRect::new(px(8), px(10), px(3), px(4)), border: UiRect::bottom(px(2)), ..default() },
+                BackgroundColor(if *held { INK.with_alpha(0.04) } else { PANEL.with_alpha(0.5) }),
+                BorderColor::all(if *held { INK } else { Color::NONE }),
+            ))
+            .with_children(|p| {
+                p.spawn(keycap(key, ink));
+                p.spawn(caps(name.clone(), 12.0, ink));
+            });
+        }
+    });
+    *last = now;
+}
+
 fn score(
     sim: Res<Sim>,
     mut texts: Query<(&ScoreText, &mut Text), Without<SideLabel>>,
@@ -540,65 +759,96 @@ fn score(
         color.set_if_neq(TextColor(team_color(&sim.0, side.0)));
     }
     for (side, mut bar) in &mut bars {
-        bar.set_if_neq(BackgroundColor(team_color(&sim.0, side.0)));
+        bar.set_if_neq(BackgroundColor(team_color(&sim.0, side.0).with_alpha(0.88)));
     }
 }
 
-fn money(
+/// Spree points as pips, a "+1" when one comes in, and the artillery hint once a strike is paid for.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn spree(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     time: Res<Time>,
-    mut total: Single<&mut Text, (With<MoneyText>, Without<MoneyPop>)>,
-    mut pop: Single<(&mut Text, &mut TextColor, &mut Node), With<MoneyPop>>,
+    mut total: Single<&mut Text, (With<SpreeText>, Without<SpreePop>)>,
+    mut pop: Single<(&mut Text, &mut TextColor, &mut Node), With<SpreePop>>,
+    mut pips: Query<(&Pip, &mut BackgroundColor)>,
+    mut strike: Query<(Option<&mut TextColor>, Option<&mut BorderColor>), Without<SpreePop>>,
+    children: Query<&Children>,
+    strike_parts: Query<Entity, With<StrikePart>>,
     mut last: Local<Option<u32>>,
     mut pop_left: Local<f32>,
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
     if let Some(before) = *last
-        && s.money > before
+        && s.spree > before
     {
-        pop.0.0 = format!("+{}", s.money - before);
+        pop.0.0 = format!("+{}", s.spree - before);
         *pop_left = POP_TIME;
     }
-    *last = Some(s.money);
-    total.set_if_neq(Text::new(format!("$ {}", s.money)));
+    *last = Some(s.spree);
+    total.set_if_neq(Text::new(s.spree.to_string()));
+    for (pip, mut bg) in &mut pips {
+        bg.0 = if pip.0 < s.spree { GOLD } else { TRACK };
+    }
+    let lit = if s.spree >= STRIKE_COST { INK } else { TRACK };
+    let parts: Vec<Entity> = strike_parts.iter().flat_map(|e| std::iter::once(e).chain(children.iter_descendants(e))).collect();
+    for e in parts {
+        let Ok((text, border)) = strike.get_mut(e) else { continue };
+        if let Some(mut c) = text {
+            c.0 = lit;
+        }
+        if let Some(mut c) = border {
+            *c = BorderColor::all(lit);
+        }
+    }
 
     *pop_left = (*pop_left - time.delta_secs()).max(0.0);
     let t = 1.0 - *pop_left / POP_TIME;
-    pop.1.0 = CASH.with_alpha((*pop_left / POP_TIME * 3.0).min(1.0));
+    pop.1.0 = GOLD.with_alpha((*pop_left / POP_TIME * 3.0).min(1.0));
     pop.2.top = px(-10.0 * t);
 }
 
+#[allow(clippy::type_complexity)]
 fn feed(
     mut commands: Commands,
     time: Res<Time>,
-    mut rows: Query<(Entity, &mut FeedRow)>,
-    mut parts: Query<(&FeedPart, &ChildOf, Option<&mut TextColor>, Option<&mut BorderColor>)>,
+    mut rows: Query<(Entity, &mut FeedRow, &mut UiTransform)>,
+    mut parts: Query<(Entity, &FeedPart, Option<&mut TextColor>, Option<&mut BackgroundColor>)>,
+    mut edges: Query<(Entity, &FeedEdge, &mut BorderColor)>,
+    parents: Query<&ChildOf>,
 ) {
-    for (_, mut row) in &mut rows {
+    for (_, mut row, mut transform) in &mut rows {
         row.0 += time.delta_secs();
+        transform.translation = Val2::px(48.0 * (1.0 - ease((row.0 / FEED_SLIDE).min(1.0))), 0.0);
     }
-    let mut by_age: Vec<(Entity, f32)> = rows.iter().map(|(e, r)| (e, r.0)).collect();
+    let mut by_age: Vec<(Entity, f32)> = rows.iter().map(|(e, r, _)| (e, r.0)).collect();
     by_age.sort_by(|a, b| a.1.total_cmp(&b.1));
     for (i, (entity, age)) in by_age.iter().enumerate() {
         if i >= FEED_ROWS || *age > FEED_LIFE + FEED_FADE {
             commands.entity(*entity).despawn();
         }
     }
-    for (part, parent, text, border) in &mut parts {
-        let Ok((_, row)) = rows.get(parent.parent()) else { continue };
-        let fade = ((FEED_LIFE + FEED_FADE - row.0) / FEED_FADE).clamp(0.0, 1.0);
-        let color = part.0.with_alpha(part.0.alpha() * fade);
-        if let Some(mut text) = text {
-            text.0 = color;
+    let faded = |entity: Entity, color: Color| {
+        let age = std::iter::once(entity).chain(parents.iter_ancestors(entity)).find_map(|e| rows.get(e).ok().map(|(_, r, _)| r.0))?;
+        let fade = ((FEED_LIFE + FEED_FADE - age) / FEED_FADE).clamp(0.0, 1.0) * (age / FEED_SLIDE).min(1.0);
+        Some(color.with_alpha(color.alpha() * fade))
+    };
+    for (entity, part, text, background) in &mut parts {
+        let Some(color) = faded(entity, part.0) else { continue };
+        match (text, background) {
+            (Some(mut text), _) => text.0 = color,
+            (None, Some(mut background)) => background.0 = color,
+            _ => {}
         }
-        if let Some(mut border) = border {
+    }
+    for (entity, edge, mut border) in &mut edges {
+        if let Some(color) = faded(entity, edge.0) {
             *border = BorderColor::all(color);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn crosshair(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
@@ -607,9 +857,9 @@ fn crosshair(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
     mut cross: Single<(&mut Node, &mut Visibility), With<Crosshair>>,
-    mut lines: Query<(&CrossLine, &mut Node), (Without<Crosshair>, Without<WindupBar>)>,
-    mut windup: Single<&mut Node, (With<WindupBar>, Without<Crosshair>)>,
-    mut marks: Query<(&mut BackgroundColor, &mut Outline), With<HitMark>>,
+    mut lines: Query<(&CrossLine, &mut Node), (Without<Crosshair>, Without<WindupBar>, Without<HitMark>)>,
+    mut windup: Single<&mut Node, (With<WindupBar>, Without<Crosshair>, Without<HitMark>)>,
+    mut marks: Query<(&HitMark, &mut Node, &mut BackgroundColor, &mut Outline), (Without<Crosshair>, Without<CrossLine>, Without<WindupBar>)>,
     mut gap: Local<f32>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
     #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
@@ -660,10 +910,45 @@ fn crosshair(
         node.top = px(-center.y - half.y);
     }
 
-    let (color, alpha) = if flash.kill > 0.0 { (BLOOD, flash.kill / KILL_TIME) } else { (INK, flash.hit / HIT_TIME) };
-    for (mut fill, mut outline) in &mut marks {
+    // A hit flicks four white ticks. A kill throws out a bigger red X.
+    let (color, alpha, reach, length, width) = if flash.kill > 0.0 {
+        let t = flash.kill / KILL_TIME;
+        (BLOOD, t.min(1.0), 12.0 + 8.0 * (1.0 - t), 16.0, 3.0)
+    } else {
+        let t = flash.hit / HIT_TIME;
+        (INK, t, 10.0 + 3.0 * (1.0 - t), 9.0, 2.0)
+    };
+    for (mark, mut node, mut fill, mut outline) in &mut marks {
+        let at = mark.0 * reach;
+        node.left = px(at.x - width * 0.5);
+        node.top = px(at.y - length * 0.5);
+        node.width = px(width);
+        node.height = px(length);
         fill.0 = color.with_alpha(alpha);
         outline.color = Color::srgba(0.0, 0.0, 0.0, 0.5 * alpha);
+    }
+}
+
+/// Points each damage arc back along the shot that hit, and fades it out.
+fn damage_arcs(mut commands: Commands, time: Res<Time>, mut arcs: Query<(Entity, &mut DamageArc, &mut UiTransform, &mut BorderColor)>) {
+    for (entity, mut arc, mut transform, mut border) in &mut arcs {
+        arc.age += time.delta_secs();
+        if arc.age > ARC_TIME {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let t = arc.age / ARC_TIME;
+        // The top edge of the ring is the arc. World y points up, screen y down.
+        transform.rotation = Rot2::radians(arc.from.x.atan2(arc.from.y));
+        transform.scale = Vec2::splat(1.0 + 0.08 * (1.0 - ease((arc.age / 0.15).min(1.0))));
+        *border = BorderColor { top: BLOOD.with_alpha(0.85 * (1.0 - t * t)), ..BorderColor::all(Color::NONE) };
+    }
+}
+
+fn accents(sim: Res<Sim>, me: Res<LocalPlayer>, mut edges: Query<&mut BorderColor, With<TeamAccent>>) {
+    let color = sim.0.soldier(me.0).map_or(DIM, |s| team_color(&sim.0, s.team));
+    for mut edge in &mut edges {
+        edge.set_if_neq(BorderColor::all(color));
     }
 }
 
@@ -739,44 +1024,158 @@ fn short(kind: GrenadeKind) -> &'static str {
     }
 }
 
-
 fn clock(seconds: f32) -> String {
     let s = seconds.ceil() as u32;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// The round banner's text, colour and size while it is up.
+struct Shown {
+    title: String,
+    reason: String,
+    color: Color,
+    size: f32,
+}
+
 /// Who won the round, why, and when the next one starts. After the half it tells the player the new side.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn banner(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     flash: Res<Flash>,
-    mut shown: Single<&mut Visibility, With<RoundBanner>>,
+    time: Res<Time>,
+    band: Single<(&mut Visibility, &mut BackgroundGradient, &mut UiTransform), (With<RoundBanner>, Without<BandLine>)>,
+    mut lines: Query<&mut BackgroundGradient, (With<BandLine>, Without<RoundBanner>)>,
     mut title: Single<(&mut Text, &mut TextColor, &mut TextFont), With<RoundText>>,
-    mut reason: Single<&mut Text, (With<RoundReason>, Without<RoundText>)>,
+    mut reason: Single<(&mut Text, &mut TextColor), (With<RoundReason>, Without<RoundText>)>,
+    mut shown: Local<Option<Shown>>,
+    mut t: Local<f32>,
 ) {
     let w = &sim.0;
     let switched = rules::half_time(w) && w.round_over_in <= 0.0 && w.freeze_left > 0.0;
     // The scoreboard shows the match result.
     let winner = flash.round_winner.filter(|_| w.round_over_in > 0.0 && !rules::match_decided(w));
     let mine = w.soldier(me.0).map(|s| s.team);
-    shown.set_if_neq(if winner.is_some() || (switched && mine.is_some()) { Visibility::Inherited } else { Visibility::Hidden });
-    if let Some(winner) = winner {
-        title.0.set_if_neq(Text::new(format!("{} WIN THE ROUND", rules::team_name(w, winner))));
-        title.1.0 = team_color(w, winner);
-        title.2.font_size = FontSize::Px(34.0);
+    let now = if let Some(winner) = winner {
         let held = |t: Team| (0..rules::FOBS).filter(|&k| rules::owner(w, k) == Some(t)).count();
         let why = if held(winner) == rules::FOBS { "EVERY FOB TAKEN".to_string() } else { format!("TIME RAN OUT   FOBS {} : {}", held(winner), held(winner.other())) };
         let next = if rules::half_time(w) { "HALF TIME   SIDES SWITCH" } else { "NEXT ROUND" };
         let motto = &w.banners[winner.index()].motto;
         let cry = if motto.is_empty() { String::new() } else { format!("\"{motto}\"   ") };
-        reason.set_if_neq(Text::new(format!("{cry}{why}   {next} IN {:.0}", w.round_over_in.ceil())));
+        Some(Shown {
+            title: format!("{} WIN THE ROUND", rules::team_name(w, winner)),
+            reason: format!("{cry}{why}   {next} IN {:.0}", w.round_over_in.ceil()),
+            color: team_color(w, winner),
+            size: 52.0,
+        })
     } else if let Some(team) = mine.filter(|_| switched) {
         let role = if team == w.attackers { "RED TEAM" } else { "BLUE TEAM" };
         let base = if team == w.attackers { "LEFT" } else { "RIGHT" };
-        title.0.set_if_neq(Text::new("SIDES SWITCHED"));
-        title.1.0 = team_color(w, team);
-        title.2.font_size = FontSize::Px(64.0);
-        reason.set_if_neq(Text::new(format!("YOU ARE NOW {role}   YOUR BASE IS ON THE {base}")));
+        Some(Shown { title: "SIDES SWITCHED".into(), reason: format!("YOU ARE NOW {role}   YOUR BASE IS ON THE {base}"), color: team_color(w, team), size: 68.0 })
+    } else {
+        None
+    };
+    approach(&mut t, now.is_some(), time.delta_secs(), if now.is_some() { 0.3 } else { 0.45 });
+    if now.is_some() {
+        *shown = now;
+    }
+    let (mut visible, mut gradient, mut transform) = band.into_inner();
+    let Some(content) = shown.as_ref().filter(|_| *t > 0.0) else {
+        visible.set_if_neq(Visibility::Hidden);
+        return;
+    };
+    visible.set_if_neq(Visibility::Inherited);
+    let a = ease(*t);
+    let across = |color: Color, peak: f32| {
+        BackgroundGradient::from(LinearGradient::to_right(vec![
+            ColorStop::percent(color.with_alpha(0.0), 0.0),
+            ColorStop::percent(color.with_alpha(peak * a), 50.0),
+            ColorStop::percent(color.with_alpha(0.0), 100.0),
+        ]))
+    };
+    *gradient = across(PANEL, 0.85);
+    for mut line in &mut lines {
+        *line = across(content.color, 0.9);
+    }
+    transform.translation = Val2::px(0.0, -16.0 * (1.0 - a));
+    title.0.set_if_neq(Text::new(content.title.clone()));
+    title.1.0 = content.color.with_alpha(a);
+    title.2.font_size = FontSize::Px(content.size);
+    reason.0.set_if_neq(Text::new(content.reason.clone()));
+    reason.1.0 = DIM.with_alpha(DIM.alpha() * a);
+}
+
+/// The round's best player of the winning team, by score.
+struct Mvp {
+    name: String,
+    kills: u32,
+    deaths: u32,
+    score: u32,
+    color: Color,
+}
+
+/// Rebuilt every frame while it shows, so it can fade as a whole.
+fn mvp(
+    mut commands: Commands,
+    sim: Res<Sim>,
+    flash: Res<Flash>,
+    time: Res<Time>,
+    card: Single<(Entity, &mut MvpCard, &mut Node)>,
+    mut best: Local<Option<Mvp>>,
+) {
+    let w = &sim.0;
+    let winner = flash.round_winner.filter(|_| w.round_over_in > 0.0 && !rules::match_decided(w));
+    let now = winner.and_then(|team| w.soldiers.iter().filter(|s| s.team == team).max_by_key(|s| (s.score, s.kills)));
+    if let Some(s) = now {
+        *best = Some(Mvp { name: s.name.clone(), kills: s.kills, deaths: s.deaths, score: s.score, color: team_color(w, s.team) });
+    }
+    let (entity, mut card, mut node) = card.into_inner();
+    approach(&mut card.0, now.is_some(), time.delta_secs(), if now.is_some() { 0.35 } else { 0.45 });
+    let Some(mvp) = best.as_ref().filter(|_| card.0 > 0.0) else {
+        node.display = Display::None;
+        return;
+    };
+    node.display = Display::Flex;
+    let rise = 14.0 * (1.0 - ease(card.0));
+    commands.entity(entity).despawn_children().with_children(|p| {
+        p.spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                min_width: px(320),
+                padding: UiRect::new(px(40), px(40), px(12), px(16)),
+                border: UiRect::top(px(2)),
+                row_gap: px(2),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            BorderColor::all(mvp.color),
+            UiTransform::from_translation(Val2::px(0.0, rise)),
+        ))
+        .with_children(|p| {
+            p.spawn((text("ROUND MVP", 11.0, mvp.color), LetterSpacing::Px(3.0)));
+            p.spawn(text(mvp.name.clone(), 32.0, INK));
+            p.spawn(Node { column_gap: px(32), margin: UiRect::top(px(8)), ..default() }).with_children(|p| {
+                for (value, label) in [(mvp.kills, "KILLS"), (mvp.deaths, "DEATHS"), (mvp.score, "SCORE")] {
+                    p.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, ..default() }).with_children(|p| {
+                        p.spawn(text(value.to_string(), 24.0, INK));
+                        p.spawn(caps(label, 10.0, DIM));
+                    });
+                }
+            });
+        });
+    });
+}
+
+#[allow(clippy::type_complexity)]
+fn mvp_fade(
+    card: Single<(Entity, &MvpCard)>,
+    children: Query<&Children>,
+    mut colors: Query<(Option<&mut TextColor>, Option<&mut BackgroundColor>, Option<&mut BorderColor>, Option<&mut TextShadow>)>,
+) {
+    let (entity, card) = *card;
+    if card.0 > 0.0 && card.0 < 1.0 {
+        crate::fade_tree(entity, ease(card.0), &children, &mut colors);
     }
 }
 
@@ -786,8 +1185,8 @@ fn objective(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     mut clock_text: Single<(&mut Text, &mut TextColor), With<ClockText>>,
-    mut buy: Single<&mut Text, (With<BuyHint>, Without<ClockText>)>,
-    mut line: Single<&mut Text, (With<ObjectiveText>, Without<ClockText>, Without<BuyHint>)>,
+    mut buy: Single<&mut Visibility, (With<BuyHint>, Without<ObjectiveBar>)>,
+    mut line: Single<&mut Text, (With<ObjectiveText>, Without<ClockText>)>,
     mut bar: Single<&mut Visibility, With<ObjectiveBar>>,
     mut bar_fill: Single<&mut Node, With<ObjectiveFill>>,
 ) {
@@ -802,7 +1201,7 @@ fn objective(
 
     if let Some(eye) = w.spectator(me.0) {
         let strike = if eye.strike_in > 0.0 { format!("ARTILLERY IN {}", clock(eye.strike_in)) } else { "ARTILLERY READY   CLICK TO FIRE".to_string() };
-        buy.set_if_neq(Text::new(""));
+        buy.set_if_neq(Visibility::Hidden);
         line.set_if_neq(Text::new(format!("SPECTATING   A D W S MOVE   {strike}")));
         bar.set_if_neq(Visibility::Hidden);
         return;
@@ -810,13 +1209,13 @@ fn objective(
     let Some(s) = w.soldier(me.0).filter(|s| s.alive) else {
         let saved = w.soldier(me.0).filter(|s| s.revive > 0.0);
         let helper = rules::revivals(w).into_iter().find(|&(_, p)| p == me.0).and_then(|(r, _)| w.soldier(r));
-        buy.set_if_neq(Text::new(""));
+        buy.set_if_neq(Visibility::Hidden);
         line.set_if_neq(Text::new(helper.map_or(String::new(), |r| format!("{} IS REVIVING YOU", r.name.to_uppercase()))));
         bar.set_if_neq(if saved.is_some() { Visibility::Inherited } else { Visibility::Hidden });
         bar_fill.width = percent(saved.map_or(0.0, |s| s.revive) * 100.0);
         return;
     };
-    buy.set_if_neq(Text::new(if rules::can_buy(w, s) { "B  BUY" } else { "" }));
+    buy.set_if_neq(if rules::can_buy(w, s) { Visibility::Inherited } else { Visibility::Hidden });
 
     let mut progress = None;
     let value = if w.freeze_left > 0.0 {
@@ -872,7 +1271,7 @@ fn fob_strip(
         let k = badge.0;
         let c = w.territory[k];
         node.left = px(along(w.map.fobs[k].x) - BADGE * 0.5);
-        bg.0 = if c.abs() >= 1.0 { holder_color(c).with_alpha(0.9) } else { TRACK.mix(&holder_color(c).with_alpha(0.5), c.abs()) };
+        bg.0 = if c.abs() >= 1.0 { holder_color(c).with_alpha(0.9) } else { PANEL.mix(&holder_color(c).with_alpha(0.6), c.abs()) };
         let teams: Vec<Team> = w.soldiers.iter().filter(|s| s.alive && rules::fob_at(&w.map, s.pos) == Some(k)).map(|s| s.team).collect();
         let fought = teams.contains(&Team::Red) && teams.contains(&Team::Blue);
         *border = BorderColor::all(if fought && blink { BLOOD } else { Color::NONE });
@@ -895,3 +1294,4 @@ fn fob_strip(
         }
     }
 }
+

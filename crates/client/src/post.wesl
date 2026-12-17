@@ -11,6 +11,7 @@ struct PostSettings {
     cinematic: f32,
     sun: vec2<f32>,
     aspect: f32,
+    rain: f32,
     heat: array<vec4<f32>, 4>,
 }
 
@@ -32,6 +33,33 @@ fn noise(p: vec2<f32>) -> f32 {
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+
+// Rain drops on the lens: each cell may hold a drop that sits, then slides down and is gone.
+// Returns the uv shift of the bent picture under the drops and how much of a drop rim is here.
+fn lens_drops(uv: vec2<f32>) -> vec3<f32> {
+    var shift = vec2(0.0);
+    var rim = 0.0;
+    for (var layer = 0; layer < 2; layer++) {
+        let scale = 7.0 + f32(layer) * 6.0;
+        let p = uv * vec2(settings.aspect, 1.0) * scale;
+        let cell = floor(p);
+        let h = hash(cell + f32(layer) * 17.3);
+        if h > settings.rain * 0.3 {
+            continue;
+        }
+        let life = fract(settings.time * (0.08 + 0.1 * hash(cell + 5.1)) + h * 13.0);
+        var center = vec2(hash(cell + 2.7), hash(cell + 9.4)) * 0.6 - 0.3;
+        center.y += smoothstep(0.6, 1.0, life) * 0.9;
+        let r = (0.1 + 0.14 * hash(cell + 4.4)) * (1.0 - smoothstep(0.85, 1.0, life));
+        let d = (fract(p) - 0.5 - center) * vec2(1.0, 0.8);
+        let k = length(d) / max(r, 1e-3);
+        if k < 1.0 {
+            shift += d / max(r, 1e-3) * sqrt(1.0 - k * k) * -0.012 / scale * 7.0;
+            rim += smoothstep(0.75, 1.0, k) * 0.5;
+        }
+    }
+    return vec3(shift, rim);
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -72,6 +100,13 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             let band = exp(-pow((d - ring) / width, 2.0)) * (1.0 - secs / 0.7);
             uv -= off / max(d, 1e-4) * band * 0.022 * vec2(1.0 / settings.aspect, 1.0);
         }
+    }
+
+    var drop_rim = 0.0;
+    if settings.rain > 0.0 {
+        let drops = lens_drops(in.uv);
+        uv += drops.xy;
+        drop_rim = drops.z;
     }
 
     // Three taps: red and blue pulled apart toward the edges, more on a hit.
@@ -169,5 +204,6 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let l = luma(col);
     col += grain * 0.028 * (1.0 - abs(l - 0.45) * 1.4);
 
+    col *= 1.0 - 0.15 * drop_rim;
     return vec4(pow(clamp(col, vec3(0.0), vec3(1.0)), vec3(2.2)), 1.0);
 }

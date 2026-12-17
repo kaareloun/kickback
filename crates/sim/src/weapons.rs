@@ -88,22 +88,10 @@ impl WeaponKind {
 
     pub fn price(self) -> u32 {
         match self {
-            WeaponKind::Pistol => 0,
-            WeaponKind::MachinePistol => 500,
-            WeaponKind::SawnOff => 600,
-            WeaponKind::Revolver => 700,
-            WeaponKind::Shotgun => 1100,
-            WeaponKind::Smg => 1250,
-            WeaponKind::Vector => 1450,
-            WeaponKind::Ak => 2700,
-            WeaponKind::Rifle => 2900,
-            WeaponKind::Aug => 3300,
-            WeaponKind::GrenadeLauncher => 3000,
-            WeaponKind::Dmr => 3300,
-            WeaponKind::Minigun => 5800,
-            WeaponKind::Rocket => 1500,
-            WeaponKind::Sniper => 4750,
-            WeaponKind::Lmg => 5200,
+            WeaponKind::GrenadeLauncher => 2,
+            WeaponKind::Lmg | WeaponKind::Rocket => 3,
+            WeaponKind::Minigun => 5,
+            _ => 0,
         }
     }
 

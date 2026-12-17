@@ -23,8 +23,6 @@ const BLEED_EVENT_TICKS: u64 = 9;
 const SWITCH_SECONDS: f32 = 0.3;
 /// Launched rounds burst on impact; this only ends ones that fly off the map.
 const SHELL_FUSE: f32 = 12.0;
-const KILL_MONEY: u32 = 300;
-const HEADSHOT_MONEY: u32 = 100;
 /// The most a shooter's view is rewound, 200 ms.
 pub const MAX_VIEW_DELAY_TICKS: u16 = 12;
 const HISTORY_TICKS: usize = 15;
@@ -345,6 +343,7 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
     v.alive = false;
     v.bleed = 0.0;
     v.deaths += 1;
+    v.spree = 0;
     v.respawn_in = crate::rules::RESPAWN_SECONDS;
     let (victim, pos, vel) = (v.id, v.pos, v.vel + push);
     if v.has_primary() {
@@ -357,8 +356,7 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
     {
         k.kills += 1;
         k.score += crate::rules::KILL_SCORE;
-        let reward = KILL_MONEY + if zone == Some(HitZone::Head) { HEADSHOT_MONEY } else { 0 };
-        k.money = (k.money + reward).min(crate::rules::MAX_MONEY);
+        k.spree = (k.spree + 1).min(crate::rules::MAX_SPREE);
     }
     world.events.push(Event::Killed { victim, killer, weapon, zone, pos, vel });
     // The body lies where teammates can reach it to revive.
@@ -408,12 +406,12 @@ mod tests {
         let head = w.soldiers[1].head_center();
         shoot_at(&mut w, head);
         assert!(!w.soldiers[1].alive);
-        assert_eq!(w.soldiers[0].money, crate::rules::START_MONEY + KILL_MONEY + HEADSHOT_MONEY);
+        assert_eq!(w.soldiers[0].spree, 1);
         assert!(w.events.iter().any(|e| matches!(e, Event::Killed { zone: Some(HitZone::Head), .. })));
     }
 
     #[test]
-    fn rifle_torso_takes_nine_hits_and_kill_pays() {
+    fn rifle_torso_takes_nine_hits_and_a_kill_adds_a_spree_point() {
         let mut w = duel();
         let chest = chest(&w.soldiers[1]);
         let mut hits = 0;
@@ -429,7 +427,7 @@ mod tests {
         assert_eq!(hits, 9);
         assert_eq!(w.soldiers[1].deaths, 1);
         assert_eq!(w.soldiers[0].kills, 1);
-        assert_eq!(w.soldiers[0].money, crate::rules::START_MONEY + KILL_MONEY);
+        assert_eq!((w.soldiers[0].spree, w.soldiers[1].spree), (1, 0));
     }
 
     #[test]

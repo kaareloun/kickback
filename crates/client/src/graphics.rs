@@ -45,6 +45,16 @@ impl Graphics {
         self != Graphics::Low
     }
 
+    /// Lights that trace shadows through the solid map.
+    pub fn shadow_lights(self) -> usize {
+        match self {
+            Graphics::Low => 2,
+            Graphics::Medium => 6,
+            Graphics::High => 12,
+            Graphics::Ultra => 20,
+        }
+    }
+
     pub fn max_lights(self) -> usize {
         match self {
             Graphics::Low => 12,

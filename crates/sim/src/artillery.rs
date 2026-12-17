@@ -43,10 +43,20 @@ impl World {
     }
 }
 
-/// Calls a strike on the first roof or ground under `x`. False while the spectator still waits.
+/// Calls a strike on the first roof or ground under `x`. A spectator waits between strikes, a living soldier
+/// pays `rules::STRIKE_COST` spree points. False when the caller may not call one now.
 pub fn call(world: &mut World, id: PlayerId, x: f32) -> bool {
-    let Some(s) = world.spectators.iter_mut().find(|s| s.id == id && s.strike_in <= 0.0) else { return false };
-    s.strike_in = STRIKE_EVERY;
+    if let Some(s) = world.spectators.iter_mut().find(|s| s.id == id) {
+        if s.strike_in > 0.0 {
+            return false;
+        }
+        s.strike_in = STRIKE_EVERY;
+    } else {
+        let Some(s) = world.soldiers.iter_mut().find(|s| s.id == id && s.alive && s.spree >= crate::rules::STRIKE_COST) else {
+            return false;
+        };
+        s.spree -= crate::rules::STRIKE_COST;
+    }
     let x = x.clamp(0.0, world.map.width);
     let ground = Vec2::new(x, world.map.ground_height(x));
     let pos = world.map.raycast(ground + Vec2::Y * 10000.0, ground - Vec2::Y * 10.0).map_or(ground, |h| h.point);

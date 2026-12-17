@@ -10,12 +10,12 @@ pub enum Slot {
 impl Slot {
     pub const ALL: [Slot; 3] = [Slot::Helmet, Slot::Camo, Slot::Finish];
 
-    /// Style names and prices. Style 0 is the free default.
+    /// Style names and spree costs. All are free.
     pub fn styles(self) -> &'static [(&'static str, u32)] {
         match self {
-            Slot::Helmet => &[("Standard", 0), ("Boonie hat", 100), ("Beret", 150), ("Tactical", 250), ("Night vision", 400)],
-            Slot::Camo => &[("Plain", 0), ("Woodland", 100), ("Desert", 100), ("Urban", 150), ("Arctic", 150), ("Tiger stripe", 250)],
-            Slot::Finish => &[("Factory", 0), ("Olive", 100), ("Tan", 100), ("Carbon", 200), ("Gold", 500)],
+            Slot::Helmet => &[("Standard", 0), ("Boonie hat", 0), ("Beret", 0), ("Tactical", 0), ("Night vision", 0)],
+            Slot::Camo => &[("Plain", 0), ("Woodland", 0), ("Desert", 0), ("Urban", 0), ("Arctic", 0), ("Tiger stripe", 0)],
+            Slot::Finish => &[("Factory", 0), ("Olive", 0), ("Tan", 0), ("Carbon", 0), ("Gold", 0)],
         }
     }
 }
@@ -37,7 +37,7 @@ pub struct Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuyError {
     NoPlayer,
-    NotEnoughMoney,
+    NotEnoughSpree,
     AlreadyOwned,
     NotOwned,
     UnknownItem,
@@ -79,10 +79,10 @@ pub fn buy(world: &mut World, id: PlayerId, c: Cosmetic) -> Result<(), BuyError>
         return Err(BuyError::AlreadyOwned);
     }
     let cost = c.slot.styles().get(c.style as usize).ok_or(BuyError::UnknownItem)?.1;
-    if s.money < cost {
-        return Err(BuyError::NotEnoughMoney);
+    if s.spree < cost {
+        return Err(BuyError::NotEnoughSpree);
     }
-    s.money -= cost;
+    s.spree -= cost;
     s.loadout.cosmetics.push(c);
     Ok(())
 }
@@ -98,10 +98,10 @@ pub fn buy_weapon(world: &mut World, id: PlayerId, kind: WeaponKind) -> Result<(
     if owned == kind {
         return Err(BuyError::AlreadyOwned);
     }
-    if s.money < kind.price() {
-        return Err(BuyError::NotEnoughMoney);
+    if s.spree < kind.price() {
+        return Err(BuyError::NotEnoughSpree);
     }
-    s.money -= kind.price();
+    s.spree -= kind.price();
     if kind.is_secondary() {
         s.secondary = WeaponState::new(kind);
         s.using_secondary = !s.has_primary();
@@ -122,10 +122,6 @@ pub fn buy_grenade(world: &mut World, id: PlayerId, kind: GrenadeKind) -> Result
     if *count >= GRENADE_LIMIT {
         return Err(BuyError::AlreadyOwned);
     }
-    if s.money < kind.price() {
-        return Err(BuyError::NotEnoughMoney);
-    }
-    s.money -= kind.price();
     *count += 1;
     Ok(())
 }
@@ -151,38 +147,28 @@ pub fn bot_loadout(id: PlayerId) -> Loadout {
 mod tests {
     use super::*;
 
-    fn player(money: u32) -> (World, PlayerId) {
+    fn player(spree: u32) -> (World, PlayerId) {
         let mut world = World::new(1);
         let id = world.add_player("h0", false);
-        world.soldier_mut(id).unwrap().money = money;
+        world.soldier_mut(id).unwrap().spree = spree;
         (world, id)
     }
 
     #[test]
-    fn buying_deducts_money_and_owns_the_item() {
-        let (mut world, id) = player(1000);
-        let beret = Cosmetic { slot: Slot::Helmet, style: 2 };
-        assert_eq!(buy(&mut world, id, beret), Ok(()));
-        assert_eq!(world.soldier(id).unwrap().money, 850);
-        assert_eq!(buy(&mut world, id, beret), Err(BuyError::AlreadyOwned));
-    }
-
-    #[test]
-    fn not_enough_money_fails_and_keeps_money() {
-        let (mut world, id) = player(50);
-        assert_eq!(buy(&mut world, id, Cosmetic { slot: Slot::Camo, style: 1 }), Err(BuyError::NotEnoughMoney));
-        assert_eq!(world.soldier(id).unwrap().money, 50);
-    }
-
-    #[test]
-    fn a_bought_weapon_is_in_hand_at_once_and_only_on_safe_ground() {
-        let (mut world, id) = player(3000);
+    fn standard_guns_are_free_and_rewards_cost_spree_points() {
+        let (mut world, id) = player(4);
         world.soldier_mut(id).unwrap().alive = true;
         assert_eq!(buy_weapon(&mut world, id, WeaponKind::Ak), Ok(()));
         let s = world.soldier(id).unwrap();
-        assert_eq!((s.held().kind, s.money), (WeaponKind::Ak, 300));
+        assert_eq!((s.held().kind, s.spree), (WeaponKind::Ak, 4));
         assert_eq!(buy_weapon(&mut world, id, WeaponKind::Ak), Err(BuyError::AlreadyOwned));
-        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Smg), Err(BuyError::NotEnoughMoney));
+        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Minigun), Err(BuyError::NotEnoughSpree));
+        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Lmg), Ok(()));
+        assert_eq!(world.soldier(id).unwrap().spree, 1);
+        assert!(!crate::artillery::call(&mut world, id, 900.0), "a strike costs more than what is left");
+        world.soldier_mut(id).unwrap().spree = crate::rules::STRIKE_COST;
+        assert!(crate::artillery::call(&mut world, id, 900.0));
+        assert_eq!((world.soldier(id).unwrap().spree, world.strikes.len()), (0, 1));
         world.soldier_mut(id).unwrap().pos = world.map.fobs[2];
         assert_eq!(buy_grenade(&mut world, id, GrenadeKind::Smoke), Err(BuyError::NotBuyTime), "a FOB nobody holds");
     }
