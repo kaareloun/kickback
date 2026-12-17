@@ -5,16 +5,18 @@ version.workspace = true
 
 # Every look/sound module is a feature, so a module that does not compile can be left out of a build.
 [features]
-default = ["atmosphere", "audio", "background", "blood", "fx", "hud", "lighting", "menu", "music", "post", "ragdoll", "scoreboard", "shop_ui", "soldier_view", "terrain"]
+default = ["atmosphere", "audio", "background", "blood", "fx", "glass", "hud", "lighting", "menu", "music", "nature", "post", "ragdoll", "scoreboard", "shop_ui", "soldier_view", "terrain"]
 atmosphere = []
 audio = []
 background = []
 blood = []
 fx = []
+glass = []
 hud = []
 lighting = []
 menu = []
 music = []
+nature = ["soldier_view"]
 post = []
 ragdoll = ["soldier_view"]
 scoreboard = []
@@ -26,7 +28,7 @@ terrain = []
 kickback-sim = { path = "../sim" }
 glam.workspace = true
 fastrand.workspace = true
-bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "audio", "wav", "tonemapping_luts", "zstd_rust"] }
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "audio", "wav", "vorbis", "tonemapping_luts", "zstd_rust"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Seeds fastrand from crypto.getRandomValues. Without it every web match gets the same seed.

@@ -2,6 +2,7 @@
 
 pub mod bots;
 pub mod combat;
+pub mod drops;
 pub mod grenades;
 pub mod map;
 pub mod movement;
@@ -73,13 +74,20 @@ pub struct WeaponState {
     pub reload_left: f32,
     /// Seconds until the next shot.
     pub cooldown: f32,
+    /// 0 cold, 1 overheated. Only guns with `heat_per_shot` get hot.
+    pub heat: f32,
+    /// Set at heat 1, cleared once cooled to `weapons::COOLED`. No shots while set.
+    pub overheated: bool,
 }
 
 impl WeaponState {
     pub fn new(kind: WeaponKind) -> Self {
-        WeaponState { kind, ammo: kind.stats().mag, reload_left: 0.0, cooldown: 0.0 }
+        WeaponState { kind, ammo: kind.stats().mag, reload_left: 0.0, cooldown: 0.0, heat: 0.0, overheated: false }
     }
 }
+
+/// Enough that a fight takes several hits, so there is time to move to cover.
+pub const MAX_HEALTH: f32 = 150.0;
 
 /// Soldier body sizes. `pos` is the point between the feet.
 pub const STAND_HEIGHT: f32 = 46.0;
@@ -177,6 +185,8 @@ pub struct Soldier {
     pub flashed: f32,
     /// Seconds of bleeding left.
     pub bleed: f32,
+    /// 0..1, how far a teammate got reviving this dead soldier.
+    pub revive: f32,
     pub money: u32,
     pub loadout: shop::Loadout,
     pub kills: u32,
@@ -200,10 +210,16 @@ impl Soldier {
         }
     }
     pub fn head_center(&self) -> Vec2 {
+        if self.prone {
+            return self.pos + Vec2::new(self.facing * 13.0, 8.0);
+        }
         self.pos + Vec2::new(0.0, self.height() - HEAD_RADIUS)
     }
     /// Where the gun is held, the shoulder.
     pub fn shoulder(&self) -> Vec2 {
+        if self.prone {
+            return self.pos + Vec2::new(self.facing * 6.0, 8.0);
+        }
         self.pos + Vec2::new(0.0, self.height() - 16.0)
     }
     pub fn aim_dir(&self) -> Vec2 {
@@ -298,6 +314,7 @@ pub enum Event {
     Explosion { owner: PlayerId, pos: Vec2 },
     Flashbang { pos: Vec2 },
     SmokePopped { pos: Vec2 },
+    GunPickedUp { id: PlayerId },
     BombTaken { by: PlayerId },
     BombDropped { pos: Vec2 },
     BombPlanted { by: PlayerId, pos: Vec2 },
@@ -327,6 +344,7 @@ pub struct World {
     pub bullets: Vec<Bullet>,
     pub grenades: Vec<Grenade>,
     pub smokes: Vec<Smoke>,
+    pub drops: Vec<drops::DroppedGun>,
     pub bomb: Bomb,
     pub events: Vec<Event>,
     pub bounds: Bounds,
@@ -364,6 +382,7 @@ impl World {
             bullets: Vec::new(),
             grenades: Vec::new(),
             smokes: Vec::new(),
+            drops: Vec::new(),
             bomb: Bomb { pos: bomb_pos, state: BombState::Loose, progress: 0.0 },
             events: Vec::new(),
             bounds,
@@ -429,6 +448,7 @@ impl World {
             grenade_charge: 0.0,
             flashed: 0.0,
             bleed: 0.0,
+            revive: 0.0,
             money: rules::START_MONEY,
             loadout,
             kills: 0,
@@ -464,6 +484,8 @@ impl World {
         movement::step(self);
         combat::step(self);
         grenades::step(self);
+        rules::crush(self);
+        drops::step(self);
         for s in &mut self.soldiers {
             s.prev_input = s.input;
         }

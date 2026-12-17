@@ -12,6 +12,9 @@ mod camera;
 mod fx;
 #[cfg(feature = "atmosphere")]
 mod atmosphere;
+mod graphics;
+#[cfg(feature = "glass")]
+mod glass;
 #[cfg(feature = "hud")]
 mod hud;
 #[cfg(feature = "lighting")]
@@ -20,6 +23,8 @@ mod input;
 mod install;
 #[cfg(feature = "music")]
 mod music;
+#[cfg(feature = "nature")]
+mod nature;
 mod net_client;
 #[cfg(feature = "menu")]
 mod menu;
@@ -32,6 +37,11 @@ mod scoreboard;
 #[cfg(feature = "shop_ui")]
 mod shop_ui;
 mod shot;
+mod sight;
+#[cfg(feature = "soldier_view")]
+mod anim;
+#[cfg(feature = "soldier_view")]
+mod clips;
 #[cfg(feature = "soldier_view")]
 mod soldier_view;
 #[cfg(feature = "terrain")]
@@ -40,7 +50,7 @@ mod terrain;
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use kickback_sim::{Event, PlayerId, TICK_HZ, World};
+use kickback_sim::{BombState, Event, PlayerId, TICK_HZ, World, rules::BOMB_SECONDS};
 
 /// The game state. Offline for now: the client runs the sim itself.
 #[derive(Resource)]
@@ -53,6 +63,117 @@ pub struct LocalPlayer(pub PlayerId);
 /// Soldier feet positions before the last tick, for smooth drawing between ticks.
 #[derive(Resource, Default)]
 pub struct PrevPositions(pub HashMap<PlayerId, Vec2>);
+
+/// The beep of the planted bomb. The beeps speed up as the fuse runs down.
+/// The sound, the blink and the site lights all follow it.
+#[derive(Resource, Default)]
+pub struct BombBeat {
+    pub planted: bool,
+    /// 0..1 from the last beep to the next.
+    pub phase: f32,
+    /// A beep starts this tick.
+    pub beeped: bool,
+}
+
+impl BombBeat {
+    /// 1 at the beep, fading to 0. `None` when no bomb is planted.
+    pub fn pulse(&self) -> Option<f32> {
+        self.planted.then(|| (1.0 - self.phase / 0.35).max(0.0))
+    }
+}
+
+/// A settings file in the user's config folder. `None` in the browser.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn config_file(name: &str) -> Option<std::path::PathBuf> {
+    use std::{env::var_os, path::PathBuf};
+    let base = var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| var_os("APPDATA").map(PathBuf::from)).or_else(|| {
+        let home = PathBuf::from(var_os("HOME")?);
+        Some(if cfg!(target_os = "macos") { home.join("Library/Application Support") } else { home.join(".config") })
+    })?;
+    Some(base.join("kickback").join(name))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn config_file(_: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+pub fn bomb_beat(time: Res<Time>, sim: Res<Sim>, mut beat: ResMut<BombBeat>) {
+    let BombState::Planted { fuse } = sim.0.bomb.state else {
+        *beat = BombBeat::default();
+        return;
+    };
+    let phase = beat.phase + time.delta_secs() / (0.12 + 0.9 * fuse / BOMB_SECONDS);
+    beat.beeped = !beat.planted || phase >= 1.0;
+    beat.phase = if beat.planted { phase.fract() } else { 0.0 };
+    beat.planted = true;
+}
+
+/// How close over the head a bullet must pass to be heard whizzing by.
+const NEAR_MISS: f32 = 110.0;
+
+/// A bullet that passed close to my head. `closeness` is 1 at the head and 0 at `NEAR_MISS`.
+#[derive(Message, Clone, Copy)]
+pub struct NearMiss {
+    pub pos: Vec2,
+    pub closeness: f32,
+}
+
+/// Follows each bullet from tick to tick, so a fast one cannot skip past the head between two ticks.
+fn near_misses(
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    mut last: Local<HashMap<u32, Option<Vec2>>>,
+    mut shake: ResMut<camera::Shake>,
+    mut out: MessageWriter<NearMiss>,
+) {
+    let Some(ear) = sim.0.soldier(me.0).filter(|s| s.alive).map(|s| s.head_center()) else {
+        last.clear();
+        return;
+    };
+    let mut next = HashMap::new();
+    for b in &sim.0.bullets {
+        let tracked = match last.get(&b.id) {
+            // Snapshots carry no owner. My own shots start at my muzzle, so a bullet first seen
+            // close by is mine and stays silent.
+            None => (b.pos.distance(ear) > 300.0).then_some(b.pos),
+            Some(None) => None,
+            Some(Some(from)) => {
+                let path = b.pos - *from;
+                let t = ((ear - *from).dot(path) / path.length_squared().max(1.0)).clamp(0.0, 1.0);
+                let closest = *from + path * t;
+                let d = closest.distance(ear);
+                if d < NEAR_MISS {
+                    let closeness = 1.0 - d / NEAR_MISS;
+                    shake.trauma += 0.07 * closeness;
+                    out.write(NearMiss { pos: closest, closeness });
+                    None
+                } else {
+                    Some(b.pos)
+                }
+            }
+        };
+        next.insert(b.id, tracked);
+    }
+    *last = next;
+}
+
+/// Debris only the client knows about: window glass and leaves. Fx draws it, audio plays it.
+#[derive(Message, Clone, Copy)]
+pub struct Scatter {
+    pub kind: ScatterKind,
+    pub min: Vec2,
+    pub max: Vec2,
+    /// Speed the pieces fly off with.
+    pub push: Vec2,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ScatterKind {
+    Glass,
+    /// Leaves of this linear colour.
+    Leaves(Vec3),
+}
 
 /// One sim event, sent after each tick. Read it with `MessageReader<SimEvent>`.
 #[derive(Message, Clone, Debug)]
@@ -82,6 +203,10 @@ pub enum TickSet {
 
 fn main() {
     install::register();
+    // The Linux install script runs this once to add the launcher entry without starting the game.
+    if std::env::args().any(|a| a == "--register") {
+        return;
+    }
     let mut app = App::new();
     let seed = shot::add_default_plugins(&mut app);
     let mut world = World::new(seed);
@@ -90,11 +215,17 @@ fn main() {
         .insert_resource(LocalPlayer(me))
         .insert_resource(Time::<Fixed>::from_hz(TICK_HZ as f64))
         .init_resource::<PrevPositions>()
+        .init_resource::<BombBeat>()
+        .insert_resource(graphics::Graphics::load())
+        .add_systems(FixedUpdate, bomb_beat.after(TickSet::Step))
+        .add_systems(FixedUpdate, near_misses.after(TickSet::Step))
         .add_message::<SimEvent>()
+        .add_message::<NearMiss>()
+        .add_message::<Scatter>()
         .configure_sets(FixedUpdate, (TickSet::Input, TickSet::Step).chain())
         .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>)))
         .add_plugins(net_client::NetClientPlugin)
-        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin));
+        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin));
     #[cfg(feature = "audio")]
     app.add_plugins(audio::AudioPlugin);
     #[cfg(feature = "background")]
@@ -103,8 +234,12 @@ fn main() {
     app.add_plugins(blood::BloodPlugin);
     #[cfg(feature = "fx")]
     app.add_plugins(fx::FxPlugin);
+    #[cfg(feature = "glass")]
+    app.add_plugins(glass::GlassPlugin);
     #[cfg(feature = "hud")]
     app.add_plugins(hud::HudPlugin);
+    #[cfg(feature = "nature")]
+    app.add_plugins(nature::NaturePlugin);
     #[cfg(feature = "music")]
     app.add_plugins(music::MusicPlugin);
     #[cfg(feature = "ragdoll")]

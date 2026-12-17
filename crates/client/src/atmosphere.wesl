@@ -1,7 +1,7 @@
 import bevy_sprite_render::mesh2d::{vertex_output::VertexOutput, view_bindings::{view, globals}};
 
 struct Atmos {
-    // kind (0 air, 1 particles, 2 foreground), seed, foreground blur
+    // kind (0 air, 1 particles), seed
     params: vec4<f32>,
 }
 
@@ -14,7 +14,7 @@ const SUN_Y: f32 = 455.0;
 
 const WIND: vec2<f32> = vec2(-34.0, -20.0);
 const ASH: vec3<f32> = vec3(0.27, 0.21, 0.18);
-const EMBER: vec3<f32> = vec3(6.0, 1.9, 0.4);
+const PAPER: vec3<f32> = vec3(0.36, 0.33, 0.28);
 
 fn hash(p: vec2<f32>) -> f32 {
     var q = fract(p * vec2(0.1031, 0.1030));
@@ -68,22 +68,26 @@ fn ash(rel: vec2<f32>, cam: vec2<f32>, cell: f32, p: f32, size: f32, density: f3
     return smoothstep(s, s * 0.2, length(r));
 }
 
-// Embers rise and fade in and out. Returns their glow at this pixel.
-fn embers(rel: vec2<f32>, cam: vec2<f32>, cell: f32, p: f32, size: f32, density: f32, seed: f32) -> f32 {
+// Scraps of paper tumbling on the wind, flipping as they turn. Returns their coverage at this pixel.
+fn paper(rel: vec2<f32>, cam: vec2<f32>, cell: f32, p: f32, size: f32, density: f32, seed: f32) -> f32 {
     let t = globals.time;
-    let f = (rel + cam * p - vec2(WIND.x * 1.3, 38.0) * p * t) / cell;
+    let f = (rel + cam * p - vec2(WIND.x * 1.6, -6.0) * p * t) / cell;
     let id = floor(f) + seed;
     let h = hash(id);
     if h > density {
         return 0.0;
     }
     let h2 = hash(id + 5.7);
-    let center = vec2(0.3 + 0.4 * h2, 0.3 + 0.4 * hash(id + 2.9)) + 0.15 * vec2(sin(t * 1.7 + h * 50.0), cos(t * 1.1 + h2 * 50.0));
-    let d = length((fract(f) - center) * cell);
-    let life = sin(fract(t * (0.12 + 0.1 * h2) + h * 13.0) * 3.14159);
-    let flicker = 0.6 + 0.4 * noise(vec2(t * 9.0, h * 100.0));
-    let s = size * (0.7 + 0.6 * h2);
-    return (smoothstep(s, 0.0, d) + 0.25 * exp(-d / (s * 2.5))) * life * flicker;
+    // Flutter: it rides up and sinks back as the wind catches it.
+    let center = vec2(0.3 + 0.4 * h2, 0.3 + 0.4 * hash(id + 2.9)) + vec2(0.1 * sin(t * 0.7 + h * 50.0), 0.18 * sin(t * (1.1 + h2) + h2 * 50.0));
+    let d = (fract(f) - center) * cell;
+    let spin = t * (0.8 + 1.6 * h2) + h * 30.0;
+    let r = vec2(d.x * cos(spin) + d.y * sin(spin), d.y * cos(spin) - d.x * sin(spin));
+    // Seen edge-on now and then as the sheet flips.
+    let flip = max(abs(cos(t * (1.5 + 2.0 * h) + h2 * 20.0)), 0.12);
+    let half = size * vec2(1.0 * flip, 0.72) * (0.7 + 0.6 * h2);
+    let q = abs(r) - half;
+    return smoothstep(0.8, 0.0, max(q.x, q.y));
 }
 
 fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
@@ -108,12 +112,12 @@ fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     let toward_sun = exp(-abs(rel.x - sun.x) / 900.0);
     let mist = vec3(0.13, 0.08, 0.055) + vec3(0.22, 0.1, 0.04) * toward_sun;
 
-    // Far ash and embers, behind the soldiers.
+    // Far ash and paper, behind the soldiers.
     let a = ash(rel, cam, 85.0, 0.75, 1.5, 0.45, seed) * 0.45;
-    let e = embers(rel, cam, 240.0, 0.8, 1.3, 0.1, seed + 50.0);
+    let pp = paper(rel, cam, 320.0, 0.8, 2.4, 0.06, seed + 50.0) * 0.6;
 
-    let alpha = clamp(mist_a + a * (1.0 - mist_a), 0.0, 1.0);
-    let c = mist * mist_a + ASH * 0.6 * a + EMBER * 0.6 * e;
+    let alpha = clamp(mist_a + a * (1.0 - mist_a) + pp, 0.0, 1.0);
+    let c = mist * mist_a + ASH * 0.6 * a + PAPER * 0.6 * pp;
     return vec4(c, alpha);
 }
 
@@ -122,36 +126,14 @@ fn particles(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     let near = ash(rel, cam, 120.0, 1.0, 3.0, 0.5, 11.0) * 0.8;
     let blur = ash(rel, cam, 230.0, 1.3, 6.5, 0.3, 23.0) * 0.4;
     let a = clamp(near + blur, 0.0, 1.0);
-    let e = embers(rel, cam, 170.0, 1.05, 2.2, 0.13, 37.0);
-    return vec4(ASH * a + EMBER * e, a);
-}
-
-fn foreground(in: VertexOutput) -> vec4<f32> {
-    let blur = material.params.z;
-    let size = in.color.y;
-    var d: f32;
-    var lit: f32;
-    if in.color.x < 0.5 {
-        d = size - abs(in.uv.x);
-        lit = in.color.z;
-    } else {
-        let l = length(in.uv);
-        d = (1.0 - l) * size;
-        lit = clamp(dot(in.uv / max(l, 0.001), vec2(0.5, 0.866)), 0.0, 1.0);
-    }
-    let a = smoothstep(-blur, blur, d) * 0.97;
-    let rim = lit * (1.0 - smoothstep(-blur * 0.3, blur, d)) * smoothstep(4.0, 14.0, size);
-    let c = vec3(0.0016, 0.0012, 0.0011) + vec3(0.4, 0.15, 0.05) * 0.12 * rim;
-    return vec4(c * a, a);
+    let pp = paper(rel, cam, 260.0, 1.05, 4.0, 0.05, 37.0);
+    return vec4(ASH * a * (1.0 - pp) + PAPER * pp, clamp(a + pp, 0.0, 1.0));
 }
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let cam = view.world_position.xy;
     let kind = material.params.x;
-    if kind > 1.5 {
-        return foreground(in);
-    }
     if kind > 0.5 {
         return particles(in, cam);
     }

@@ -178,10 +178,10 @@ mod tests {
     fn a_bought_weapon_is_in_hand_at_once_and_only_in_buy_time() {
         let (mut world, id) = player(3000);
         world.soldier_mut(id).unwrap().alive = true;
-        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Rifle), Ok(()));
+        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Ak), Ok(()));
         let s = world.soldier(id).unwrap();
-        assert_eq!((s.held().kind, s.money), (WeaponKind::Rifle, 300));
-        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Rifle), Err(BuyError::AlreadyOwned));
+        assert_eq!((s.held().kind, s.money), (WeaponKind::Ak, 300));
+        assert_eq!(buy_weapon(&mut world, id, WeaponKind::Ak), Err(BuyError::AlreadyOwned));
         assert_eq!(buy_weapon(&mut world, id, WeaponKind::Smg), Err(BuyError::NotEnoughMoney));
         world.buy_left = 0.0;
         assert_eq!(buy_grenade(&mut world, id, GrenadeKind::Smoke), Err(BuyError::NotBuyTime));

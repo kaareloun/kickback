@@ -9,10 +9,13 @@ pub enum WeaponKind {
     Dmr,
     GrenadeLauncher,
     Rocket,
-    Mortar,
+    Minigun,
     Revolver,
     MachinePistol,
     SawnOff,
+    Ak,
+    Aug,
+    Vector,
 }
 
 /// Explosive round: it flies as a `Grenade` and blows up on impact.
@@ -45,7 +48,7 @@ pub struct WeaponStats {
 
 impl WeaponKind {
     /// In enum order, so `kind as usize` indexes it.
-    pub const EVERY: [WeaponKind; 13] = [
+    pub const EVERY: [WeaponKind; 16] = [
         WeaponKind::Rifle,
         WeaponKind::Smg,
         WeaponKind::Shotgun,
@@ -55,21 +58,27 @@ impl WeaponKind {
         WeaponKind::Dmr,
         WeaponKind::GrenadeLauncher,
         WeaponKind::Rocket,
-        WeaponKind::Mortar,
+        WeaponKind::Minigun,
         WeaponKind::Revolver,
         WeaponKind::MachinePistol,
         WeaponKind::SawnOff,
+        WeaponKind::Ak,
+        WeaponKind::Aug,
+        WeaponKind::Vector,
     ];
-    pub const PRIMARIES: [WeaponKind; 9] = [
-        WeaponKind::Rifle,
+    pub const PRIMARIES: [WeaponKind; 12] = [
         WeaponKind::Smg,
+        WeaponKind::Vector,
         WeaponKind::Shotgun,
+        WeaponKind::Ak,
+        WeaponKind::Rifle,
+        WeaponKind::Aug,
+        WeaponKind::Dmr,
         WeaponKind::Sniper,
         WeaponKind::Lmg,
-        WeaponKind::Dmr,
+        WeaponKind::Minigun,
         WeaponKind::GrenadeLauncher,
         WeaponKind::Rocket,
-        WeaponKind::Mortar,
     ];
     pub const SECONDARIES: [WeaponKind; 4] = [WeaponKind::Pistol, WeaponKind::Revolver, WeaponKind::MachinePistol, WeaponKind::SawnOff];
 
@@ -85,10 +94,13 @@ impl WeaponKind {
             WeaponKind::Revolver => 700,
             WeaponKind::Shotgun => 1100,
             WeaponKind::Smg => 1250,
-            WeaponKind::Rifle => 2700,
+            WeaponKind::Vector => 1450,
+            WeaponKind::Ak => 2700,
+            WeaponKind::Rifle => 2900,
+            WeaponKind::Aug => 3300,
             WeaponKind::GrenadeLauncher => 3000,
             WeaponKind::Dmr => 3300,
-            WeaponKind::Mortar => 4000,
+            WeaponKind::Minigun => 5800,
             WeaponKind::Rocket => 4500,
             WeaponKind::Sniper => 4750,
             WeaponKind::Lmg => 5200,
@@ -98,7 +110,7 @@ impl WeaponKind {
     pub fn stats(self) -> WeaponStats {
         match self {
             WeaponKind::Rifle => WeaponStats {
-                name: "Rifle",
+                name: "M4",
                 damage: 18.0,
                 pellets: 1,
                 fire_interval: 0.1,
@@ -223,19 +235,19 @@ impl WeaponKind {
                 barrel: 34.0,
                 blast: Some(Blast { radius: 160.0, damage: 170.0, gravity: 0.08 }),
             },
-            WeaponKind::Mortar => WeaponStats {
-                name: "Mortar",
-                damage: 0.0,
+            WeaponKind::Minigun => WeaponStats {
+                name: "Minigun",
+                damage: 12.0,
                 pellets: 1,
-                fire_interval: 1.5,
-                automatic: false,
-                mag: 1,
-                reload: 2.8,
-                bullet_speed: 0.0,
-                spread: 0.03,
-                kick: 0.035,
-                barrel: 20.0,
-                blast: Some(Blast { radius: 200.0, damage: 150.0, gravity: 1.0 }),
+                fire_interval: 0.03,
+                automatic: true,
+                mag: 200,
+                reload: 5.5,
+                bullet_speed: 2400.0,
+                spread: 0.04,
+                kick: 0.005,
+                barrel: 34.0,
+                blast: None,
             },
             WeaponKind::Revolver => WeaponStats {
                 name: "Revolver",
@@ -279,6 +291,61 @@ impl WeaponKind {
                 barrel: 14.0,
                 blast: None,
             },
+            WeaponKind::Ak => WeaponStats {
+                name: "AK",
+                damage: 27.0,
+                pellets: 1,
+                fire_interval: 0.125,
+                automatic: true,
+                mag: 30,
+                reload: 2.5,
+                bullet_speed: 2500.0,
+                spread: 0.014,
+                kick: 0.026,
+                barrel: 30.0,
+                blast: None,
+            },
+            WeaponKind::Aug => WeaponStats {
+                name: "AUG",
+                damage: 20.0,
+                pellets: 1,
+                fire_interval: 0.09,
+                automatic: true,
+                mag: 30,
+                reload: 3.0,
+                bullet_speed: 2800.0,
+                spread: 0.008,
+                kick: 0.012,
+                barrel: 28.0,
+                blast: None,
+            },
+            WeaponKind::Vector => WeaponStats {
+                name: "Vector",
+                damage: 11.0,
+                pellets: 1,
+                fire_interval: 0.045,
+                automatic: true,
+                mag: 25,
+                reload: 1.9,
+                bullet_speed: 2000.0,
+                spread: 0.028,
+                kick: 0.009,
+                barrel: 20.0,
+                blast: None,
+            },
+        }
+    }
+
+    /// Heat one shot adds. The gun locks up at 1 and cools at `COOL_RATE` per second.
+    pub fn heat_per_shot(self) -> f32 {
+        match self {
+            WeaponKind::Minigun => 0.011,
+            _ => 0.0,
         }
     }
 }
+
+/// Heat lost per second.
+pub const COOL_RATE: f32 = 0.32;
+/// An overheated gun fires again once it is down to this.
+pub const COOLED: f32 = 0.35;

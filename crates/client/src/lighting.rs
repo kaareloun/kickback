@@ -11,7 +11,7 @@ use bevy::{
 };
 use kickback_sim::{Event, WeaponKind};
 
-use crate::{PrevPositions, Sim, SimEvent, camera::MainCamera, lerp_pos, z};
+use crate::{BombBeat, PrevPositions, Sim, SimEvent, camera::MainCamera, graphics::Graphics, lerp_pos, z};
 
 const MAX_LIGHTS: usize = 64;
 /// Ground heights around the camera that the shader gets, so light does not shine deep into the earth.
@@ -123,10 +123,10 @@ fn collect_flashes(
         match *event {
             Event::Shot { muzzle, dir, weapon, .. } => {
                 let (radius, power) = match weapon {
-                    WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver => (220.0, 5.0),
-                    WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr => (260.0, 6.0),
+                    WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (220.0, 5.0),
+                    WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (260.0, 6.0),
                     WeaponKind::Shotgun | WeaponKind::SawnOff => (300.0, 7.0),
-                    WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket | WeaponKind::Mortar => (340.0, 8.0),
+                    WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => (340.0, 8.0),
                 };
                 let power = power * fastrand::f32().mul_add(0.3, 0.85);
                 let color = LinearRgba::rgb(1.0, 0.58, 0.24) * power;
@@ -142,8 +142,11 @@ fn collect_flashes(
     flashes.0.extend(written.read().map(|f| (*f, 0.0)));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_lights(
     sim: Res<Sim>,
+    beat: Res<BombBeat>,
+    graphics: Res<Graphics>,
     prev: Res<PrevPositions>,
     fixed: Res<Time<Fixed>>,
     flashes: Res<Flashes>,
@@ -162,6 +165,14 @@ fn draw_lights(
         let flicker = fastrand::f32().mul_add(0.4, 0.8);
         lights.push((pos, 150.0, LinearRgba::rgb(1.0, 0.48, 0.16) * 2.5 * flicker));
     }
+    let site = kickback_sim::rules::site(&sim.0);
+    if (site.x - center.x).abs() < 1600.0 {
+        let color = match beat.pulse() {
+            Some(p) => LinearRgba::rgb(1.0, 0.1, 0.05) * (0.8 + 3.0 * p),
+            None => LinearRgba::rgb(1.0, 0.6, 0.15) * 0.9,
+        };
+        lights.push((site + Vec2::Y * 30.0, 260.0, color));
+    }
     let b = sim.0.bounds;
     for edge in [b.left, b.right] {
         if (edge - center.x).abs() < 1400.0 {
@@ -172,7 +183,7 @@ fn draw_lights(
         let fade = if f.life > 0.0 { 1.0 - age / f.life } else { 1.0 };
         lights.push((f.pos, f.radius, f.color * fade));
     }
-    lights.truncate(MAX_LIGHTS);
+    lights.truncate(graphics.max_lights().min(MAX_LIGHTS));
 
     let shown = if lights.is_empty() { Visibility::Hidden } else { Visibility::Inherited };
     visibility.set_if_neq(shown);

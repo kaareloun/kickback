@@ -24,6 +24,7 @@ const STATUS_EVERY: Duration = Duration::from_secs(30);
 const LANDING: &[(&str, &str, &[u8])] = &[
     ("/", "text/html; charset=utf-8", include_bytes!("landing/index.html")),
     ("/style.css", "text/css", include_bytes!("landing/style.css")),
+    ("/install.sh", "text/plain; charset=utf-8", include_bytes!("landing/install.sh")),
     ("/favicon.svg", "image/svg+xml", include_bytes!("landing/favicon.svg")),
     ("/og.jpg", "image/jpeg", include_bytes!("landing/og.jpg")),
     ("/reel.mp4", "video/mp4", include_bytes!("landing/reel.mp4")),
@@ -167,9 +168,22 @@ async fn serve_page(stream: &mut TcpStream) {
     let request = String::from_utf8_lossy(&buf[..n]).to_string();
     let path = request.split_whitespace().nth(1).unwrap_or("/");
     let path = path.split('?').next().unwrap_or("/");
-    let (mut status, kind, mut body) = match LANDING.iter().find(|(p, ..)| *p == path) {
-        Some(&(_, kind, body)) => ("200 OK", kind, body),
-        None => ("404 Not Found", "text/plain", &b"not found"[..]),
+    if path == "/play" {
+        let head = "HTTP/1.1 301 Moved Permanently\r\nLocation: /play/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes()).await;
+        return;
+    }
+    let web = path.strip_prefix("/play/").and_then(|name| web_file(name, &request));
+    let mut encoding = "";
+    let (mut status, kind, mut body) = match (&web, LANDING.iter().find(|(p, ..)| *p == path)) {
+        (Some((kind, gzip, bytes)), _) => {
+            if *gzip {
+                encoding = "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n";
+            }
+            ("200 OK", *kind, &bytes[..])
+        }
+        (None, Some(&(_, kind, body))) => ("200 OK", kind, body),
+        (None, None) => ("404 Not Found", "text/plain", &b"not found"[..]),
     };
     // Safari plays a video only when the server answers byte range requests.
     let mut range = String::new();
@@ -179,12 +193,30 @@ async fn serve_page(stream: &mut TcpStream) {
         body = &body[start..=end];
     }
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{range}Accept-Ranges: bytes\r\nCache-Control: max-age=300\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{encoding}{range}Accept-Ranges: bytes\r\nCache-Control: max-age=300\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(body).await;
     let _ = stream.shutdown().await;
+}
+
+/// The browser build, read from `KICKBACK_WEB` (default `dist`). Only these files, so a path cannot leave the folder.
+/// A `.gz` next to a file is sent instead when the browser takes gzip: the game is 35 MB raw.
+fn web_file(name: &str, request: &str) -> Option<(&'static str, bool, Vec<u8>)> {
+    let name = if name.is_empty() { "index.html" } else { name };
+    let kind = match name {
+        "index.html" => "text/html; charset=utf-8",
+        "kickback.js" => "text/javascript",
+        "kickback_bg.wasm" => "application/wasm",
+        _ => return None,
+    };
+    let dir = std::path::PathBuf::from(std::env::var("KICKBACK_WEB").unwrap_or_else(|_| "dist".into()));
+    let gzip = request.lines().any(|l| l.to_ascii_lowercase().starts_with("accept-encoding:") && l.contains("gzip"));
+    if gzip && let Ok(bytes) = std::fs::read(dir.join(format!("{name}.gz"))) {
+        return Some((kind, true, bytes));
+    }
+    std::fs::read(dir.join(name)).ok().map(|bytes| (kind, false, bytes))
 }
 
 /// The first range of a `Range: bytes=a-b` header, clamped to the body. Open ends are allowed.

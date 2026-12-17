@@ -320,12 +320,12 @@ mod transport {
         Some((params.get("connect")?, params.get("name").unwrap_or_default()))
     }
 
-    /// The game server runs next to the web page, on port 7777.
+    /// The server that serves the page also runs the game, on the same host and port.
     #[cfg(feature = "menu")]
     pub fn server_url() -> String {
         let location = web_sys::window().expect("browser window").location();
         let scheme = if location.protocol().is_ok_and(|p| p == "https:") { "wss" } else { "ws" };
-        format!("{scheme}://{}:7777", location.hostname().unwrap_or_default())
+        format!("{scheme}://{}/ws", location.host().unwrap_or_default())
     }
 
     pub fn open(url: &str, join: Vec<u8>) -> Conn {

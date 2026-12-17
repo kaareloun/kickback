@@ -26,6 +26,13 @@ pub struct Brain {
     progress_x: f32,
     stuck_for: f32,
     jet_for: f32,
+    /// Seconds left walking away from a spot the bot could not get past.
+    detour_for: f32,
+    detour_dir: i8,
+    /// Seconds left of spraying over cover at a hidden enemy.
+    cover_for: f32,
+    cover_wait: f32,
+    cover_dir: Vec2,
 }
 
 /// Where a bot heads when it sees no enemy, and whether it holds E there.
@@ -46,7 +53,7 @@ fn objective(world: &World, me: &Soldier) -> Objective {
         (true, BombState::Planted { .. }) => Objective { goal: bomb.pos, use_key: false },
         (true, _) => Objective { goal: site, use_key: false },
         // Defenders wait a little in front of the site, on the attackers' side.
-        (false, _) => Objective { goal: site + Vec2::new(toward_middle(world, site) * 250.0, 0.0), use_key: false },
+        (false, _) => Objective { goal: rules::resting_point(&world.map, site + Vec2::new(toward_middle(world, site) * 250.0, 0.0)), use_key: false },
     }
 }
 
@@ -124,12 +131,18 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
     let me = &soldiers[i];
     let mut input = Input { aim: me.shoulder() + Vec2::new(me.facing * 200.0, 0.0), ..Default::default() };
     match b.target.and_then(|t| soldiers.iter().find(|s| s.id == t && s.alive)) {
-        Some(t) => fight(me, t, rng, b, &mut input),
+        Some(t) => {
+            b.cover_for = 0.0;
+            fight(me, t, rng, b, &mut input);
+        }
         None => {
             b.target = None;
             b.crouch = false;
             b.burst = 0.0;
-            roam(me, b, objective.goal, &mut input);
+            roam(me, map, b, objective.goal, &mut input);
+            if !objective.use_key {
+                cover_fire(soldiers, map, rng, i, b, &mut input);
+            }
         }
     }
     // Planting and defusing win rounds, so they beat fighting. Both need the soldier to stand still.
@@ -163,10 +176,15 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
         } else {
             b.stuck_for += DT;
         }
-        if b.stuck_for > 1.0 {
-            b.stuck_for = 0.0;
+        if b.stuck_for > 1.0 && b.jet_for <= 0.0 && me.jet_fuel > 0.9 {
             b.jet_for = 0.6;
             input.jump = true;
+        }
+        // Jumping in place never ends on its own. Back off, let the tank refill, then try again.
+        if b.stuck_for > 3.0 {
+            b.stuck_for = 0.0;
+            b.detour_dir = -input.move_x;
+            b.detour_for = 1.0 + rng.f32() * 1.5;
         }
     } else {
         b.progress_x = me.pos.x;
@@ -175,6 +193,15 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
     if b.jet_for > 0.0 {
         b.jet_for -= DT;
         input.jet = true;
+    }
+    if b.detour_for > 0.0 {
+        b.detour_for -= DT;
+        b.jet_for = 0.0;
+        b.progress_x = me.pos.x;
+        input.move_x = b.detour_dir;
+        input.jump = false;
+        input.jet = false;
+        input.use_key = false;
     }
 
     let w = me.held();
@@ -195,7 +222,9 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     let shoulder = me.shoulder();
     let mut point = if b.aim_head { t.head_center() } else { torso(t) };
     let dist = point.distance(shoulder).max(50.0);
-    point += t.vel * (dist / stats.bullet_speed);
+    // Lead a moving target and aim over the drop.
+    let time = crate::combat::flight_time(dist, stats.bullet_speed).unwrap_or(dist / stats.bullet_speed);
+    point += t.vel * time + Vec2::Y * 0.5 * crate::combat::BULLET_GRAVITY * time * time;
     let facing = if point.x < shoulder.x { -1.0 } else { 1.0 };
 
     b.seen_for += DT;
@@ -225,10 +254,10 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     input.crouch = b.crouch && me.grounded;
 
     let keep = match me.held().kind {
-        WeaponKind::Sniper | WeaponKind::Mortar => 900.0,
+        WeaponKind::Sniper => 900.0,
         WeaponKind::Dmr | WeaponKind::Rocket => 700.0,
-        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::GrenadeLauncher => 550.0,
-        WeaponKind::Smg | WeaponKind::Revolver => 350.0,
+        WeaponKind::Rifle | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Lmg | WeaponKind::Minigun | WeaponKind::GrenadeLauncher => 550.0,
+        WeaponKind::Smg | WeaponKind::Vector | WeaponKind::Revolver => 350.0,
         WeaponKind::Pistol | WeaponKind::MachinePistol => 300.0,
         WeaponKind::Shotgun | WeaponKind::SawnOff => 160.0,
     };
@@ -255,7 +284,75 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     }
 }
 
-fn roam(me: &Soldier, b: &mut Brain, objective: Vec2, input: &mut Input) {
+/// Bots with an automatic rifle now and then spray long bursts over cover at an enemy they cannot see.
+/// Most bullets pass over heads: the other side hears them whiz by and keeps down.
+fn cover_fire(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, i: usize, b: &mut Brain, input: &mut Input) {
+    let me = &soldiers[i];
+    let w = me.held();
+    let stats = w.kind.stats();
+    b.cover_wait -= DT;
+    if b.cover_for <= 0.0 {
+        let rifle = matches!(w.kind, WeaponKind::Rifle | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Lmg | WeaponKind::Minigun);
+        if b.cover_wait > 0.0 || !rifle || w.ammo * 3 < stats.mag || !me.grounded || rng.f32() > 0.02 {
+            return;
+        }
+        // A failed look costs a short wait, a burst a long one.
+        b.cover_wait = 1.0;
+        let Some(t) = soldiers
+            .iter()
+            .filter(|s| s.alive && s.team != me.team && (600.0..3200.0).contains(&s.pos.distance(me.pos)))
+            .min_by(|a, c| a.pos.distance(me.pos).total_cmp(&c.pos.distance(me.pos)))
+        else {
+            return;
+        };
+        let Some(dir) = lob(map, me.shoulder(), t.head_center() + Vec2::X * (rng.f32() - 0.5) * 200.0, stats.bullet_speed) else { return };
+        b.cover_dir = dir;
+        b.cover_for = 1.2 + rng.f32() * 1.8;
+        b.cover_wait = 6.0 + rng.f32() * 6.0;
+    }
+    b.cover_for -= DT;
+    input.move_x = 0;
+    input.jump = false;
+    input.jet = false;
+    let facing = b.cover_dir.x.signum();
+    let angle = b.cover_dir.to_angle() - me.recoil * facing * 0.6 + (rng.f32() - 0.5) * 0.01;
+    input.aim = me.shoulder() + Vec2::from_angle(angle) * 400.0;
+    input.fire = w.reload_left <= 0.0 && w.ammo > 0;
+}
+
+/// The lowest firing direction whose bullets clear the cover on the way and pass a little over `head`.
+fn lob(map: &Map, from: Vec2, head: Vec2, speed: f32) -> Option<Vec2> {
+    const STEP: f32 = 1.0 / 30.0;
+    let side = (head.x - from.x).signum();
+    let flat = (head.y - from.y).atan2((head.x - from.x).abs());
+    for k in 0..30 {
+        let up = flat + k as f32 * 0.012;
+        let dir = Vec2::new(side * up.cos(), up.sin());
+        let (mut p, mut v) = (from, dir * speed);
+        for _ in 0..120 {
+            let next = p + v * STEP;
+            v.y -= crate::combat::BULLET_GRAVITY * STEP;
+            v *= 1.0 - crate::combat::BULLET_DRAG * STEP;
+            if (next.x - head.x) * side >= -150.0 {
+                let over = next.y - head.y;
+                if over > 220.0 {
+                    return None;
+                }
+                if over > 30.0 {
+                    return Some(dir);
+                }
+                break;
+            }
+            if !map.line_of_sight(p, next) {
+                break;
+            }
+            p = next;
+        }
+    }
+    None
+}
+
+fn roam(me: &Soldier, map: &Map, b: &mut Brain, objective: Vec2, input: &mut Input) {
     let goal = b.last_known.unwrap_or(objective);
     let dx = goal.x - me.pos.x;
     if dx.abs() < 60.0 {
@@ -265,8 +362,24 @@ fn roam(me: &Soldier, b: &mut Brain, objective: Vec2, input: &mut Input) {
         input.move_x = dx.signum() as i8;
         input.aim = me.shoulder() + Vec2::new(dx.signum() * 200.0, 0.0);
     }
-    if goal.y > me.pos.y + 90.0 && dx.abs() < 250.0 && me.jet_fuel > 0.2 {
-        input.jet = true;
+    // Once in the air, keep climbing until level with the goal.
+    let climb = if me.grounded { 90.0 } else { 0.0 };
+    if goal.y > me.pos.y + climb && dx.abs() < 250.0 {
+        // Jetting into a ceiling only bounces. Walk to the nearest gap above first.
+        let head = me.pos + Vec2::Y * 40.0;
+        let up = Vec2::Y * (goal.y - me.pos.y);
+        if map.raycast(head, head + up).is_none() {
+            // A climb from the ground starts on a full tank, else the bot falls short and tries again forever.
+            input.jet = if me.grounded { me.jet_fuel > 0.9 } else { me.jet_fuel > 0.0 && me.vel.y > -50.0 };
+            input.jump = me.grounded && input.jet;
+        } else if let Some(side) = (1..=16)
+            .flat_map(|k| [1.0, -1.0].map(|side| (side, head + Vec2::X * side * k as f32 * 40.0)))
+            .find(|&(_, p)| map.raycast(head, p).is_none() && map.raycast(p, p + up).is_none())
+            .map(|(side, _)| side)
+        {
+            input.move_x = side as i8;
+            input.aim = me.shoulder() + Vec2::new(side * 200.0, 0.0);
+        }
     }
 }
 
@@ -329,5 +442,41 @@ mod tests {
             world.tick += 1;
         }
         assert!(world.soldier(bot).unwrap().pos.x > start + 200.0);
+    }
+
+    #[test]
+    fn rifle_bot_sprays_over_cover_at_a_hidden_enemy() {
+        let mut world = World::new(7);
+        let bot = world.add_player("bot", true);
+        let enemy = world.add_player("enemy", false);
+        world.soldier_mut(enemy).unwrap().team = world.soldier(bot).unwrap().team.other();
+        let s = world.soldier_mut(bot).unwrap();
+        s.weapon = crate::WeaponState::new(WeaponKind::Ak);
+        s.using_secondary = false;
+        let mut x = world.bounds.left + 200.0;
+        loop {
+            place(&mut world, bot, x);
+            place(&mut world, enemy, x + 1400.0);
+            let (b, e) = (world.soldier(bot).unwrap(), world.soldier(enemy).unwrap());
+            if !world.map.line_of_sight(b.shoulder(), e.head_center())
+                && !world.map.line_of_sight(b.shoulder(), torso(e))
+                && lob(&world.map, b.shoulder(), e.head_center(), WeaponKind::Ak.stats().bullet_speed).is_some()
+            {
+                break;
+            }
+            x += 50.0;
+            assert!(x < world.bounds.right - 1500.0, "no hidden enemy on this map");
+        }
+
+        let fired = (0..900).find_map(|_| {
+            think(&mut world);
+            world.tick += 1;
+            Some(world.soldier(bot).unwrap().input).filter(|i| i.fire)
+        });
+        let input = fired.expect("bot gave no cover fire within 15 s");
+        let b = world.soldier(bot).unwrap();
+        let e = world.soldier(enemy).unwrap();
+        let aim = input.aim - b.shoulder();
+        assert!(aim.x > 0.0 && aim.to_angle() > (e.head_center() - b.shoulder()).to_angle(), "fires above the direct line");
     }
 }

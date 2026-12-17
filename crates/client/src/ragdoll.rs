@@ -5,12 +5,12 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::sprite_render::AlphaMode2d;
 use fastrand::f32 as rand;
-use kickback_sim::{Event, HitZone, Map, Team, WeaponKind};
+use kickback_sim::{Event, HitZone, Map, PlayerId, Team, WeaponKind};
 
 use crate::soldier_view::{SoldierArt, SoldierPose, SoldierRig};
 use crate::{Sim, SimEvent, z};
 
-const MAX_RAGDOLLS: usize = 16;
+const MAX_RAGDOLLS: usize = 24;
 const MAX_DRIPS: usize = 700;
 const GRAVITY: f32 = 1300.0;
 const STEP: f32 = 1.0 / 120.0;
@@ -118,6 +118,7 @@ struct Pool {
 #[derive(Component)]
 struct Ragdoll {
     serial: u64,
+    victim: PlayerId,
     facing: f32,
     pts: Vec<Pt>,
     links: Vec<Link>,
@@ -195,13 +196,14 @@ fn spawn_ragdolls(
             commands.entity(live.swap_remove(i).0).despawn();
         }
         *serial += 1;
-        let kill = Kill { weapon, zone, vel, range, hits, team: soldier.team, gun: soldier.weapon.kind };
+        let kill = Kill { victim, weapon, zone, vel, range, hits, team: soldier.team, gun: soldier.weapon.kind };
         let root = build(&mut commands, &art, &gore, pose, &kill, *serial, &mut budget);
         live.push((root, *serial));
     }
 }
 
 struct Kill {
+    victim: PlayerId,
     weapon: Option<WeaponKind>,
     zone: Option<HitZone>,
     vel: Vec2,
@@ -215,10 +217,10 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     let f = pose.facing;
     let team = &art.teams[kill.team.index()];
     let gun_len = match kill.gun {
-        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr => 26.0,
-        WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver => 18.0,
+        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => 26.0,
+        WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => 18.0,
         WeaponKind::Shotgun | WeaponKind::SawnOff => 23.0,
-        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket | WeaponKind::Mortar => 32.0,
+        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => 32.0,
     };
     let mut pts = vec![
         Pt::new(pose.head, 6.0, 1.0),
@@ -306,10 +308,10 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     let pellets = kill.hits.len();
     let close = kill.range < 220.0 || pellets >= 5;
     let throw = match kill.weapon {
-        Some(WeaponKind::Sniper | WeaponKind::Rocket | WeaponKind::Mortar | WeaponKind::GrenadeLauncher) => 420.0,
+        Some(WeaponKind::Sniper | WeaponKind::Rocket | WeaponKind::GrenadeLauncher) => 420.0,
         Some(WeaponKind::Shotgun | WeaponKind::SawnOff) => 60.0 * pellets.min(8) as f32 * if close { 1.3 } else { 0.6 },
-        Some(WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr) => 130.0,
-        Some(WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver) => 95.0,
+        Some(WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun) => 130.0,
+        Some(WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector) => 95.0,
         None => 0.0,
     };
     let lift = if throw > 250.0 { 160.0 } else { 50.0 };
@@ -335,6 +337,7 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     let wound = last.map_or(HIPS, |h| (0..BODY_POINTS).min_by(|&a, &b| pts[a].p.distance(h.pos).total_cmp(&pts[b].p.distance(h.pos))).unwrap_or(HIPS));
     let mut rd = Ragdoll {
         serial,
+        victim: kill.victim,
         facing: f,
         pts,
         links,
@@ -518,6 +521,13 @@ fn step_ragdolls(
     for (root, mut rd) in &mut ragdolls {
         let rd = &mut *rd;
         rd.age += dt;
+        // The body stays while the soldier is dead, so teammates can find it to revive.
+        // It fades when they stand up again or the next round starts.
+        match sim.0.soldier(rd.victim) {
+            Some(s) if !s.alive => rd.age = rd.age.min(STAY),
+            Some(_) => rd.age = rd.age.max(STAY),
+            None => {}
+        }
         if rd.age > STAY + FADE {
             commands.entity(root).despawn();
             continue;

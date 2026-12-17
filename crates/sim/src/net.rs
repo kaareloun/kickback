@@ -8,6 +8,7 @@ pub const MAX_SOLDIERS: usize = 64;
 pub const MAX_BULLETS: usize = 512;
 pub const MAX_GRENADES: usize = 128;
 pub const MAX_SMOKES: usize = 32;
+use crate::drops::{DroppedGun, MAX_DROPS};
 pub const MAX_EVENTS: usize = 256;
 pub const MAX_HITS: usize = 256;
 pub const MAX_NAME_CHARS: usize = 16;
@@ -63,6 +64,7 @@ pub struct Snapshot {
     pub bullets: Vec<BulletState>,
     pub grenades: Vec<GrenadeState>,
     pub smokes: Vec<Smoke>,
+    pub drops: Vec<DroppedGun>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,8 +90,14 @@ pub struct SoldierState {
     pub weapon: WeaponKind,
     pub ammo: u16,
     pub reload_left: f32,
+    /// Primary gun heat, 0..1.
+    pub heat: f32,
+    pub overheated: bool,
     pub using_secondary: bool,
+    pub secondary: WeaponKind,
     pub secondary_ammo: u16,
+    /// Revive progress of a dead soldier, 0..1.
+    pub revive: f32,
     pub secondary_reload_left: f32,
     pub grenades: [u8; 3],
     pub holding: Option<GrenadeKind>,
@@ -172,7 +180,11 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 weapon: s.weapon.kind,
                 ammo: s.weapon.ammo,
                 reload_left: s.weapon.reload_left,
+                heat: s.weapon.heat,
+                overheated: s.weapon.overheated,
                 using_secondary: s.using_secondary,
+                secondary: s.secondary.kind,
+                revive: s.revive,
                 secondary_ammo: s.secondary.ammo,
                 secondary_reload_left: s.secondary.reload_left,
                 grenades: s.grenades,
@@ -185,6 +197,7 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
         bullets: world.bullets.iter().map(|b| BulletState { id: b.id, kind: b.kind, pos: b.pos, vel: b.vel }).collect(),
         grenades: world.grenades.iter().map(|g| GrenadeState { id: g.id, pos: g.pos, vel: g.vel, fuse: g.fuse, weapon: g.weapon, kind: g.kind }).collect(),
         smokes: world.smokes.iter().take(MAX_SMOKES).cloned().collect(),
+        drops: world.drops.clone(),
     }
 }
 
@@ -240,7 +253,11 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.weapon.kind = st.weapon;
         s.weapon.ammo = st.ammo;
         s.weapon.reload_left = st.reload_left;
+        s.weapon.heat = st.heat;
+        s.weapon.overheated = st.overheated;
         s.using_secondary = st.using_secondary;
+        s.secondary.kind = st.secondary;
+        s.revive = st.revive;
         s.secondary.ammo = st.secondary_ammo;
         s.secondary.reload_left = st.secondary_reload_left;
         s.grenades = st.grenades;
@@ -284,6 +301,7 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         })
         .collect();
     world.smokes = snap.smokes.clone();
+    world.drops = snap.drops.clone();
 }
 
 pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
@@ -490,6 +508,8 @@ const ROLLING: u8 = 1 << 2;
 const FLIPPING: u8 = 1 << 3;
 const RELOADING: u8 = 1 << 4;
 const SECONDARY_RELOADING: u8 = 1 << 5;
+const HOT: u8 = 1 << 6;
+const OVERHEATED: u8 = 1 << 7;
 /// Each grenade count takes two bits.
 const _: () = assert!(GRENADE_LIMIT < 4);
 /// Flash time goes in fiftieths of a second, so one byte holds five seconds.
@@ -554,7 +574,9 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
             | if roll > 0 { ROLLING } else { 0 }
             | if flip > 0 { FLIPPING } else { 0 }
             | if reload > 0 { RELOADING } else { 0 }
-            | if secondary_reload > 0 { SECONDARY_RELOADING } else { 0 };
+            | if secondary_reload > 0 { SECONDARY_RELOADING } else { 0 }
+            | if s.heat > 0.0 { HOT } else { 0 }
+            | if s.overheated { OVERHEATED } else { 0 };
         w.u8(more);
         let [frag, flash, smoke] = s.grenades;
         w.u8(frag | flash << 2 | smoke << 4 | s.holding.map_or(0, |k| k as u8 + 1) << 6);
@@ -567,6 +589,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.u8(s.health.round() as u8);
         w.u8((s.jet_fuel * 255.0).round() as u8);
         w.weapon(s.weapon);
+        w.weapon(s.secondary);
         w.var(s.ammo as u32);
         w.var(s.secondary_ammo as u32);
         for t in [roll, flip, reload, secondary_reload] {
@@ -574,8 +597,14 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
                 w.var(t);
             }
         }
+        if s.heat > 0.0 {
+            w.u8((s.heat * 255.0).round().clamp(1.0, 255.0) as u8);
+        }
         if let Some(m) = s.money {
             w.var(m);
+        }
+        if !s.alive {
+            w.u8((s.revive * 255.0).round() as u8);
         }
     }
     let n = w.len(snap.bullets.len(), MAX_BULLETS);
@@ -597,6 +626,12 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
     for smoke in &snap.smokes[..n] {
         w.pos(smoke.pos);
         w.var(ticks(smoke.left));
+    }
+    let n = w.len(snap.drops.len(), MAX_DROPS);
+    for d in &snap.drops[..n] {
+        w.pos(d.pos);
+        w.weapon(d.weapon.kind);
+        w.u16(d.weapon.ammo);
     }
 }
 
@@ -662,13 +697,17 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             health: r.u8()? as f32,
             jet_fuel: r.u8()? as f32 / 255.0,
             weapon: r.weapon()?,
+            secondary: r.weapon()?,
             ammo: r.ammo()?,
             secondary_ammo: r.ammo()?,
             roll_left: r.secs_if(more & ROLLING)?,
             flip_left: r.secs_if(more & FLIPPING)?,
             reload_left: r.secs_if(more & RELOADING)?,
             secondary_reload_left: r.secs_if(more & SECONDARY_RELOADING)?,
+            heat: if more & HOT != 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
+            overheated: more & OVERHEATED != 0,
             money: if flags & HAS_MONEY != 0 { Some(r.var()?) } else { None },
+            revive: if flags & ALIVE == 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
         });
     }
     let n = r.len(MAX_BULLETS)?;
@@ -693,6 +732,14 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
     for _ in 0..n {
         smokes.push(Smoke { pos: r.pos()?, left: r.secs()? });
     }
+    let n = r.len(MAX_DROPS)?;
+    let mut drops = Vec::with_capacity(n);
+    for _ in 0..n {
+        let pos = r.pos()?;
+        let kind = r.weapon()?;
+        let ammo = r.u16()?;
+        drops.push(DroppedGun { pos, vel: Vec2::ZERO, weapon: crate::WeaponState { ammo, ..crate::WeaponState::new(kind) } });
+    }
     Ok(Snapshot {
         tick,
         last_input_tick_for_you,
@@ -711,6 +758,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         bullets,
         grenades,
         smokes,
+        drops,
     })
 }
 
@@ -838,6 +886,10 @@ fn write_event(w: &mut Writer, e: &Event) {
             w.u8(22);
             w.pos(*pos);
         }
+        Event::GunPickedUp { id } => {
+            w.u8(23);
+            w.var(*id);
+        }
     }
 }
 
@@ -887,6 +939,7 @@ fn read_event(r: &mut Reader) -> Res<Event> {
         20 => Event::BombExploded { pos: r.pos()? },
         21 => Event::Flashbang { pos: r.pos()? },
         22 => Event::SmokePopped { pos: r.pos()? },
+        23 => Event::GunPickedUp { id: r.var()? },
         _ => return Err(DecodeError),
     })
 }
@@ -1153,9 +1206,8 @@ mod tests {
     #[test]
     fn craters_reach_the_client_once_and_dig_the_same_hole() {
         let mut server = World::new(7);
-        let open = |q: &&Vec2| server.map.raycast(**q + Vec2::new(0.0, 300.0), **q - Vec2::new(0.0, 1.0)).is_some_and(|h| (h.point.y - q.y).abs() < 0.1);
-        let earth = server.map.platforms.iter().filter(|p| p.material == crate::map::Material::Earth);
-        let top = *earth.flat_map(|p| &p.points[2..]).filter(open).nth(3).unwrap();
+        let x = 1000.0;
+        let top = Vec2::new(x, server.map.ground_height(x));
         server.map.hit(&[TerrainHit { pos: top + Vec2::new(0.3, 4.1), radius: 39.0, power: 1000.0 }]);
         let mut client = World::new(7);
         for from in [0, 0, 1] {
@@ -1166,12 +1218,14 @@ mod tests {
         assert_eq!(client.map.segments.len(), server.map.segments.len());
         assert!(client.map.segments.iter().zip(&server.map.segments).all(|(a, b)| a.a == b.a && a.b == b.b));
         assert!(client.map.ground_height(top.x) == server.map.ground_height(top.x));
-        assert!(server.map.raycast(top + Vec2::new(0.0, 50.0), top - Vec2::new(0.0, 80.0)).is_some_and(|h| h.point.y < top.y - 20.0));
+        assert!(server.map.raycast(top + Vec2::new(0.0, 50.0), top - Vec2::new(0.0, 80.0)).is_some_and(|h| h.point.y < top.y - 10.0));
     }
 
     #[test]
     fn apply_snapshot_matches_server_world() {
-        let server = busy_world();
+        let mut server = busy_world();
+        let gun = crate::WeaponState { ammo: 7, ..crate::WeaponState::new(WeaponKind::Sniper) };
+        crate::drops::drop(&mut server, Vec2::new(300.0, 40.0), Vec2::ZERO, gun);
         let you = server.soldiers[3].id;
         let mut client = World::new(7);
         client.add_player("stale", false);
@@ -1194,6 +1248,8 @@ mod tests {
         assert_eq!(client.soldier(you).unwrap().money, server.soldier(you).unwrap().money);
         let ids = |w: &World| w.bullets.iter().map(|b| b.id).collect::<Vec<_>>();
         assert_eq!(ids(&client), ids(&server));
+        let drop = &client.drops[0];
+        assert_eq!((drop.weapon.kind, drop.weapon.ammo), (WeaponKind::Sniper, 7));
     }
 
     /// Server cost of a full 32-bot game. Run in release with `-- --ignored --nocapture`.

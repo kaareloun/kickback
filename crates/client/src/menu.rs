@@ -4,13 +4,18 @@ use bevy::{
         keyboard::{Key, KeyboardInput},
     },
     picking::hover::Hovered,
+    ui::RelativeCursorPosition,
     prelude::*,
     text::LetterSpacing,
     transform::TransformSystems,
     window::{CursorOptions, PrimaryWindow},
 };
 
-use crate::{LocalPlayer, Sim, camera::MainCamera};
+use crate::{
+    LocalPlayer, Sim,
+    camera::{MainCamera, ViewWidth},
+    graphics::Graphics,
+};
 
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
 const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
@@ -31,7 +36,7 @@ impl Plugin for MenuPlugin {
             .add_systems(PostStartup, setup)
             .add_systems(PreUpdate, swallow_input.after(InputSystems).run_if(menu_open))
             .add_systems(Update, (reopen, type_name, show).chain())
-            .add_systems(Update, (hover, blink))
+            .add_systems(Update, (hover, blink, show_zoom.run_if(resource_changed::<ViewWidth>)))
             .add_systems(PostUpdate, pan_camera.before(TransformSystems::Propagate).run_if(menu_open))
             .add_observer(on_click);
     }
@@ -69,11 +74,28 @@ struct NoticeText;
 #[derive(Component, Clone, Copy)]
 struct MenuButton;
 
+/// Click to step through the graphics levels.
+#[derive(Component)]
+struct GraphicsButton;
+
+#[derive(Component)]
+struct GraphicsText;
+
+/// Drag along it to set the view width.
+#[derive(Component)]
+struct ZoomBar;
+
+#[derive(Component)]
+struct ZoomFill;
+
+#[derive(Component)]
+struct ZoomText;
+
 fn menu_open(open: Res<MenuOpen>) -> bool {
     open.0
 }
 
-fn setup(mut commands: Commands, name: Res<PlayerName>, camera: Single<Entity, With<IsDefaultUiCamera>>) {
+fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>, view: Res<ViewWidth>, camera: Single<Entity, With<IsDefaultUiCamera>>) {
     commands
         .spawn((
             MenuRoot,
@@ -139,6 +161,47 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, camera: Single<Entity, W
             p.spawn(Node { flex_direction: FlexDirection::Column, margin: UiRect::top(px(40)), ..default() })
                 .with_children(|p| {
                     button(p, "PLAY", "ENTER");
+                    p.spawn((
+                        GraphicsButton,
+                        Hovered::default(),
+                        Node {
+                            width: px(COLUMN),
+                            align_items: AlignItems::Center,
+                            column_gap: px(20),
+                            padding: UiRect::new(px(16), px(16), px(13), px(13)),
+                            border: UiRect::new(px(2), px(0), px(0), px(1)),
+                            ..default()
+                        },
+                        BorderColor { left: Color::NONE, bottom: FAINT, ..BorderColor::all(Color::NONE) },
+                        BackgroundColor(Color::NONE),
+                    ))
+                    .with_children(|p| {
+                        p.spawn((Node { flex_grow: 1.0, ..default() }, caps("GRAPHICS", 13.0, DIM)));
+                        p.spawn((GraphicsText, caps(graphics.label(), 13.0, INK)));
+                    });
+                    p.spawn((
+                        Node {
+                            width: px(COLUMN),
+                            align_items: AlignItems::Center,
+                            column_gap: px(20),
+                            padding: UiRect::new(px(16), px(16), px(13), px(13)),
+                            border: UiRect::bottom(px(1)),
+                            ..default()
+                        },
+                        BorderColor::all(FAINT),
+                    ))
+                    .with_children(|p| {
+                        p.spawn((Node { flex_grow: 1.0, ..default() }, caps("ZOOM", 13.0, DIM)));
+                        p.spawn((ZoomBar, RelativeCursorPosition::default(), Node { width: px(170), height: px(20), align_items: AlignItems::Center, ..default() }))
+                            .with_child((Node { width: percent(100), height: px(3), ..default() }, BackgroundColor(FAINT)))
+                            .with_children(|p| {
+                                p.spawn((ZoomFill, Node { position_type: PositionType::Absolute, left: percent((view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN) * 100.0), width: px(3), height: px(14), ..default() }, BackgroundColor(RUST)));
+                            })
+                            .observe(|_: On<PointerPress>, mut commands: Commands| commands.run_system_cached(set_zoom))
+                            .observe(|_: On<PointerDrag>, mut commands: Commands| commands.run_system_cached(set_zoom))
+                            .observe(|_: On<PointerRelease>, view: Res<ViewWidth>| view.save());
+                        p.spawn((ZoomText, Node { width: px(44), justify_content: JustifyContent::End, ..default() }, caps(format!("{:.0}", view.0), 13.0, INK)));
+                    });
                 });
             p.spawn((NoticeText, Node { margin: UiRect::top(px(16)), ..default() }, caps("", 11.0, RUST)));
 
@@ -278,15 +341,24 @@ fn type_name(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_click(
     click: On<PointerClick>,
     buttons: Query<&MenuButton>,
+    graphics_buttons: Query<&GraphicsButton>,
+    mut graphics: ResMut<Graphics>,
+    mut graphics_text: Single<&mut Text, With<GraphicsText>>,
     mut commands: Commands,
     mut open: ResMut<MenuOpen>,
     name: Res<PlayerName>,
     mut sim: ResMut<Sim>,
     me: Res<LocalPlayer>,
 ) {
+    if graphics_buttons.contains(click.entity) {
+        *graphics = graphics.next();
+        graphics.save();
+        graphics_text.0 = graphics.label().into();
+    }
     if buttons.contains(click.entity) {
         leave(&mut commands, &mut open, &name.0, &mut sim, me.0);
     }
@@ -320,7 +392,21 @@ fn show(
     }
 }
 
-fn hover(mut buttons: Query<(&Hovered, &mut BorderColor, &mut BackgroundColor), (With<MenuButton>, Changed<Hovered>)>) {
+fn set_zoom(bar: Single<&RelativeCursorPosition, With<ZoomBar>>, mut view: ResMut<ViewWidth>) {
+    let Some(at) = bar.normalized else { return };
+    let t = (at.x + 0.5).clamp(0.0, 1.0);
+    view.0 = (ViewWidth::MIN + (ViewWidth::MAX - ViewWidth::MIN) * t).round();
+}
+
+/// Also follows the mouse wheel, which zooms in game.
+fn show_zoom(view: Res<ViewWidth>, mut fill: Single<&mut Node, With<ZoomFill>>, mut label: Single<&mut Text, With<ZoomText>>) {
+    fill.left = percent((view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN) * 100.0);
+    label.0 = format!("{:.0}", view.0);
+}
+
+fn hover(
+    mut buttons: Query<(&Hovered, &mut BorderColor, &mut BackgroundColor), (Or<(With<MenuButton>, With<GraphicsButton>)>, Changed<Hovered>)>,
+) {
     for (hovered, mut border, mut background) in &mut buttons {
         let on = hovered.get();
         border.left = if on { RUST } else { Color::NONE };
@@ -339,34 +425,14 @@ fn pan_camera(time: Res<Time>, mut camera: Single<&mut Transform, With<MainCamer
     camera.translation.y += 60.0 + (t * 0.13).sin() * 40.0;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn name_file() -> Option<std::path::PathBuf> {
-    use std::{env::var_os, path::PathBuf};
-    let base = var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| var_os("APPDATA").map(PathBuf::from)).or_else(|| {
-        let home = PathBuf::from(var_os("HOME")?);
-        Some(if cfg!(target_os = "macos") { home.join("Library/Application Support") } else { home.join(".config") })
-    })?;
-    Some(base.join("kickback").join("name"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn load_name() -> String {
-    let saved = name_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    let saved = crate::config_file("name").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
     saved.trim().chars().take(MAX_NAME).collect()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn save_name(name: &str) {
-    let Some(file) = name_file() else { return };
+    let Some(file) = crate::config_file("name") else { return };
     // A name that cannot be saved is only asked again next time.
     let _ = file.parent().map(std::fs::create_dir_all);
     let _ = std::fs::write(file, name);
 }
-
-#[cfg(target_arch = "wasm32")]
-fn load_name() -> String {
-    String::new()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn save_name(_: &str) {}

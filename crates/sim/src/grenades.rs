@@ -1,15 +1,15 @@
 use glam::Vec2;
 
-use crate::{DT, Event, Grenade, GrenadeKind, HitZone, Smoke, World, map::TerrainHit};
+use crate::{DT, Event, Grenade, GrenadeKind, HitZone, Map, Smoke, Soldier, World, map::{RayHit, TerrainHit}};
 
 const FUSE_SECONDS: f32 = 2.5;
 const FLASH_FUSE_SECONDS: f32 = 1.6;
 const SMOKE_FUSE_SECONDS: f32 = 1.8;
 /// A flash this close and in view blinds for the full time.
-const FLASH_RANGE: f32 = 1100.0;
-const FLASH_SECONDS: f32 = 4.0;
+const FLASH_RANGE: f32 = 850.0;
+const FLASH_SECONDS: f32 = 2.5;
 /// Looking away from the flash still blinds this share.
-const FLASH_FROM_BEHIND: f32 = 0.35;
+const FLASH_FROM_BEHIND: f32 = 0.2;
 pub const SMOKE_SECONDS: f32 = 15.0;
 pub const SMOKE_RADIUS: f32 = 170.0;
 /// Seconds a new cloud takes to reach full size.
@@ -77,7 +77,7 @@ fn flash(world: &mut World, pos: Vec2) {
             continue;
         }
         let facing = if s.aim_dir().dot(pos - eye) > 0.0 { 1.0 } else { FLASH_FROM_BEHIND };
-        s.flashed = s.flashed.max(FLASH_SECONDS * near.sqrt() * facing);
+        s.flashed = s.flashed.max(FLASH_SECONDS * near * facing);
     }
 }
 
@@ -96,32 +96,78 @@ fn throw(world: &mut World) {
             continue;
         }
         let from = s.shoulder();
-        let to_aim = s.input.aim - from;
-        let speed = MIN_THROW_SPEED + (MAX_THROW_SPEED - MIN_THROW_SPEED) * s.grenade_charge / WINDUP_SECONDS;
+        let vel = launch_vel(s);
         s.grenade_charge = 0.0;
         let count = &mut s.grenades[kind as usize];
         *count -= 1;
         if *count == 0 {
             s.holding = None;
         }
-        let fuse = match kind {
-            GrenadeKind::Frag => FUSE_SECONDS,
-            GrenadeKind::Flash => FLASH_FUSE_SECONDS,
-            GrenadeKind::Smoke => SMOKE_FUSE_SECONDS,
-        };
         grenades.push(Grenade {
             id: *next_id,
             owner: s.id,
             team: s.team,
             pos: from,
-            vel: to_aim.normalize_or_zero() * speed + s.vel * INHERITED_VEL,
-            fuse,
+            vel,
+            fuse: fuse(kind),
             weapon: None,
             kind,
         });
         *next_id += 1;
         events.push(Event::GrenadeThrown { id: s.id, pos: from });
     }
+}
+
+fn fuse(kind: GrenadeKind) -> f32 {
+    match kind {
+        GrenadeKind::Frag => FUSE_SECONDS,
+        GrenadeKind::Flash => FLASH_FUSE_SECONDS,
+        GrenadeKind::Smoke => SMOKE_FUSE_SECONDS,
+    }
+}
+
+fn launch_vel(s: &Soldier) -> Vec2 {
+    let speed = MIN_THROW_SPEED + (MAX_THROW_SPEED - MIN_THROW_SPEED) * s.grenade_charge / WINDUP_SECONDS;
+    (s.input.aim - s.shoulder()).normalize_or_zero() * speed + s.vel * INHERITED_VEL
+}
+
+/// Where the grenade in hand would fly if `s` let go now: one point per tick until its fuse runs out.
+pub fn predict(map: &Map, s: &Soldier) -> Vec<Vec2> {
+    let Some(kind) = s.holding else { return Vec::new() };
+    let (mut pos, mut vel) = (s.shoulder(), launch_vel(s));
+    let ticks = (fuse(kind) / DT) as usize;
+    let mut path = Vec::with_capacity(ticks);
+    for _ in 0..ticks {
+        vel.y -= GRAVITY * DT;
+        let to = pos + vel * DT;
+        match map.raycast(pos, to) {
+            Some(hit) => {
+                bounce(&mut pos, &mut vel, &hit);
+            }
+            None => pos = to,
+        }
+        path.push(pos);
+    }
+    path
+}
+
+/// Bounces off the terrain. Returns the speed into the surface when the hit is hard enough to hear.
+fn bounce(pos: &mut Vec2, vel: &mut Vec2, hit: &RayHit) -> Option<f32> {
+    let n = hit.normal;
+    let into = -vel.dot(n);
+    let mut along = *vel + n * into;
+    let hard = into > HARD_BOUNCE_SPEED;
+    if hard {
+        along *= BOUNCE_FRICTION;
+    } else {
+        along = along.clamp_length_max((along.length() - ROLL_DECEL * DT).max(0.0));
+    }
+    *vel = along + n * into * BOUNCE;
+    if vel.length() < REST_SPEED {
+        *vel = Vec2::ZERO;
+    }
+    *pos = hit.point + n * 0.5;
+    hard.then_some(into)
 }
 
 fn fly(world: &mut World) {
@@ -144,20 +190,9 @@ fn fly(world: &mut World) {
             g.pos = to;
             continue;
         };
-        let n = hit.normal;
-        let into = -g.vel.dot(n);
-        let mut along = g.vel + n * into;
-        if into > HARD_BOUNCE_SPEED {
-            along *= BOUNCE_FRICTION;
-            events.push(Event::GrenadeBounced { pos: hit.point, speed: into });
-        } else {
-            along = along.clamp_length_max((along.length() - ROLL_DECEL * DT).max(0.0));
+        if let Some(speed) = bounce(&mut g.pos, &mut g.vel, &hit) {
+            events.push(Event::GrenadeBounced { pos: hit.point, speed });
         }
-        g.vel = along + n * into * BOUNCE;
-        if g.vel.length() < REST_SPEED {
-            g.vel = Vec2::ZERO;
-        }
-        g.pos = hit.point + n * 0.5;
     }
 }
 
@@ -166,6 +201,7 @@ fn explode(world: &mut World, g: &Grenade) {
     let (radius, power) = g.weapon.and_then(|k| k.stats().blast).map_or((BLAST_RADIUS, BLAST_DAMAGE), |b| (b.radius, b.damage));
     for i in 0..world.soldiers.len() {
         let s = &world.soldiers[i];
+        // No friendly fire, but your own grenade still hurts you.
         if !s.alive || (s.team == g.team && s.id != g.owner) {
             continue;
         }
@@ -203,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn explodes_after_fuse_and_hurts_only_visible_enemies() {
+    fn explodes_after_fuse_and_hurts_everyone_in_view() {
         let mut w = World::new(1);
         w.map = crate::Map::flat(w.map.width, 0.0);
         let thrower = w.add_player("thrower", false);
@@ -231,7 +267,7 @@ mod tests {
         assert!(w.grenades.is_empty());
         let hurt = w.soldier(enemy).unwrap();
         assert!(hurt.health < 70.0 && hurt.vel.x > 0.0);
-        assert_eq!(w.soldier(mate).unwrap().health, 100.0);
+        assert_eq!(w.soldier(mate).unwrap().health, 100.0, "no friendly fire");
         assert_eq!(w.soldier(below).unwrap().health, 100.0, "the floor blocks the blast");
     }
 
@@ -258,6 +294,27 @@ mod tests {
     }
 
     #[test]
+    fn the_predicted_path_ends_where_the_grenade_lands() {
+        let mut w = World::new(3);
+        let a = w.add_player("a", false);
+        place(&mut w, a, 1000.0);
+        let y = w.map.ground_height(1000.0);
+        let s = w.soldier_mut(a).unwrap();
+        s.pos.y = y;
+        s.grenades = [1, 0, 0];
+        s.holding = Some(GrenadeKind::Frag);
+        s.grenade_charge = 0.6;
+        s.input.aim = s.shoulder() + Vec2::new(300.0, 200.0);
+        s.prev_input.fire = true;
+        let path = predict(&w.map, w.soldier(a).unwrap());
+        throw(&mut w);
+        for _ in 0..path.len() {
+            fly(&mut w);
+        }
+        assert!(w.grenades[0].pos.distance(*path.last().unwrap()) < 0.01);
+    }
+
+    #[test]
     fn a_flashbang_blinds_who_looks_at_it_and_smoke_hides_it() {
         let mut w = World::new(1);
         w.map = crate::Map::flat(w.map.width, 0.0);
@@ -268,7 +325,7 @@ mod tests {
         w.soldier_mut(b).unwrap().aim_angle = 0.0;
         flash(&mut w, Vec2::new(1200.0, 30.0));
         let (seen, behind) = (w.soldier(a).unwrap().flashed, w.soldier(b).unwrap().flashed);
-        assert!(seen > 2.5 && behind < seen * 0.5, "{seen} {behind}");
+        assert!(seen > 1.5 && behind < seen * 0.5, "{seen} {behind}");
 
         w.smokes.push(Smoke { pos: Vec2::new(1100.0, 30.0), left: SMOKE_SECONDS - SMOKE_GROW_SECONDS });
         w.soldier_mut(a).unwrap().flashed = 0.0;

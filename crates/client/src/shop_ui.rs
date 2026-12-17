@@ -216,7 +216,7 @@ fn keys_pick(
     if *tab != Tab::Weapons {
         return;
     }
-    const DIGITS: [KeyCode; 9] = [
+    const DIGITS: [KeyCode; 12] = [
         KeyCode::Digit1,
         KeyCode::Digit2,
         KeyCode::Digit3,
@@ -226,6 +226,9 @@ fn keys_pick(
         KeyCode::Digit7,
         KeyCode::Digit8,
         KeyCode::Digit9,
+        KeyCode::Digit0,
+        KeyCode::Minus,
+        KeyCode::Equal,
     ];
     let Some(n) = DIGITS.iter().position(|&k| keys.just_pressed(k)) else { return };
     let action = if keys.pressed(KeyCode::ShiftLeft) {
@@ -338,7 +341,7 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
         [m[0].max(v[0]), m[1].max(v[1]), m[2].max(v[2])]
     });
     let sections = [
-        ("PRIMARY", "1 TO 9", &WeaponKind::PRIMARIES[..], shown.primary),
+        ("PRIMARY", "1 TO 0  -  =", &WeaponKind::PRIMARIES[..], shown.primary),
         ("SIDEARM", "SHIFT 1 TO 7", &WeaponKind::SECONDARIES[..], Some(shown.secondary)),
     ];
     p.spawn(Node { column_gap: px(40), ..default() }).with_children(|p| {
@@ -396,11 +399,13 @@ fn shop_row<'a>(p: &'a mut ChildSpawnerCommands, owned: bool, buy: Option<Action
     row
 }
 
+const KEY_LABELS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+
 fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, number: usize, owned: bool, buy: Option<Action>, accent: Color, top: [f32; 3]) {
     let stats = kind.stats();
     let ink = if owned || buy.is_some() { INK } else { DIM };
     shop_row(p, owned, buy, accent).with_children(|p| {
-        p.spawn((Node { width: px(14), ..default() }, caps(number.to_string(), 11.0, DIM)));
+        p.spawn((Node { width: px(14), ..default() }, caps(KEY_LABELS[number - 1], 11.0, DIM)));
         p.spawn((Node { flex_grow: 1.0, ..default() }, text(stats.name, 16.0, ink), TextLayout::no_wrap()));
         p.spawn((Node { width: px(64), ..default() }, caps(if owned { "OWNED".to_string() } else { format!("$ {}", kind.price()) }, 11.0, ink)));
         for (value, max) in bars(&stats).into_iter().zip(top) {
@@ -415,7 +420,7 @@ fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, number: usize, own
 fn grenade_row(p: &mut ChildSpawnerCommands, kind: GrenadeKind, number: usize, count: u8, buy: Option<Action>) {
     let ink = if buy.is_some() { INK } else { DIM };
     shop_row(p, false, buy, INK).with_children(|p| {
-        p.spawn((Node { width: px(14), ..default() }, caps(number.to_string(), 11.0, DIM)));
+        p.spawn((Node { width: px(14), ..default() }, caps(KEY_LABELS[number - 1], 11.0, DIM)));
         p.spawn((Node { flex_grow: 1.0, ..default() }, text(kind.name(), 16.0, ink), TextLayout::no_wrap()));
         p.spawn((Node { width: px(64), ..default() }, caps(format!("$ {}", kind.price()), 11.0, ink)));
         p.spawn((Node { width: px(184), ..default() }, caps(format!("{count} / {GRENADE_LIMIT}"), 11.0, ink)));

@@ -4,15 +4,15 @@ use std::f32::consts::TAU;
 use bevy::audio::{SpatialScale, Volume};
 use bevy::prelude::*;
 use fastrand::Rng;
-use kickback_sim::{Event, HitZone, PlayerId, WeaponKind};
+use kickback_sim::{Event, HitZone, PlayerId, Vec2, WeaponKind, map::Material};
 
-use crate::{LocalPlayer, Sim, SimEvent, TickSet};
+use crate::{BombBeat, LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet};
 
 pub struct AudioPlugin;
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load_sounds).add_systems(FixedUpdate, play_sounds.after(TickSet::Step));
+        app.add_systems(Startup, load_sounds).add_systems(FixedUpdate, play_sounds.after(TickSet::Step).after(crate::bomb_beat));
     }
 }
 
@@ -20,6 +20,10 @@ const RATE: u32 = 44100;
 const SR: f32 = RATE as f32;
 const MAX_VOICES: usize = 24;
 const HEARING_RANGE: f32 = 2000.0;
+/// Blasts closer than this leave the ears ringing.
+const RING_REACH: f32 = 260.0;
+/// The heartbeat starts under this health.
+const LOW_HEALTH: f32 = kickback_sim::MAX_HEALTH * 0.35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Sfx {
@@ -31,10 +35,36 @@ enum Sfx {
     Head,
     Death,
     Jump,
-    Land,
+    Land(Material),
     Jet,
     Respawn,
     Empty,
+    Beep,
+    Step(Material),
+    /// Your bullet hit someone.
+    Tick,
+    /// Your bullet hit someone in the head: a helmet ring over a dull crack.
+    Headshot,
+    Heart,
+    Switch,
+    Blast,
+    BombBlast,
+    /// A smoke grenade going off and hissing out.
+    Smoke,
+    /// An overheated barrel venting steam.
+    Vent,
+    /// A building coming down.
+    Collapse,
+    /// Fighting somewhere else in the city: gunfire and blasts, dulled by distance.
+    Distant,
+    /// A bullet snapping past the head.
+    Whiz,
+    /// Ringing ears after a close blast.
+    Ring,
+    /// A window pane shattering.
+    Glass,
+    /// Leaves shot through or pushed aside.
+    Rustle,
 }
 
 /// All variations of each sound.
@@ -51,12 +81,39 @@ struct Track {
     dry_fire: bool,
     fuel: f32,
     next_jet: u64,
+    /// Distance walked since the last footstep.
+    stride: f32,
+    held: Option<WeaponKind>,
+    overheated: bool,
 }
+
+/// Gunshots recorded on a range. From The Free Firearm Sound Library (CC0) on OpenGameArt.
+const RECORDED: [(WeaponKind, [&[u8]; 3]); 14] = [
+    (WeaponKind::Rifle, [include_bytes!("../sounds/rifle_0.ogg"), include_bytes!("../sounds/rifle_1.ogg"), include_bytes!("../sounds/rifle_2.ogg")]),
+    (WeaponKind::Dmr, [include_bytes!("../sounds/dmr_0.ogg"), include_bytes!("../sounds/dmr_1.ogg"), include_bytes!("../sounds/dmr_2.ogg")]),
+    (WeaponKind::Smg, [include_bytes!("../sounds/smg_0.ogg"), include_bytes!("../sounds/smg_1.ogg"), include_bytes!("../sounds/smg_2.ogg")]),
+    (WeaponKind::MachinePistol, [include_bytes!("../sounds/machine_pistol_0.ogg"), include_bytes!("../sounds/machine_pistol_1.ogg"), include_bytes!("../sounds/machine_pistol_2.ogg")]),
+    (WeaponKind::Lmg, [include_bytes!("../sounds/lmg_0.ogg"), include_bytes!("../sounds/lmg_1.ogg"), include_bytes!("../sounds/lmg_2.ogg")]),
+    (WeaponKind::Sniper, [include_bytes!("../sounds/sniper_0.ogg"), include_bytes!("../sounds/sniper_1.ogg"), include_bytes!("../sounds/sniper_2.ogg")]),
+    (WeaponKind::Pistol, [include_bytes!("../sounds/pistol_0.ogg"), include_bytes!("../sounds/pistol_1.ogg"), include_bytes!("../sounds/pistol_2.ogg")]),
+    (WeaponKind::Revolver, [include_bytes!("../sounds/revolver_0.ogg"), include_bytes!("../sounds/revolver_1.ogg"), include_bytes!("../sounds/revolver_2.ogg")]),
+    (WeaponKind::Shotgun, [include_bytes!("../sounds/shotgun_0.ogg"), include_bytes!("../sounds/shotgun_1.ogg"), include_bytes!("../sounds/shotgun_2.ogg")]),
+    (WeaponKind::SawnOff, [include_bytes!("../sounds/sawn_off_0.ogg"), include_bytes!("../sounds/sawn_off_1.ogg"), include_bytes!("../sounds/sawn_off_2.ogg")]),
+    (WeaponKind::Ak, [include_bytes!("../sounds/ak_0.ogg"), include_bytes!("../sounds/ak_1.ogg"), include_bytes!("../sounds/ak_2.ogg")]),
+    (WeaponKind::Aug, [include_bytes!("../sounds/aug_0.ogg"), include_bytes!("../sounds/aug_1.ogg"), include_bytes!("../sounds/aug_2.ogg")]),
+    (WeaponKind::Vector, [include_bytes!("../sounds/vector_0.ogg"), include_bytes!("../sounds/vector_1.ogg"), include_bytes!("../sounds/vector_2.ogg")]),
+    (WeaponKind::Minigun, [include_bytes!("../sounds/minigun_0.ogg"), include_bytes!("../sounds/minigun_1.ogg"), include_bytes!("../sounds/minigun_2.ogg")]),
+];
 
 fn load_sounds(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>) {
     let mut bank: HashMap<Sfx, Vec<Handle<AudioSource>>> = HashMap::new();
     for (key, samples) in synth() {
         bank.entry(key).or_default().push(sources.add(AudioSource { bytes: wav(&samples).into() }));
+    }
+    for (kind, takes) in RECORDED {
+        for bytes in takes {
+            bank.entry(Sfx::Shot(kind)).or_default().push(sources.add(AudioSource { bytes: bytes.into() }));
+        }
     }
     commands.insert_resource(Bank(bank));
 }
@@ -64,8 +121,16 @@ fn load_sounds(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>)
 fn play_sounds(
     mut commands: Commands,
     mut events: MessageReader<SimEvent>,
+    mut near_misses: MessageReader<NearMiss>,
+    mut scatters: MessageReader<Scatter>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
+    beat: Res<BombBeat>,
+    time: Res<Time>,
+    mut next_whiz: Local<f32>,
+    mut heartbeat: Local<i64>,
+    mut next_distant: Local<f32>,
+    mut seen_rubble: Local<Option<usize>>,
     bank: Res<Bank>,
     voices: Query<(Entity, &Voice)>,
     mut tracks: Local<HashMap<PlayerId, Track>>,
@@ -73,6 +138,8 @@ fn play_sounds(
     let world = &sim.0;
     let Some(ear) = world.soldier(me.0).map(|s| s.head_center()) else {
         events.clear();
+        near_misses.clear();
+        scatters.clear();
         return;
     };
     let mut playing: Vec<(Entity, f32)> = voices.iter().map(|(e, v)| (e, v.0)).collect();
@@ -113,12 +180,45 @@ fn play_sounds(
         playing.push((entity, volume));
     };
 
+    if time.elapsed_secs() > *next_distant {
+        if *next_distant > 0.0 {
+            let side = if fastrand::bool() { 1.0 } else { -1.0 };
+            play(Sfx::Distant, ear + Vec2::new(side * (700.0 + fastrand::f32() * 500.0), 0.0), 0.5 + fastrand::f32() * 0.5);
+        }
+        *next_distant = time.elapsed_secs() + 4.0 + fastrand::f32() * 10.0;
+    }
+
+    for miss in near_misses.read() {
+        // A minigun burst overhead would stack dozens of whizzes into noise.
+        if time.elapsed_secs() >= *next_whiz {
+            play(Sfx::Whiz, miss.pos, 0.35 + 0.65 * miss.closeness);
+            *next_whiz = time.elapsed_secs() + 0.06;
+        }
+    }
+
+    let mut glass = 0;
+    for s in scatters.read() {
+        let at = (s.min + s.max) * 0.5;
+        match s.kind {
+            // A blast breaks a whole row of windows at once.
+            ScatterKind::Glass if glass < 3 => {
+                glass += 1;
+                play(Sfx::Glass, at, 0.8);
+            }
+            ScatterKind::Leaves(_) => play(Sfx::Rustle, at, 0.35),
+            _ => {}
+        }
+    }
+
     let mut hit_victims = Vec::new();
     let mut impacts = 0;
     for SimEvent(event) in events.read() {
         match *event {
             Event::Shot { shooter, muzzle, weapon, .. } => {
-                play(Sfx::Shot(shot_sound(weapon)), muzzle, if shooter == me.0 { 1.0 } else { 0.75 })
+                let volume = if shooter == me.0 { 1.0 } else { 0.75 };
+                // The minigun fires 33 shots a second, so each shot is quieter.
+                let volume = if weapon == WeaponKind::Minigun { volume * 0.55 } else { volume };
+                play(Sfx::Shot(weapon), muzzle, volume)
             }
             Event::Impact { pos, weapon, .. } => {
                 // A shotgun blast lands 8 pellets in one tick.
@@ -128,7 +228,14 @@ fn play_sounds(
                     play(key, pos, if weapon == WeaponKind::Shotgun { 0.2 } else { 0.35 });
                 }
             }
-            Event::Hit { victim, pos, zone, .. } => {
+            Event::Hit { victim, attacker, pos, zone, .. } => {
+                if attacker == me.0 && victim != me.0 {
+                    if zone == HitZone::Head {
+                        play(Sfx::Headshot, ear, 0.8);
+                    } else {
+                        play(Sfx::Tick, ear, 0.45);
+                    }
+                }
                 if !hit_victims.contains(&victim) {
                     hit_victims.push(victim);
                     let key = if zone == HitZone::Head { Sfx::Head } else { Sfx::Flesh };
@@ -136,12 +243,29 @@ fn play_sounds(
                 }
             }
             Event::Killed { pos, .. } => play(Sfx::Death, pos, 0.8),
-            Event::Flashbang { pos } => play(Sfx::Shot(shot_sound(WeaponKind::Sniper)), pos, 1.0),
-            Event::SmokePopped { pos } => play(Sfx::Dirt, pos, 0.6),
+            Event::Explosion { pos, .. } => {
+                play(Sfx::Blast, pos, 1.0);
+                let near = 1.0 - pos.distance(ear) / RING_REACH;
+                if near > 0.0 {
+                    play(Sfx::Ring, ear, 0.2 + 0.4 * near);
+                }
+            }
+            // Heard across the whole map: it plays from a point at most half the hearing range away.
+            Event::BombExploded { pos } => {
+                play(Sfx::BombBlast, ear + (pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 1.8);
+                play(Sfx::Ring, ear, 0.5);
+            }
+            Event::Flashbang { pos } => play(Sfx::Shot(WeaponKind::Rocket), pos, 1.0),
+            Event::SmokePopped { pos } => play(Sfx::Smoke, pos, 0.8),
             Event::Spawned { pos, .. } => play(Sfx::Respawn, pos, 0.5),
             Event::ReloadStarted { id } => {
                 if let Some(s) = world.soldier(id) {
-                    play(Sfx::Reload(s.weapon.kind), s.pos, 0.55);
+                    play(Sfx::Reload(s.held().kind), s.pos, if id == me.0 { 0.75 } else { 0.55 });
+                }
+            }
+            Event::GunPickedUp { id } => {
+                if let Some(s) = world.soldier(id) {
+                    play(Sfx::Switch, s.pos, 0.6);
                 }
             }
             Event::Jumped { id } => {
@@ -151,13 +275,32 @@ fn play_sounds(
             }
             Event::Landed { id, speed } => {
                 if let Some(s) = world.soldier(id) {
-                    play(Sfx::Land, s.pos, (speed / 900.0).clamp(0.15, 0.8));
+                    play(Sfx::Land(under(world, s)), s.pos, (speed / 900.0).clamp(0.15, 0.8));
                 }
             }
             _ => {}
         }
     }
 
+    // On the beat of the red throb that post.wesl draws near death.
+    let beat_index = ((time.elapsed_secs_wrapped() * 7.5 - std::f32::consts::FRAC_PI_2) / std::f32::consts::TAU).floor() as i64;
+    if beat_index != *heartbeat {
+        *heartbeat = beat_index;
+        if let Some(s) = world.soldier(me.0).filter(|s| s.alive && s.health < LOW_HEALTH) {
+            play(Sfx::Heart, ear, 0.35 + 0.5 * (1.0 - s.health / LOW_HEALTH));
+        }
+    }
+    // Several blocks falling at once is a building coming down.
+    let rubble = &world.map.rubble;
+    let fresh = seen_rubble.and_then(|n| rubble.get(n..)).unwrap_or_default();
+    if fresh.len() >= 4 {
+        let centre = fresh.iter().map(|r| r.pos).sum::<Vec2>() / fresh.len() as f32;
+        play(Sfx::Collapse, centre, 1.0);
+    }
+    *seen_rubble = Some(rubble.len());
+    if beat.beeped {
+        play(Sfx::Beep, ear + (world.bomb.pos - ear).clamp_length_max(HEARING_RANGE * 0.6), 0.55);
+    }
     for s in &world.soldiers {
         let track = tracks.entry(s.id).or_default();
         let dry_fire = s.alive && s.input.fire && s.weapon.ammo == 0;
@@ -166,10 +309,26 @@ fn play_sounds(
         }
         track.dry_fire = dry_fire;
         if s.alive && s.input.jet && s.jet_fuel < track.fuel && world.tick >= track.next_jet {
-            play(Sfx::Jet, s.pos, 0.4);
+            play(Sfx::Jet, s.pos, 0.22);
             track.next_jet = world.tick + 12;
         }
         track.fuel = s.jet_fuel;
+        if track.held.is_some_and(|k| k != s.held().kind) && s.alive {
+            play(Sfx::Switch, s.pos, if s.id == me.0 { 0.5 } else { 0.3 });
+        }
+        track.held = Some(s.held().kind);
+        if s.held().overheated && !track.overheated {
+            play(Sfx::Vent, s.muzzle(), if s.id == me.0 { 0.7 } else { 0.5 });
+        }
+        track.overheated = s.held().overheated;
+        if s.alive && s.grounded {
+            track.stride += s.vel.x.abs() * time.delta_secs();
+            let (every, volume) = if s.prone { (55.0, 0.12) } else if s.crouching { (30.0, 0.14) } else { (38.0, 0.24) };
+            if track.stride > every {
+                track.stride = 0.0;
+                play(Sfx::Step(under(world, s)), s.pos, if s.id == me.0 { volume * 0.8 } else { volume });
+            }
+        }
     }
 }
 
@@ -323,12 +482,55 @@ fn click(buf: &mut [f32], rng: &mut Rng, start: f32, amp: f32, tone: f32) {
     thump(buf, start, tone * 0.3, tone * 0.2, 0.004, amp * 0.4, 0.012);
 }
 
-/// Metal sliding on metal.
-fn scrape(buf: &mut [f32], rng: &mut Rng, start: f32, amp: f32, freq: f32, len: f32) {
-    let mut bp = Biquad::new(Pass::Band, freq, 2.0);
-    noise(buf, rng, start, amp * 3.0, len * 0.4, len * 0.35, |x| bp.run(x));
-    let mut ring = Biquad::new(Pass::Band, freq * 2.2, 6.0);
-    crackle(buf, rng, start, len, 900.0, amp * 2.0, |x| ring.run(x));
+/// A struck metal part: a noise tick rings a few inharmonic modes, like a latch or a bolt.
+fn metal(buf: &mut [f32], rng: &mut Rng, start: f32, amp: f32, f0: f32, decay: f32) {
+    let mut hp = Biquad::new(Pass::High, 2500.0, 0.7);
+    noise(buf, rng, start, amp * 0.9, 0.0, 0.0007, |x| hp.run(x));
+    for (k, (ratio, gain)) in [(1.0, 1.0), (2.76, 0.55), (5.4, 0.3), (8.93, 0.18)].into_iter().enumerate() {
+        let f = f0 * ratio * jitter(1.0, 0.02);
+        thump(buf, start, f, f, 1.0, amp * gain * 0.3, decay / (1.0 + k as f32 * 0.7));
+    }
+}
+
+/// A hard polymer knock: short and dull, with some body.
+fn knock(buf: &mut [f32], rng: &mut Rng, start: f32, amp: f32, f0: f32) {
+    let mut bp = Biquad::new(Pass::Band, f0 * 2.2, 1.2);
+    noise(buf, rng, start, amp * 2.5, 0.0, 0.01, |x| bp.run(x));
+    thump(buf, start, f0 * 1.6, f0, 0.006, amp * 0.8, 0.022);
+}
+
+/// Parts sliding along each other. The pitch moves from `from` to `to` as the part speeds up or slows down.
+fn slide(buf: &mut [f32], rng: &mut Rng, start: f32, len: f32, amp: f32, from: f32, to: f32) {
+    for i in 0..10 {
+        let u = i as f32 / 9.0;
+        let mut bp = Biquad::new(Pass::Band, lerp(from, to, u), 2.5);
+        noise(buf, rng, start + u * len * 0.8, amp * 1.4, len / 6.0, len / 6.0, |x| bp.run(x));
+    }
+    let mut grit = Biquad::new(Pass::Band, (from + to) * 1.2, 5.0);
+    crackle(buf, rng, start, len, 700.0, amp * 1.5, |x| grit.run(x));
+}
+
+/// Cloth and webbing: a hand in a pouch.
+fn rustle(buf: &mut [f32], rng: &mut Rng, start: f32, amp: f32) {
+    let mut lp = Biquad::new(Pass::Low, 1400.0, 0.7);
+    noise(buf, rng, start, amp, 0.05, 0.07, |x| lp.run(x));
+    let mut velcro = Biquad::new(Pass::Band, 3800.0, 1.5);
+    crackle(buf, rng, start + 0.02, 0.12, 400.0, amp * 0.8, |x| velcro.run(x));
+}
+
+/// Brass cases falling on the ground, one after another.
+fn casings(buf: &mut [f32], rng: &mut Rng, start: f32, count: usize) {
+    for _ in 0..count {
+        let t = start + 0.12 + rng.f32() * 0.3;
+        let f = jitter(4800.0, 0.15);
+        metal(buf, rng, t, 0.25, f, 0.05);
+        let bounce = t + 0.06 + rng.f32() * 0.05;
+        metal(buf, rng, bounce, 0.1, f * 1.03, 0.03);
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 fn jitter(x: f32, amount: f32) -> f32 {
@@ -416,10 +618,54 @@ fn gun(rng: &mut Rng, g: &Gun) -> Vec<f32> {
     buf
 }
 
-/// Mixes in `mech` at `level` of the finished `blast` peak.
-fn add_mech(blast: Vec<f32>, mech: Vec<f32>, level: f32) -> Vec<f32> {
-    let mech = finish(mech, level);
-    finish(blast.iter().zip(&mech).map(|(a, b)| a + b).collect(), 0.95)
+/// What the soldier stands on.
+fn under(world: &kickback_sim::World, s: &kickback_sim::Soldier) -> Material {
+    world.map.material_at(s.pos - Vec2::Y * 3.0)
+}
+
+/// A boot on a surface. A landing is heavier and adds gear rattle.
+fn footfall(rng: &mut Rng, m: Material, land: bool) -> Vec<f32> {
+    let weight = if land { 1.0 } else { 0.45 };
+    let mut b = vec![0.0; idx(if land { 0.45 } else { 0.18 })];
+    match m {
+        Material::Earth => {
+            thump(&mut b, 0.0, jitter(95.0, 0.15), 45.0, 0.015, weight, 0.05);
+            let mut lp = Biquad::new(Pass::Low, jitter(700.0, 0.2), 0.7);
+            noise(&mut b, rng, 0.0, 2.5 * weight, 0.004, jitter(0.04, 0.3), |x| lp.run(x));
+            let mut grit = Biquad::new(Pass::Band, jitter(3000.0, 0.2), 1.5);
+            crackle(&mut b, rng, 0.01, jitter(0.06, 0.3), 450.0, 1.3 * weight, |x| grit.run(x));
+        }
+        Material::Concrete | Material::Brick => {
+            thump(&mut b, 0.0, jitter(140.0, 0.15), 70.0, 0.008, weight, 0.03);
+            let mut slap = Biquad::new(Pass::Band, jitter(1500.0, 0.2), 1.2);
+            noise(&mut b, rng, 0.0, 2.0 * weight, 0.001, jitter(0.018, 0.3), |x| slap.run(x));
+            let mut grit = Biquad::new(Pass::Band, jitter(4500.0, 0.2), 2.0);
+            crackle(&mut b, rng, 0.004, jitter(0.04, 0.3), 700.0, 0.9 * weight, |x| grit.run(x));
+        }
+        Material::Metal => {
+            thump(&mut b, 0.0, jitter(120.0, 0.1), 60.0, 0.01, weight, 0.04);
+            // Sheet metal rings at a few pitches that do not fit a scale.
+            for (f, a, d) in [(jitter(410.0, 0.1), 0.35, 0.18), (jitter(1130.0, 0.1), 0.2, 0.1), (jitter(2650.0, 0.1), 0.1, 0.05)] {
+                thump(&mut b, 0.0, f, f, 1.0, a * weight, d * (0.6 + 0.4 * weight));
+            }
+            let mut hp = Biquad::new(Pass::High, 2500.0, 0.7);
+            noise(&mut b, rng, 0.0, 0.8 * weight, 0.0, 0.006, |x| hp.run(x));
+        }
+        Material::Wood => {
+            thump(&mut b, 0.0, jitter(170.0, 0.15), 110.0, 0.01, weight, 0.05);
+            let mut body = Biquad::new(Pass::Band, jitter(520.0, 0.15), 4.0);
+            noise(&mut b, rng, 0.0, 4.0 * weight, 0.001, jitter(0.035, 0.2), |x| body.run(x));
+            let mut creak = Biquad::new(Pass::Band, jitter(1800.0, 0.2), 3.0);
+            crackle(&mut b, rng, 0.01, 0.05, 120.0, 0.6 * weight, |x| creak.run(x));
+        }
+    }
+    if land {
+        let mut gear = Biquad::new(Pass::Band, jitter(3800.0, 0.15), 4.0);
+        crackle(&mut b, rng, jitter(0.03, 0.3), jitter(0.14, 0.2), 180.0, 1.6, |x| gear.run(x));
+    }
+    let mut b = finish(b, 1.0);
+    drive(&mut b, 1.3);
+    finish(b, if land { 0.85 } else { 0.6 })
 }
 
 fn synth() -> Vec<(Sfx, Vec<f32>)> {
@@ -427,44 +673,6 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
     let rng = &mut rng;
     let mut out = Vec::new();
 
-    let rifle = Gun {
-        len: 0.75,
-        crack: 1.2,
-        crack_decay: 0.0015,
-        body_freq: 1500.0,
-        body_decay: 0.035,
-        boom_freq: 300.0,
-        boom: 3.0,
-        boom_decay: 0.06,
-        thump_hi: 150.0,
-        thump_lo: 55.0,
-        thump: 0.9,
-        thump_decay: 0.07,
-        tail_freq: 900.0,
-        tail: 1.4,
-        tail_decay: 0.22,
-        drive: 2.2,
-        echoes: &[(0.09, 0.25), (0.21, 0.12)],
-    };
-    let smg = Gun {
-        len: 0.4,
-        crack: 1.0,
-        crack_decay: 0.001,
-        body_freq: 2200.0,
-        body_decay: 0.022,
-        boom_freq: 400.0,
-        boom: 2.0,
-        boom_decay: 0.03,
-        thump_hi: 200.0,
-        thump_lo: 80.0,
-        thump: 0.6,
-        thump_decay: 0.04,
-        tail_freq: 1300.0,
-        tail: 1.0,
-        tail_decay: 0.1,
-        drive: 2.5,
-        echoes: &[(0.07, 0.15)],
-    };
     let shotgun = Gun {
         len: 0.8,
         crack: 1.0,
@@ -503,71 +711,25 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         drive: 2.5,
         echoes: &[(0.15, 0.35), (0.34, 0.2), (0.6, 0.1)],
     };
-    for _ in 0..4 {
-        out.push((Sfx::Shot(WeaponKind::Rifle), finish(gun(rng, &rifle), 0.95)));
-        out.push((Sfx::Shot(WeaponKind::Smg), finish(gun(rng, &smg), 0.9)));
-    }
+    // Launchers have no recording: a deep synthesized thump for the grenade tube, a long crack for the rocket.
     for _ in 0..3 {
-        let blast = finish(gun(rng, &shotgun), 1.0);
-        let mut pump = vec![0.0; blast.len()];
-        let t = jitter(0.45, 0.05);
-        click(&mut pump, rng, t, 0.6, 3000.0);
-        scrape(&mut pump, rng, t + 0.01, 1.0, 1500.0, 0.08);
-        click(&mut pump, rng, t + 0.13, 1.0, 2500.0);
-        scrape(&mut pump, rng, t + 0.14, 0.8, 1700.0, 0.06);
-        out.push((Sfx::Shot(WeaponKind::Shotgun), add_mech(blast, pump, 0.25)));
-
+        out.push((Sfx::Shot(WeaponKind::GrenadeLauncher), finish(gun(rng, &shotgun), 0.95)));
         let mut buf = gun(rng, &sniper);
         // The supersonic N-wave: a sharp jump up, a ramp down, a jump back.
         for (j, x) in buf.iter_mut().take(idx(0.0008)).enumerate() {
             *x += 0.8 * (1.0 - 2.0 * j as f32 / idx(0.0008) as f32);
         }
-        let blast = finish(buf, 1.0);
-        let mut bolt = vec![0.0; blast.len()];
-        let t = jitter(0.8, 0.05);
-        click(&mut bolt, rng, t, 0.7, 3400.0);
-        scrape(&mut bolt, rng, t + 0.06, 1.0, 1800.0, 0.09);
-        scrape(&mut bolt, rng, t + 0.2, 0.9, 2000.0, 0.08);
-        click(&mut bolt, rng, t + 0.29, 1.0, 2800.0);
-        out.push((Sfx::Shot(WeaponKind::Sniper), add_mech(blast, bolt, 0.22)));
+        out.push((Sfx::Shot(WeaponKind::Rocket), finish(buf, 0.95)));
     }
 
     for kind in WeaponKind::EVERY {
         let r = kind.stats().reload;
-        let mut buf = vec![0.0; idx(r + 0.15)];
-        let b = &mut buf;
-        if kind == WeaponKind::Shotgun {
-            let shells = kind.stats().mag;
-            for i in 0..shells {
-                let t = 0.15 + i as f32 * 0.7 * r / shells as f32 + rng.f32() * 0.03;
-                scrape(b, rng, t, 0.8, jitter(1600.0, 0.1), 0.05);
-                click(b, rng, t + 0.04, 0.6, jitter(2200.0, 0.1));
-            }
-            let t = 0.85 * r;
-            click(b, rng, t, 0.6, 3000.0);
-            scrape(b, rng, t + 0.01, 1.2, 1500.0, 0.08);
-            click(b, rng, t + 0.12, 1.0, 2500.0);
-        } else {
-            click(b, rng, 0.06, 0.8, 3200.0);
-            scrape(b, rng, 0.09, 1.0, 1400.0, 0.12);
-            scrape(b, rng, 0.45 * r - 0.1, 0.8, 1200.0, 0.1);
-            click(b, rng, 0.45 * r, 1.0, 2600.0);
-            thump(b, 0.45 * r, 420.0, 250.0, 0.01, 0.6, 0.02);
-            if kind == WeaponKind::Sniper {
-                let t = 0.72 * r;
-                click(b, rng, t, 0.7, 3400.0);
-                scrape(b, rng, t + 0.06, 1.0, 1800.0, 0.09);
-                scrape(b, rng, t + 0.2, 0.9, 2000.0, 0.08);
-                click(b, rng, t + 0.29, 1.0, 2800.0);
-            } else {
-                let t = 0.8 * r;
-                click(b, rng, t, 0.7, 3800.0);
-                scrape(b, rng, t + 0.01, 0.8, 2500.0, 0.06);
-                click(b, rng, t + 0.09, 1.0, 2900.0);
-                thump(b, t + 0.09, 500.0, 300.0, 0.01, 0.5, 0.02);
-            }
+        let mut buf = vec![0.0; idx(r + 0.4)];
+        let p = reload_pitch(kind);
+        for (at, beat) in reload_beats(kind) {
+            reload_beat(&mut buf, rng, at * r, beat, p);
         }
-        out.push((Sfx::Reload(kind), finish(buf, 0.8)));
+        out.push((Sfx::Reload(kind), finish(buf, 0.85)));
     }
 
     for _ in 0..3 {
@@ -623,26 +785,15 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         drive(&mut b, 2.0);
         out.push((Sfx::Head, finish(b, 0.92)));
     }
-    for base in [100.0, 125.0, 145.0] {
+    for vowel in [(520.0, 950.0), (600.0, 1150.0), (450.0, 850.0)] {
         let mut b = vec![0.0; idx(0.85)];
-        let (mut f1, mut f2, mut f3) = (
-            Biquad::new(Pass::Band, jitter(650.0, 0.1), 5.0),
-            Biquad::new(Pass::Band, jitter(1100.0, 0.1), 6.0),
-            Biquad::new(Pass::Band, 2400.0, 8.0),
-        );
-        let dur = jitter(0.2, 0.15);
-        let (mut phase, release) = (0.0f32, decay_factor(0.03));
-        let mut tail = 1.0;
-        for (j, x) in b.iter_mut().take(idx(dur + 0.15)).enumerate() {
-            let t = j as f32 / SR;
-            phase = (phase + base * (1.0 - 0.2 * t / dur) * (1.0 + 0.03 * (rng.f32() - 0.5)) / SR).fract();
-            let src = 2.0 * phase - 1.0 + 0.3 * (rng.f32() * 2.0 - 1.0);
-            if t > dur {
-                tail *= release;
-            }
-            let env = (t / 0.02).min(1.0) * tail;
-            *x += (f1.run(src) + 0.6 * f2.run(src) + 0.25 * f3.run(src)) * env * 4.0;
-        }
+        // The wind knocked out: a short breathy push through two vowel formants. A buzzing voice read as a robot.
+        let (mut f1, mut f2) = (Biquad::new(Pass::Band, jitter(vowel.0, 0.08), 4.0), Biquad::new(Pass::Band, jitter(vowel.1, 0.08), 5.0));
+        let dur = jitter(0.16, 0.2);
+        noise(&mut b, rng, 0.0, 9.0, 0.012, dur * 0.45, |x| f1.run(x) + 0.7 * f2.run(x));
+        let mut hiss = Biquad::new(Pass::High, 2500.0, 0.7);
+        noise(&mut b, rng, 0.0, 0.1, 0.004, 0.05, |x| hiss.run(x));
+        thump(&mut b, 0.0, 150.0, 60.0, 0.015, 0.8, 0.07);
         let t = dur + jitter(0.06, 0.3);
         thump(&mut b, t, 80.0, 38.0, 0.03, 1.0, 0.12);
         let mut lp = Biquad::new(Pass::Low, 300.0, 0.8);
@@ -668,23 +819,16 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         crackle(&mut b, rng, 0.01, 0.1, 250.0, 3.0, |x| gear.run(x));
         out.push((Sfx::Jump, finish(b, 0.7)));
     }
-    for _ in 0..3 {
-        let mut b = vec![0.0; idx(0.4)];
-        thump(&mut b, 0.0, jitter(100.0, 0.1), 42.0, 0.02, 1.0, 0.08);
-        let mut lp = Biquad::new(Pass::Low, jitter(350.0, 0.15), 0.8);
-        noise(&mut b, rng, 0.0, 4.0, 0.002, 0.05, |x| lp.run(x));
-        let mut gravel = Biquad::new(Pass::Band, jitter(2800.0, 0.15), 2.0);
-        crackle(&mut b, rng, 0.0, 0.1, 600.0, 3.0, |x| gravel.run(x));
-        let mut gear = Biquad::new(Pass::Band, 4000.0, 5.0);
-        crackle(&mut b, rng, 0.02, 0.15, 200.0, 2.5, |x| gear.run(x));
-        let mut b = finish(b, 1.0);
-        drive(&mut b, 1.5);
-        out.push((Sfx::Land, finish(b, 0.9)));
+    for m in [Material::Earth, Material::Concrete, Material::Metal, Material::Wood, Material::Brick] {
+        for _ in 0..4 {
+            out.push((Sfx::Land(m), footfall(rng, m, true)));
+            out.push((Sfx::Step(m), footfall(rng, m, false)));
+        }
     }
     for _ in 0..3 {
         let mut b = vec![0.0; idx(0.34)];
-        let mut hiss = Biquad::new(Pass::Band, jitter(2600.0, 0.1), 0.6);
-        let mut air = Biquad::new(Pass::High, 5000.0, 0.7);
+        let mut hiss = Biquad::new(Pass::Band, jitter(1100.0, 0.1), 0.7);
+        let mut air = Biquad::new(Pass::Band, 2400.0, 0.8);
         let mut rumble = Biquad::new(Pass::Low, jitter(160.0, 0.15), 0.9);
         let mut flutter = Biquad::new(Pass::Low, 35.0, 0.7);
         let release = decay_factor(0.04);
@@ -696,7 +840,7 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
             }
             let env = (t / 0.02).min(1.0) * tail * (1.0 + 10.0 * flutter.run(rng.f32() * 2.0 - 1.0));
             let w = rng.f32() * 2.0 - 1.0;
-            *x = (hiss.run(w) + 0.3 * air.run(w) + 3.0 * rumble.run(rng.f32() * 2.0 - 1.0)) * env;
+            *x = (hiss.run(w) + 0.12 * air.run(w) + 4.0 * rumble.run(rng.f32() * 2.0 - 1.0)) * env;
         }
         out.push((Sfx::Jet, finish(b, 0.8)));
     }
@@ -729,6 +873,187 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         click(&mut b, rng, 0.018, 0.3, 3100.0);
         out.push((Sfx::Empty, finish(b, 0.7)));
     }
+    {
+        let mut b = vec![0.0; idx(0.16)];
+        thump(&mut b, 0.0, 1850.0, 1850.0, 1.0, 1.0, 0.045);
+        thump(&mut b, 0.0, 5550.0, 5550.0, 1.0, 0.18, 0.03);
+        thump(&mut b, 0.0, 925.0, 925.0, 1.0, 0.25, 0.06);
+        out.push((Sfx::Beep, finish(b, 0.7)));
+    }
+    {
+        let mut b = vec![0.0; idx(0.09)];
+        thump(&mut b, 0.0, 2600.0, 2600.0, 1.0, 0.8, 0.018);
+        thump(&mut b, 0.0, 3900.0, 3900.0, 1.0, 0.3, 0.012);
+        click(&mut b, rng, 0.0, 0.5, 1800.0);
+        out.push((Sfx::Tick, finish(b, 0.7)));
+    }
+    {
+        let mut b = vec![0.0; idx(0.7)];
+        metal(&mut b, rng, 0.0, 0.7, 3300.0, 0.22);
+        thump(&mut b, 0.0, 140.0, 60.0, 0.05, 0.9, 0.08);
+        click(&mut b, rng, 0.0, 0.8, 2400.0);
+        knock(&mut b, rng, 0.005, 0.5, 900.0);
+        out.push((Sfx::Headshot, finish(b, 0.8)));
+    }
+    for _ in 0..3 {
+        // Gear rustle, then the new gun's grip slapped into the hand and a safety click.
+        let mut b = vec![0.0; idx(0.3)];
+        let mut cloth = Biquad::new(Pass::Band, jitter(900.0, 0.2), 0.8);
+        noise(&mut b, rng, 0.0, 1.4, 0.03, 0.06, |x| cloth.run(x));
+        let t = jitter(0.12, 0.2);
+        thump(&mut b, t, 300.0, 160.0, 0.01, 0.7, 0.025);
+        click(&mut b, rng, t + 0.01, 0.6, jitter(2400.0, 0.1));
+        click(&mut b, rng, t + jitter(0.09, 0.2), 0.8, jitter(3300.0, 0.1));
+        out.push((Sfx::Switch, finish(b, 0.7)));
+    }
+    {
+        // Lub-dub, low and muffled.
+        let mut b = vec![0.0; idx(0.5)];
+        thump(&mut b, 0.0, 70.0, 45.0, 0.03, 1.0, 0.07);
+        thump(&mut b, 0.17, 62.0, 40.0, 0.03, 0.7, 0.07);
+        let mut lp = Biquad::new(Pass::Low, 160.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.5, 0.005, 0.05, |x| lp.run(x));
+        out.push((Sfx::Heart, finish(b, 0.8)));
+    }
+    for _ in 0..4 {
+        // The supersonic snap, then a hiss that falls in pitch as the bullet goes away.
+        let mut b = vec![0.0; idx(0.32)];
+        click(&mut b, rng, 0.0, 0.9, jitter(3600.0, 0.1));
+        let (hi, lo, n) = (jitter(5200.0, 0.15), jitter(1300.0, 0.15), idx(0.25) as f32);
+        let mut bp = Biquad::new(Pass::Band, hi, 2.5);
+        let mut j = 0.0;
+        noise(&mut b, rng, 0.005, 2.4, 0.04, 0.07, |x| {
+            bp.set(Pass::Band, hi + (lo - hi) * (j / n).min(1.0).sqrt(), 2.5);
+            j += 1.0;
+            bp.run(x)
+        });
+        out.push((Sfx::Whiz, finish(b, 0.8)));
+    }
+    {
+        // Two close tones that beat slowly, fading over two seconds.
+        let mut b = vec![0.0; idx(2.2)];
+        thump(&mut b, 0.0, 3950.0, 3950.0, 1.0, 0.5, 0.9);
+        thump(&mut b, 0.0, 4010.0, 4010.0, 1.0, 0.35, 0.7);
+        out.push((Sfx::Ring, finish(b, 0.6)));
+    }
+    for _ in 0..3 {
+        // The crash, then splinters ringing as they land.
+        let mut b = vec![0.0; idx(0.9)];
+        let mut hp = Biquad::new(Pass::High, 3800.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.6, 0.0, 0.05, |x| hp.run(x));
+        for _ in 0..18 {
+            let t = 0.01 + fastrand::f32().powf(1.8) * 0.7;
+            let f = jitter(5200.0, 0.35);
+            thump(&mut b, t, f, f, 1.0, 0.22 * (1.0 - t), jitter(0.03, 0.4));
+        }
+        out.push((Sfx::Glass, finish(b, 0.8)));
+    }
+    for _ in 0..3 {
+        let mut b = vec![0.0; idx(0.45)];
+        let mut bp = Biquad::new(Pass::Band, jitter(1800.0, 0.2), 0.7);
+        noise(&mut b, rng, 0.0, 1.4, 0.06, 0.12, |x| bp.run(x));
+        let mut twigs = Biquad::new(Pass::Band, 3500.0, 2.0);
+        crackle(&mut b, rng, 0.0, 0.3, 200.0, 1.0, |x| twigs.run(x));
+        out.push((Sfx::Rustle, finish(b, 0.7)));
+    }
+    for _ in 0..3 {
+        let mut b = vec![0.0; idx(1.8)];
+        thump(&mut b, 0.0, jitter(130.0, 0.1), 32.0, 0.08, 1.0, 0.35);
+        let mut lp = Biquad::new(Pass::Low, jitter(900.0, 0.15), 0.7);
+        noise(&mut b, rng, 0.0, 1.3, 0.003, 0.28, |x| lp.run(x));
+        let mut hp = Biquad::new(Pass::High, 2500.0, 0.7);
+        noise(&mut b, rng, 0.0, 0.7, 0.0005, 0.018, |x| hp.run(x));
+        let mut rumble = Biquad::new(Pass::Low, 260.0, 0.7);
+        noise(&mut b, rng, 0.05, 0.5, 0.1, 0.45, |x| rumble.run(x));
+        drive(&mut b, 2.0);
+        echo(&mut b, &[(0.13, 0.3), (0.32, 0.15)]);
+        out.push((Sfx::Blast, finish(b, 0.95)));
+    }
+    {
+        let mut b = vec![0.0; idx(9.0)];
+        thump(&mut b, 0.0, 90.0, 20.0, 0.25, 1.0, 1.3);
+        // A sub drop under it, felt more than heard.
+        thump(&mut b, 0.0, 45.0, 14.0, 0.6, 0.9, 2.4);
+        let mut lp = Biquad::new(Pass::Low, 450.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.4, 0.004, 1.2, |x| lp.run(x));
+        // Debris raining down for seconds after.
+        let mut fall = Biquad::new(Pass::Band, 1200.0, 0.9);
+        crackle(&mut b, rng, 1.2, 4.5, 60.0, 0.7, |x| fall.run(x));
+        let mut mid = Biquad::new(Pass::Low, 1800.0, 0.7);
+        noise(&mut b, rng, 0.0, 0.9, 0.002, 0.35, |x| mid.run(x));
+        let mut hp = Biquad::new(Pass::High, 2200.0, 0.7);
+        noise(&mut b, rng, 0.0, 0.6, 0.0005, 0.03, |x| hp.run(x));
+        let mut rumble = Biquad::new(Pass::Low, 160.0, 0.7);
+        noise(&mut b, rng, 0.2, 0.9, 0.5, 2.2, |x| rumble.run(x));
+        drive(&mut b, 2.4);
+        echo(&mut b, &[(0.28, 0.4), (0.65, 0.3), (1.2, 0.25), (2.1, 0.18), (3.4, 0.1)]);
+        out.push((Sfx::BombBlast, finish(b, 0.97)));
+    }
+    {
+        let mut b = vec![0.0; idx(3.4)];
+        let mut lp = Biquad::new(Pass::Low, 900.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.5, 0.0, 0.03, |x| lp.run(x));
+        metal(&mut b, rng, 0.0, 0.5, 2200.0, 0.03);
+        // The hiss swells as the can vents, then thins out.
+        let mut hiss = Biquad::new(Pass::High, 2800.0, 0.6);
+        let mut body = Biquad::new(Pass::Band, 1500.0, 0.8);
+        let mut flutter = Biquad::new(Pass::Low, 12.0, 0.7);
+        for (j, x) in b.iter_mut().enumerate().skip(idx(0.05)) {
+            let t = j as f32 / SR - 0.05;
+            let env = (t / 0.15).min(1.0) * (-t / 1.4).exp() * (1.0 + 6.0 * flutter.run(rng.f32() * 2.0 - 1.0));
+            let w = rng.f32() * 2.0 - 1.0;
+            *x += (hiss.run(w) * 0.5 + body.run(w) * 0.6) * env * 0.5;
+        }
+        out.push((Sfx::Smoke, finish(b, 0.8)));
+    }
+    {
+        let mut b = vec![0.0; idx(1.6)];
+        metal(&mut b, rng, 0.0, 0.35, 3100.0, 0.02);
+        let mut hiss = Biquad::new(Pass::High, 3500.0, 0.6);
+        for (j, x) in b.iter_mut().enumerate() {
+            let t = j as f32 / SR;
+            *x += hiss.run(rng.f32() * 2.0 - 1.0) * (t / 0.04).min(1.0) * (-t / 0.5).exp() * 0.6;
+        }
+        out.push((Sfx::Vent, finish(b, 0.7)));
+    }
+    for _ in 0..2 {
+        let mut b = vec![0.0; idx(3.2)];
+        let mut rumble = Biquad::new(Pass::Low, 220.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.0, 0.25, 1.1, |x| rumble.run(x));
+        for k in 0..40 {
+            let t = k as f32 * 0.05 + rng.f32() * 0.08;
+            let f0 = 180.0 + rng.f32() * 500.0;
+            knock(&mut b, rng, t, 0.35 * (-t / 1.2).exp(), f0);
+        }
+        for k in 0..6 {
+            rustle(&mut b, rng, 0.3 + k as f32 * 0.25, 0.3);
+        }
+        drive(&mut b, 1.6);
+        out.push((Sfx::Collapse, finish(b, 0.9)));
+    }
+    for v in 0..8 {
+        let mut b = vec![0.0; idx(3.0)];
+        if v < 2 {
+            let mut lp = Biquad::new(Pass::Low, 160.0, 0.7);
+            noise(&mut b, rng, 0.0, 4.0, 0.02, jitter(0.5, 0.2), |x| lp.run(x));
+            thump(&mut b, 0.0, 70.0, 32.0, 0.1, 0.8, 0.4);
+        } else {
+            let auto = v % 2 == 0;
+            let shots = if auto { 3 + rng.usize(..6) } else { 1 + rng.usize(..3) };
+            let gap = if auto { jitter(0.1, 0.15) } else { jitter(0.55, 0.3) };
+            for k in 0..shots {
+                let t = 0.05 + k as f32 * gap * jitter(1.0, 0.1);
+                let mut lp = Biquad::new(Pass::Low, jitter(700.0, 0.2), 0.7);
+                noise(&mut b, rng, t, 3.0, 0.0, 0.04, |x| lp.run(x));
+                thump(&mut b, t, 150.0, 60.0, 0.02, 0.5, 0.06);
+            }
+        }
+        // Walls far away answer late and dark.
+        echo(&mut b, &[(jitter(0.3, 0.2), 0.45), (jitter(0.65, 0.2), 0.3), (jitter(1.1, 0.2), 0.18)]);
+        let (mut lp1, mut lp2) = (Biquad::new(Pass::Low, 1200.0, 0.7), Biquad::new(Pass::Low, 1200.0, 0.7));
+        b.iter_mut().for_each(|x| *x = lp2.run(lp1.run(*x)));
+        out.push((Sfx::Distant, finish(b, 0.6)));
+    }
     out
 }
 
@@ -756,12 +1081,196 @@ mod tests {
 }
 
 /// Weapons without their own recording borrow the closest one.
-fn shot_sound(kind: WeaponKind) -> WeaponKind {
+/// One step of a reload, timed as a part of the reload time.
+#[derive(Clone, Copy)]
+enum Beat {
+    Release,
+    MagOut,
+    MagDrop,
+    Pouch,
+    MagIn,
+    Slap,
+    Charge,
+    ChargeRelease,
+    SlideRelease,
+    BoltUp,
+    BoltBack,
+    BoltForward,
+    BoltDown,
+    Shell,
+    PumpBack,
+    PumpForward,
+    CylinderOut,
+    Eject,
+    SpeedLoad,
+    CylinderIn,
+    CoverOpen,
+    BeltIn,
+    CoverClose,
+    BreakOpen,
+    ShellsOut,
+    BreakClose,
+    TubeIn,
+    TubeLock,
+}
+
+fn reload_beats(kind: WeaponKind) -> Vec<(f32, Beat)> {
+    use Beat::*;
     match kind {
-        WeaponKind::Lmg | WeaponKind::Dmr => WeaponKind::Rifle,
-        WeaponKind::Pistol | WeaponKind::Revolver | WeaponKind::MachinePistol => WeaponKind::Smg,
-        WeaponKind::SawnOff | WeaponKind::GrenadeLauncher | WeaponKind::Mortar => WeaponKind::Shotgun,
-        WeaponKind::Rocket => WeaponKind::Sniper,
-        k => k,
+        WeaponKind::Rifle | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug => vec![(0.06, Release), (0.12, MagOut), (0.3, MagDrop), (0.38, Pouch), (0.58, MagIn), (0.66, Slap), (0.8, Charge), (0.9, ChargeRelease)],
+        WeaponKind::Smg | WeaponKind::Vector => vec![(0.06, Release), (0.12, MagOut), (0.3, MagDrop), (0.38, Pouch), (0.6, MagIn), (0.78, Charge), (0.87, ChargeRelease)],
+        WeaponKind::Pistol | WeaponKind::MachinePistol => vec![(0.08, Release), (0.14, MagOut), (0.32, MagDrop), (0.4, Pouch), (0.62, MagIn), (0.7, Slap), (0.86, SlideRelease)],
+        WeaponKind::Lmg | WeaponKind::Minigun => vec![(0.08, CoverOpen), (0.18, MagOut), (0.32, MagDrop), (0.42, Pouch), (0.58, MagIn), (0.68, BeltIn), (0.8, CoverClose), (0.88, Charge), (0.94, ChargeRelease)],
+        WeaponKind::Sniper => vec![(0.06, BoltUp), (0.12, BoltBack), (0.22, Release), (0.26, MagOut), (0.4, MagDrop), (0.48, Pouch), (0.64, MagIn), (0.8, BoltForward), (0.88, BoltDown)],
+        WeaponKind::Shotgun => {
+            let shells = kind.stats().mag as usize;
+            let mut beats: Vec<(f32, Beat)> = (0..shells)
+                .flat_map(|i| {
+                    let t = 0.06 + i as f32 * 0.68 / shells as f32;
+                    [(t, Pouch), (t + 0.3 / shells as f32, Shell)]
+                })
+                .collect();
+            beats.extend([(0.82, PumpBack), (0.9, PumpForward)]);
+            beats
+        }
+        WeaponKind::SawnOff => vec![(0.08, BreakOpen), (0.18, ShellsOut), (0.34, Pouch), (0.5, Shell), (0.62, Shell), (0.82, BreakClose)],
+        WeaponKind::Revolver => vec![(0.08, CylinderOut), (0.2, Eject), (0.4, Pouch), (0.62, SpeedLoad), (0.84, CylinderIn)],
+        WeaponKind::GrenadeLauncher => vec![(0.08, BreakOpen), (0.18, ShellsOut), (0.36, Pouch), (0.58, TubeIn), (0.82, BreakClose)],
+        WeaponKind::Rocket => vec![(0.14, Pouch), (0.48, TubeIn), (0.78, TubeLock)],
     }
 }
+
+/// Bigger guns have bigger, lower parts.
+fn reload_pitch(kind: WeaponKind) -> f32 {
+    match kind {
+        WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver => 1.25,
+        WeaponKind::Smg | WeaponKind::Vector => 1.12,
+        WeaponKind::Rifle | WeaponKind::Dmr | WeaponKind::Sniper | WeaponKind::Ak | WeaponKind::Aug => 1.0,
+        WeaponKind::Shotgun | WeaponKind::SawnOff | WeaponKind::Lmg | WeaponKind::Minigun => 0.88,
+        WeaponKind::GrenadeLauncher | WeaponKind::Rocket => 0.72,
+    }
+}
+
+fn reload_beat(b: &mut [f32], rng: &mut Rng, t: f32, beat: Beat, p: f32) {
+    match beat {
+        Beat::Release => metal(b, rng, t, 0.45, 3200.0 * p, 0.015),
+        Beat::MagOut => {
+            slide(b, rng, t, 0.1, 0.5, 1100.0 * p, 800.0 * p);
+            knock(b, rng, t + 0.09, 0.3, 500.0 * p);
+        }
+        Beat::MagDrop => {
+            thump(b, t, 170.0, 85.0, 0.01, 0.3, 0.03);
+            knock(b, rng, t, 0.45, 380.0 * p);
+            metal(b, rng, t + 0.005, 0.18, 2100.0 * p, 0.03);
+            knock(b, rng, t + 0.09, 0.15, 420.0 * p);
+        }
+        Beat::Pouch => rustle(b, rng, t, 0.35),
+        Beat::MagIn => {
+            slide(b, rng, t - 0.05, 0.05, 0.4, 900.0 * p, 1300.0 * p);
+            knock(b, rng, t, 1.0, 440.0 * p);
+            metal(b, rng, t + 0.004, 0.75, 2600.0 * p, 0.03);
+        }
+        Beat::Slap => {
+            thump(b, t, 300.0, 150.0, 0.008, 0.7, 0.02);
+            let mut lp = Biquad::new(Pass::Low, 2200.0, 0.7);
+            noise(b, rng, t, 1.5, 0.0, 0.008, |x| lp.run(x));
+            metal(b, rng, t + 0.003, 0.35, 2400.0 * p, 0.02);
+        }
+        Beat::Charge => {
+            metal(b, rng, t, 0.4, 2900.0 * p, 0.01);
+            slide(b, rng, t + 0.01, 0.09, 0.55, 1500.0 * p, 2300.0 * p);
+        }
+        Beat::ChargeRelease => {
+            slide(b, rng, t - 0.03, 0.03, 0.4, 2300.0 * p, 1600.0 * p);
+            metal(b, rng, t, 1.0, 2700.0 * p, 0.06);
+            knock(b, rng, t, 0.7, 650.0 * p);
+        }
+        Beat::SlideRelease => {
+            slide(b, rng, t - 0.025, 0.025, 0.35, 2600.0 * p, 1800.0 * p);
+            metal(b, rng, t, 1.0, 3100.0 * p, 0.05);
+            knock(b, rng, t, 0.5, 800.0 * p);
+        }
+        Beat::BoltUp => metal(b, rng, t, 0.55, 2500.0 * p, 0.025),
+        Beat::BoltBack => {
+            slide(b, rng, t, 0.13, 0.7, 1900.0 * p, 1300.0 * p);
+            metal(b, rng, t + 0.13, 0.6, 2200.0 * p, 0.03);
+        }
+        Beat::BoltForward => {
+            slide(b, rng, t - 0.11, 0.11, 0.6, 1300.0 * p, 2000.0 * p);
+            metal(b, rng, t, 0.8, 2400.0 * p, 0.04);
+        }
+        Beat::BoltDown => {
+            metal(b, rng, t, 1.0, 2300.0 * p, 0.05);
+            knock(b, rng, t, 0.6, 600.0 * p);
+        }
+        Beat::Shell => {
+            slide(b, rng, t - 0.04, 0.04, 0.3, 1500.0 * p, 1900.0 * p);
+            knock(b, rng, t, 0.55, 850.0 * p);
+            metal(b, rng, t + 0.005, 0.35, 2300.0 * p, 0.02);
+        }
+        Beat::PumpBack => {
+            slide(b, rng, t - 0.07, 0.07, 0.6, 900.0 * p, 1400.0 * p);
+            metal(b, rng, t, 0.8, 1800.0 * p, 0.04);
+            knock(b, rng, t, 0.5, 420.0 * p);
+        }
+        Beat::PumpForward => {
+            slide(b, rng, t - 0.06, 0.06, 0.6, 1400.0 * p, 1000.0 * p);
+            metal(b, rng, t, 1.0, 2100.0 * p, 0.07);
+            knock(b, rng, t, 0.8, 480.0 * p);
+        }
+        Beat::CylinderOut => {
+            metal(b, rng, t, 0.6, 2900.0 * p, 0.02);
+            metal(b, rng, t + 0.05, 0.5, 2000.0 * p, 0.05);
+        }
+        Beat::Eject => {
+            slide(b, rng, t, 0.06, 0.4, 1600.0, 2400.0);
+            casings(b, rng, t, 6);
+        }
+        Beat::SpeedLoad => {
+            knock(b, rng, t, 0.5, 900.0);
+            let mut ring = Biquad::new(Pass::Band, 4200.0, 6.0);
+            crackle(b, rng, t, 0.05, 600.0, 1.2, |x| ring.run(x));
+        }
+        Beat::CylinderIn => {
+            metal(b, rng, t, 1.0, 2500.0 * p, 0.05);
+            let mut ratchet = Biquad::new(Pass::Band, 3600.0, 5.0);
+            crackle(b, rng, t + 0.03, 0.18, 90.0, 1.5, |x| ratchet.run(x));
+        }
+        Beat::CoverOpen => {
+            metal(b, rng, t, 0.6, 2600.0 * p, 0.02);
+            metal(b, rng, t + 0.05, 0.7, 1500.0 * p, 0.06);
+        }
+        Beat::BeltIn => {
+            let mut links = Biquad::new(Pass::Band, 3200.0, 3.0);
+            crackle(b, rng, t, 0.25, 220.0, 2.5, |x| links.run(x));
+            knock(b, rng, t + 0.2, 0.4, 700.0);
+        }
+        Beat::CoverClose => {
+            knock(b, rng, t, 1.0, 380.0 * p);
+            metal(b, rng, t + 0.004, 0.9, 1600.0 * p, 0.08);
+        }
+        Beat::BreakOpen => {
+            metal(b, rng, t, 0.6, 2400.0 * p, 0.02);
+            metal(b, rng, t + 0.06, 0.6, 1200.0 * p, 0.07);
+        }
+        Beat::ShellsOut => {
+            slide(b, rng, t, 0.05, 0.3, 1500.0, 1900.0);
+            knock(b, rng, t + 0.3, 0.35, 750.0);
+            knock(b, rng, t + 0.36, 0.25, 820.0);
+        }
+        Beat::BreakClose => {
+            knock(b, rng, t, 1.0, 420.0 * p);
+            metal(b, rng, t + 0.003, 1.0, 1900.0 * p, 0.07);
+        }
+        Beat::TubeIn => {
+            slide(b, rng, t - 0.22, 0.22, 0.6, 380.0, 700.0);
+            thump(b, t, 220.0, 110.0, 0.02, 0.9, 0.05);
+            knock(b, rng, t, 0.9, 260.0);
+        }
+        Beat::TubeLock => {
+            metal(b, rng, t, 0.9, 1300.0 * p, 0.09);
+            knock(b, rng, t, 0.6, 350.0);
+        }
+    }
+}
+

@@ -25,7 +25,7 @@ pub struct BloodPlugin;
 impl Plugin for BloodPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup)
-            .add_systems(Update, (spawn_from_events, update_drops, update_drips).chain());
+            .add_systems(Update, (spawn_from_events, update_drops, update_drips, clear_loose_splats).chain());
     }
 }
 
@@ -312,6 +312,23 @@ fn update_drips(
             continue;
         }
         i += 1;
+    }
+}
+
+/// A blast or a falling building can take away what a stain was on. Such stains go.
+fn clear_loose_splats(sim: Res<Sim>, mut blood: ResMut<Blood>, mut splats: Query<(Entity, &Transform, &mut Visibility), With<Splat>>, mut seen: Local<(u64, u32)>) {
+    let map = &sim.0.map;
+    if *seen == (map.seed, map.revision) {
+        return;
+    }
+    *seen = (map.seed, map.revision);
+    for (entity, tf, mut vis) in &mut splats {
+        let c = tf.translation.truncate();
+        let on_terrain = [Vec2::ZERO, Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y].iter().any(|&d| solid(map, c + d * 3.0));
+        if *vis != Visibility::Hidden && !on_terrain {
+            *vis = Visibility::Hidden;
+            blood.drips.retain(|d| d.entity != entity);
+        }
     }
 }
 

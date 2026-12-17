@@ -194,30 +194,82 @@ fn platform_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
     return col * ao;
 }
 
-fn interior_color(p: vec2<f32>, d: f32) -> vec3<f32> {
+// Must match the storey height of houses in map.rs.
+const STOREY: f32 = 210.0;
+const WINDOW_EVERY: f32 = 150.0;
+const WINDOW: vec4<f32> = vec4<f32>(50.0, 85.0, 100.0, 165.0);
+const DAYLIGHT: vec3<f32> = vec3<f32>(0.95, 0.55, 0.30);
+
+// `d` is the height over the ground floor, `lx` the distance from the left wall.
+fn interior_color(p: vec2<f32>, d: f32, lx: f32) -> vec3<f32> {
+    let sd = d - STOREY * floor(d / STOREY);
+    let wx = lx - WINDOW_EVERY * floor(lx / WINDOW_EVERY);
+    let in_window = lx > 30.0 && wx > WINDOW.x && wx < WINDOW.z && sd > WINDOW.y && sd < WINDOW.w;
+    // Window frames: a dark sill and jambs, a cross bar, broken panes gone.
+    let frame = min(min(wx - WINDOW.x, WINDOW.z - wx), min(sd - WINDOW.y, WINDOW.w - sd));
+    let bars = min(abs(wx - (WINDOW.x + WINDOW.z) * 0.5), abs(sd - 128.0));
+    if in_window && frame > 3.0 && bars > 1.5 {
+        discard;
+    }
+
     // Plaster over brick. Where the plaster fell off, bricks show.
-    let plaster = vec3<f32>(0.050, 0.046, 0.041) * (0.75 + 0.45 * fbm(p * 0.02));
+    let stripes = 0.92 + 0.08 * step(0.5, fract(p.x / 14.0));
+    let upper = step(STOREY, d);
+    let paper = mix(vec3<f32>(0.075, 0.066, 0.050), vec3<f32>(0.060, 0.070, 0.064), upper) * mix(1.0, stripes, 0.7);
+    var plaster = paper * (0.7 + 0.5 * fbm(p * 0.02));
+    // A darker painted band at the bottom of each room, under a rail.
+    if sd < 55.0 {
+        plaster = vec3<f32>(0.040, 0.044, 0.040) * (0.8 + 0.3 * fbm(p * 0.05));
+    }
+    if abs(sd - 56.0) < 1.5 {
+        plaster = vec3<f32>(0.10, 0.075, 0.05);
+    }
+    // Where frames hung for years, the paper is still bright.
+    let cell = floor((lx + 75.0) / WINDOW_EVERY);
+    let hung = hash12(vec2<f32>(cell, floor(d / STOREY)));
+    let px = lx + 75.0 - (cell + 0.5) * WINDOW_EVERY;
+    if hung > 0.5 && abs(px) < 16.0 + 10.0 * hung && abs(sd - 120.0) < 12.0 + 8.0 * hung {
+        plaster *= 1.35;
+    }
+
     let row = floor(p.y / 12.0);
     let bx = fract((p.x + row * 13.0) / 26.0) * 26.0;
     let by = fract(p.y / 12.0) * 12.0;
-    var brick = vec3<f32>(0.060, 0.030, 0.020) * (0.7 + 0.5 * hash12(vec2<f32>(floor((p.x + row * 13.0) / 26.0), row)));
-    brick *= mix(0.4, 1.0, smoothstep(0.5, 1.5, min(min(bx, 26.0 - bx), by)));
-    let peel = smoothstep(0.58, 0.62, fbm(p * 0.012 + 3.1));
+    var brick = vec3<f32>(0.075, 0.034, 0.022) * (0.65 + 0.6 * hash12(vec2<f32>(floor((p.x + row * 13.0) / 26.0), row)));
+    brick *= mix(0.35, 1.0, smoothstep(0.5, 1.5, min(min(bx, 26.0 - bx), by)));
+    let peel_n = fbm(p * 0.012 + 3.1);
+    let peel = smoothstep(0.58, 0.6, peel_n);
     var col = mix(plaster, brick, peel);
-    // Soot climbs from the floor, ceilings are dark.
-    col *= mix(0.6, 1.0, smoothstep(0.0, 60.0, d)) * mix(1.0, 0.5, smoothstep(150.0, 380.0, d));
-    return col * 0.8;
-}
+    // The plaster edge casts a thin shadow on the brick.
+    col *= 1.0 - 0.5 * (smoothstep(0.55, 0.58, peel_n) - smoothstep(0.58, 0.6, peel_n));
 
-fn tunnel_color(p: vec2<f32>, d: f32) -> vec3<f32> {
-    var col = ground_color(p, 160.0 + d) * 0.5;
-    // Timber props every few metres with a beam on top.
-    let x = fract(p.x / 170.0) * 170.0;
-    let wood = vec3<f32>(0.055, 0.035, 0.020) * (0.7 + 0.4 * noise(vec2<f32>(p.x * 0.6, p.y * 0.04)));
-    if x < 14.0 || d > 104.0 {
-        col = wood * mix(0.6, 1.0, smoothstep(0.0, 3.0, min(x, 14.0 - x)));
+    // Bullet pocks and a few big cracks.
+    let pock = voronoi(p * 0.11);
+    if pock.y < 0.08 && pock.x < 0.16 {
+        col *= 0.3;
     }
-    return col;
+    let crack = abs(noise(p * 0.03) - 0.5);
+    col *= 1.0 - 0.6 * smoothstep(0.55, 0.75, noise(p * 0.008 + 9.0)) * (1.0 - smoothstep(0.0, 0.02, crack));
+
+    if in_window {
+        col = vec3<f32>(0.030, 0.020, 0.013) * (0.8 + 0.4 * noise(p * vec2<f32>(0.1, 0.6)));
+        col += DAYLIGHT * 0.05 * (1.0 - smoothstep(0.0, 1.5, frame));
+    }
+
+    // Soot climbs from each floor, the top of each room is dark.
+    col *= mix(0.55, 1.0, smoothstep(0.0, 50.0, sd)) * mix(1.0, 0.55, smoothstep(140.0, 205.0, sd));
+    // Daylight falls through each window and slants down the wall.
+    let drop = WINDOW.y - sd;
+    if drop > 0.0 && !in_window {
+        let sx = wx + drop * 0.45;
+        let edge = min(sx - WINDOW.x, WINDOW.z - sx);
+        let shaft = smoothstep(-4.0, 8.0, edge) * (1.0 - smoothstep(0.0, 95.0, drop));
+        col += DAYLIGHT * 0.035 * shaft * step(30.0, lx);
+    }
+    // Light from each window spreads round it.
+    let glow = length(vec2<f32>(wx - 75.0, (sd - 125.0) * 1.3));
+    col += DAYLIGHT * 0.022 * (1.0 - smoothstep(30.0, 110.0, glow)) * step(30.0, lx);
+    return col * 0.9;
 }
 
 fn wood_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
@@ -247,10 +299,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             rgb = vec3<f32>(0.8, 0.8, 0.75);
         }
         rgb *= 0.8 + 0.3 * noise(p * 0.5);
-    } else if in.uv.y < -2.5 {
-        rgb = tunnel_color(p, d);
     } else if in.uv.y < -1.5 {
-        rgb = interior_color(p, d);
+        rgb = interior_color(p, d, -2.0 - in.uv.y);
     } else if in.uv.y >= 10000.0 {
         rgb = wood_color(p, d, in.uv.y - 10000.0);
     } else if in.uv.y < 0.0 {

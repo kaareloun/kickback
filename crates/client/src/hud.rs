@@ -4,10 +4,10 @@ use bevy::{
     ui::{BackgroundGradient, ColorStop, Gradient, RadialGradient, RadialGradientShape, UiPosition},
     window::PrimaryWindow,
 };
-use kickback_sim::{BombState, Event, GRENADE_LIMIT, GrenadeKind, HitZone, Team, rules};
+use kickback_sim::{BombState, Event, GRENADE_LIMIT, GrenadeKind, HitZone, MAX_HEALTH, Team, rules};
 
 use crate::{
-    LocalPlayer, Sim, SimEvent,
+    LocalPlayer, NearMiss, Sim, SimEvent,
     camera::MainCamera,
 };
 
@@ -42,9 +42,10 @@ impl Plugin for HudPlugin {
 #[derive(Resource, Default)]
 struct Flash {
     hurt: f32,
+    /// Darkens the screen edges when bullets pass close.
+    suppressed: f32,
     hit: f32,
     kill: f32,
-    round: f32,
     round_winner: Option<Team>,
 }
 
@@ -66,6 +67,13 @@ struct ReloadBar;
 struct ReloadFill;
 #[derive(Component)]
 struct ScoreText(Team);
+
+/// "T" or "CT" next to a team's score, and its colour bar. Teams swap sides at half time.
+#[derive(Component)]
+struct SideLabel(Team);
+
+#[derive(Component)]
+struct SideBar(Team);
 #[derive(Component)]
 struct MoneyText;
 #[derive(Component)]
@@ -134,11 +142,13 @@ fn fill(color: Color) -> impl Bundle {
     (Node { width: percent(100), height: percent(100), ..default() }, BackgroundColor(color))
 }
 
-fn team_color(team: Team) -> Color {
-    match team {
-        Team::Red => RUST,
-        Team::Blue => SLATE,
-    }
+/// Terrorists are warm, counter-terrorists blue, whichever team is on that side.
+fn team_color(world: &kickback_sim::World, team: Team) -> Color {
+    if team == world.attackers { RUST } else { SLATE }
+}
+
+fn side_name(world: &kickback_sim::World, team: Team) -> &'static str {
+    if team == world.attackers { "T" } else { "CT" }
 }
 
 fn full_screen() -> Node {
@@ -231,18 +241,18 @@ fn setup(mut commands: Commands) {
             ..default()
         }))
         .with_children(|p| {
-            p.spawn(caps("RED", 13.0, RUST));
-            for (team, color) in [(Team::Red, RUST), (Team::Blue, SLATE)] {
+            p.spawn((SideLabel(Team::Red), caps("", 13.0, RUST)));
+            for team in [Team::Red, Team::Blue] {
                 p.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(3), ..default() })
                     .with_children(|p| {
                         p.spawn((ScoreText(team), text("0", 28.0, INK)));
-                        p.spawn((Node { width: px(22), height: px(2), ..default() }, BackgroundColor(color)));
+                        p.spawn((SideBar(team), Node { width: px(22), height: px(2), ..default() }, BackgroundColor(RUST)));
                     });
                 if team == Team::Red {
                     p.spawn(text(":", 22.0, DIM));
                 }
             }
-            p.spawn(caps("BLUE", 13.0, SLATE));
+            p.spawn((SideLabel(Team::Blue), caps("", 13.0, SLATE)));
         });
 
     commands
@@ -334,6 +344,7 @@ fn setup(mut commands: Commands) {
 fn read_events(
     mut commands: Commands,
     mut events: MessageReader<SimEvent>,
+    mut near_misses: MessageReader<NearMiss>,
     mut flash: ResMut<Flash>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
@@ -342,23 +353,23 @@ fn read_events(
 ) {
     let dt = time.delta_secs();
     flash.hurt = (flash.hurt - dt).max(0.0);
+    flash.suppressed = (flash.suppressed - dt * 0.8).max(0.0);
+    for miss in near_misses.read() {
+        flash.suppressed = (flash.suppressed + 0.25 * miss.closeness).min(1.0);
+    }
     flash.hit = (flash.hit - dt).max(0.0);
     flash.kill = (flash.kill - dt).max(0.0);
-    flash.round = (flash.round - dt).max(0.0);
 
     for SimEvent(event) in events.read() {
         match *event {
             Event::Hit { victim, .. } if victim == me.0 => flash.hurt = HURT_TIME,
             Event::Hit { attacker, .. } if attacker == me.0 => flash.hit = HIT_TIME,
-            Event::RoundOver { winner } => {
-                flash.round = rules::ROUND_OVER_SECONDS;
-                flash.round_winner = Some(winner);
-            }
+            Event::RoundOver { winner } => flash.round_winner = Some(winner),
             Event::Killed { victim, killer, weapon, zone, .. } => {
                 if killer == Some(me.0) && victim != me.0 {
                     flash.kill = KILL_TIME;
                 }
-                let name = |id| sim.0.soldier(id).map(|s| (s.name.clone(), team_color(s.team)));
+                let name = |id| sim.0.soldier(id).map(|s| (s.name.clone(), team_color(&sim.0, s.team)));
                 let Some((victim_name, victim_color)) = name(victim) else { continue };
                 let killer = killer.and_then(name);
                 let cause = weapon.map_or("BOUNDS".to_string(), |w| w.stats().name.to_uppercase());
@@ -395,11 +406,11 @@ fn health(
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
     let hp = if s.alive { s.health.max(0.0) } else { 0.0 };
-    let low = if hp < 30.0 { 0.6 } else { 0.0 };
+    let low = if hp < MAX_HEALTH * 0.3 { 0.6 } else { 0.0 };
     let color = INK.mix(&BLOOD, (flash.hurt / HURT_TIME).max(low));
     number.0.set_if_neq(Text::new(format!("{}", hp.ceil() as u32)));
     number.1.0 = color;
-    health.0.width = percent(hp);
+    health.0.width = percent(hp / MAX_HEALTH * 100.0);
     health.1.0 = color;
     fuel.width = percent(s.jet_fuel * 100.0);
 }
@@ -433,15 +444,35 @@ fn weapon(
     writer.text(*ammo, 1).set_if_neq(format!(" / {}", stats.mag));
     let empty = held.ammo == 0 || reloading;
     writer.color(*ammo, 0).set_if_neq(TextColor(if empty { DIM } else { INK }));
-    let label = if reloading { format!("{}   RELOADING", stats.name.to_uppercase()) } else { stats.name.to_uppercase() };
+    let name_caps = stats.name.to_uppercase();
+    let label = if reloading {
+        format!("{name_caps}   RELOADING")
+    } else if held.overheated {
+        format!("{name_caps}   OVERHEATED")
+    } else {
+        name_caps
+    };
     writer.text(*name, 0).set_if_neq(label);
-    reload.set_if_neq(if reloading { Visibility::Inherited } else { Visibility::Hidden });
-    reload_fill.width = percent(100.0 * (1.0 - held.reload_left / stats.reload));
+    let hot = held.heat > 0.0;
+    reload.set_if_neq(if reloading || hot { Visibility::Inherited } else { Visibility::Hidden });
+    reload_fill.width = percent(100.0 * if reloading { 1.0 - held.reload_left / stats.reload } else { held.heat.min(1.0) });
 }
 
-fn score(sim: Res<Sim>, mut texts: Query<(&ScoreText, &mut Text)>) {
+fn score(
+    sim: Res<Sim>,
+    mut texts: Query<(&ScoreText, &mut Text), Without<SideLabel>>,
+    mut labels: Query<(&SideLabel, &mut Text, &mut TextColor)>,
+    mut bars: Query<(&SideBar, &mut BackgroundColor)>,
+) {
     for (team, mut text) in &mut texts {
         text.set_if_neq(Text::new(sim.0.score[team.0.index()].to_string()));
+    }
+    for (side, mut text, mut color) in &mut labels {
+        text.set_if_neq(Text::new(side_name(&sim.0, side.0)));
+        color.set_if_neq(TextColor(team_color(&sim.0, side.0)));
+    }
+    for (side, mut bar) in &mut bars {
+        bar.set_if_neq(BackgroundColor(team_color(&sim.0, side.0)));
     }
 }
 
@@ -600,12 +631,14 @@ fn overlay(
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
     let hurt = flash.hurt / HURT_TIME;
+    let dark = flash.suppressed * 0.55;
+    let edge = Color::BLACK.mix(&BLOOD, hurt / (hurt + flash.suppressed).max(0.01));
     vignette.0 = vec![Gradient::Radial(RadialGradient::new(
         UiPosition::CENTER,
         RadialGradientShape::FarthestCorner,
-        vec![ColorStop::percent(BLOOD.with_alpha(0.0), 60.0), ColorStop::percent(BLOOD.with_alpha(0.28 * hurt), 100.0)],
+        vec![ColorStop::percent(edge.with_alpha(0.0), 55.0), ColorStop::percent(edge.with_alpha((0.28 * hurt).max(dark)), 100.0)],
     ))];
-    white.0 = Color::WHITE.with_alpha((s.flashed / 1.5).min(1.0));
+    white.0 = Color::WHITE.with_alpha((s.flashed / 1.2).min(0.9));
     shade.set_if_neq(if s.alive { Visibility::Hidden } else { Visibility::Inherited });
     let (top, big) = if s.new_joiner { ("YOU JOIN", "NEXT ROUND") } else { ("YOU ARE DOWN", "BACK NEXT ROUND") };
     label.set_if_neq(Text::new(top));
@@ -620,41 +653,48 @@ fn short(kind: GrenadeKind) -> &'static str {
     }
 }
 
-fn team_name(team: Team) -> &'static str {
-    match team {
-        Team::Red => "RED",
-        Team::Blue => "BLUE",
-    }
-}
 
 fn clock(seconds: f32) -> String {
     let s = seconds.ceil() as u32;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Who won the round, why, and when the next one starts.
+/// Who won the round, why, and when the next one starts. After the half it tells the player the new side.
 fn banner(
     sim: Res<Sim>,
+    me: Res<LocalPlayer>,
     flash: Res<Flash>,
     mut shown: Single<&mut Visibility, With<RoundBanner>>,
-    mut title: Single<(&mut Text, &mut TextColor), With<RoundText>>,
+    mut title: Single<(&mut Text, &mut TextColor, &mut TextFont), With<RoundText>>,
     mut reason: Single<&mut Text, (With<RoundReason>, Without<RoundText>)>,
 ) {
-    let winner = flash.round_winner.filter(|_| flash.round > 0.0);
-    shown.set_if_neq(if winner.is_some() { Visibility::Inherited } else { Visibility::Hidden });
-    let Some(winner) = winner else { return };
     let w = &sim.0;
-    let match_won = w.score[winner.index()] >= rules::ROUNDS_TO_WIN;
-    title.0.set_if_neq(Text::new(format!("{} WINS THE {}", team_name(winner), if match_won { "MATCH" } else { "ROUND" })));
-    title.1.0 = team_color(winner);
-    let why = match w.bomb.state {
-        BombState::Exploded => "BOMB EXPLODED",
-        BombState::Defused => "BOMB DEFUSED",
-        _ if w.round_left <= 0.0 => "TIME RAN OUT",
-        _ => "TEAM WIPED OUT",
-    };
-    let next = if match_won { "NEW MATCH" } else { "NEXT ROUND" };
-    reason.set_if_neq(Text::new(format!("{why}   {next} IN {:.0}", flash.round.ceil())));
+    let switched = rules::half_time(w) && w.round_over_in <= 0.0 && w.freeze_left > 0.0;
+    // The scoreboard shows the match result.
+    let winner = flash.round_winner.filter(|_| w.round_over_in > 0.0 && !rules::match_decided(w));
+    let mine = w.soldier(me.0).map(|s| s.team);
+    shown.set_if_neq(if winner.is_some() || (switched && mine.is_some()) { Visibility::Inherited } else { Visibility::Hidden });
+    if let Some(winner) = winner {
+        let side = if winner == w.attackers { "TERRORISTS" } else { "COUNTER-TERRORISTS" };
+        title.0.set_if_neq(Text::new(format!("{side} WIN THE ROUND")));
+        title.1.0 = team_color(w, winner);
+        title.2.font_size = FontSize::Px(34.0);
+        let why = match w.bomb.state {
+            BombState::Exploded => "BOMB EXPLODED",
+            BombState::Defused => "BOMB DEFUSED",
+            _ if w.round_left <= 0.0 => "TIME RAN OUT",
+            _ => "TEAM WIPED OUT",
+        };
+        let next = if rules::half_time(w) { "HALF TIME   SIDES SWITCH" } else { "NEXT ROUND" };
+        reason.set_if_neq(Text::new(format!("{why}   {next} IN {:.0}", w.round_over_in.ceil())));
+    } else if let Some(team) = mine.filter(|_| switched) {
+        let (role, goal) = if team == w.attackers { ("TERRORISTS", "PLANT THE BOMB") } else { ("COUNTER-TERRORISTS", "DEFEND THE SITE") };
+        let base = if team == w.attackers { "LEFT" } else { "RIGHT" };
+        title.0.set_if_neq(Text::new("SIDES SWITCHED"));
+        title.1.0 = team_color(w, team);
+        title.2.font_size = FontSize::Px(64.0);
+        reason.set_if_neq(Text::new(format!("YOU ARE NOW {role}   YOUR BASE IS ON THE {base}   {goal}")));
+    }
 }
 
 /// Round clock, buy time, and what the player should do about the bomb.
@@ -678,9 +718,12 @@ fn objective(
     clock_text.1.0 = color;
 
     let Some(s) = w.soldier(me.0).filter(|s| s.alive) else {
+        let saved = w.soldier(me.0).filter(|s| s.revive > 0.0);
+        let helper = rules::revivals(w).into_iter().find(|&(_, p)| p == me.0).and_then(|(r, _)| w.soldier(r));
         buy.set_if_neq(Text::new(""));
-        line.set_if_neq(Text::new(""));
-        bar.set_if_neq(Visibility::Hidden);
+        line.set_if_neq(Text::new(helper.map_or(String::new(), |r| format!("{} IS REVIVING YOU", r.name.to_uppercase()))));
+        bar.set_if_neq(if saved.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+        bar_fill.width = percent(saved.map_or(0.0, |s| s.revive) * 100.0);
         return;
     };
     buy.set_if_neq(Text::new(if w.buy_left > 0.0 { format!("B  BUY  {}", clock(w.buy_left)) } else { String::new() }));
@@ -702,6 +745,18 @@ fn objective(
             BombState::Planted { .. } => ((if near_bomb { "HOLD E TO DEFUSE" } else { "BOMB PLANTED  DEFUSE IT" }).to_string(), near_bomb),
             _ => (String::new(), false),
         }
+    };
+    let patient = rules::patient_of(w, s).and_then(|p| w.soldier(p)).filter(|_| w.freeze_left <= 0.0 && !(working && w.bomb.progress > 0.0));
+    if let Some(p) = patient {
+        line.set_if_neq(Text::new(format!("HOLD E TO REVIVE {}", p.name.to_uppercase())));
+        bar.set_if_neq(if p.revive > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
+        bar_fill.width = percent(p.revive * 100.0);
+        return;
+    }
+    let gun = w.drops.iter().find(|d| d.pos.distance(s.pos + Vec2::Y * 10.0) < kickback_sim::drops::PICKUP_REACH);
+    let value = match gun {
+        Some(d) if value.is_empty() => format!("E  TAKE {}", d.weapon.kind.stats().name.to_uppercase()),
+        _ => value,
     };
     line.set_if_neq(Text::new(value));
     let busy = working && w.bomb.progress > 0.0;

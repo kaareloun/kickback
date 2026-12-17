@@ -1,6 +1,7 @@
 use bevy::{
     camera::{Hdr, RenderTarget, ScalingMode, visibility::RenderLayers},
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
+    input::mouse::{AccumulatedMouseScroll, MouseScrollUnit},
     post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
     prelude::*,
     render::render_resource::TextureFormat,
@@ -9,24 +10,45 @@ use bevy::{
 
 use kickback_sim::{Event, PlayerId};
 
-use crate::{LocalPlayer, PrevPositions, Sim, SimEvent, lerp_pos};
+use crate::{LocalPlayer, PrevPositions, Sim, SimEvent, graphics::Graphics, lerp_pos};
 
-/// Every player sees the same width of the world, whatever the window size.
-const VIEW_WIDTH: f32 = 1500.0;
 const LOOK_AHEAD: f32 = 0.38;
-/// The camera never shows more than this much of the solid ground under the tunnels.
-const LOWEST_VIEW: f32 = -160.0;
+/// The camera never shows the ground below this height.
+const LOWEST_VIEW: f32 = 60.0;
+/// The followed soldier stands this share of the view height under the centre: more battlefield, less earth.
+const FRAME_UP: f32 = 0.2;
 const FOLLOW_RATE: f32 = 9.0;
 const SHAKE_DECAY: f32 = 1.5;
 const SHAKE_OFFSET: f32 = 30.0;
 const SHAKE_ANGLE: f32 = 0.035;
 const SWITCH_SECS: f32 = 1.5;
-/// The full-screen shaders cost too much at 1440p on a laptop GPU. The world renders at most this wide and is scaled up.
-const MAX_RENDER_WIDTH: f32 = 1920.0;
+/// How much wider the view gets at the height of a bomb blast.
+const BLAST_PULL: f32 = 0.9;
 const SCREEN_LAYER: usize = 1;
 
 #[derive(Component)]
 pub struct MainCamera;
+
+/// How much of the world the view shows across, whatever the window size. Set with the mouse wheel or in the menu.
+#[derive(Resource)]
+pub struct ViewWidth(pub f32);
+
+impl ViewWidth {
+    pub const MIN: f32 = 1200.0;
+    pub const MAX: f32 = 3400.0;
+
+    fn load() -> ViewWidth {
+        let saved = crate::config_file("zoom").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse().ok());
+        ViewWidth(saved.unwrap_or(1750.0_f32).clamp(Self::MIN, Self::MAX))
+    }
+
+    pub fn save(&self) {
+        let Some(file) = crate::config_file("zoom") else { return };
+        // A setting that cannot be saved only resets next time.
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(file, format!("{:.0}", self.0));
+    }
+}
 
 /// Shows the world image scaled to the window, and draws the UI at full resolution.
 #[derive(Component)]
@@ -39,6 +61,18 @@ struct ScreenImage;
 #[derive(Resource, Default)]
 pub struct Shake {
     pub trauma: f32,
+    /// Seconds into a bomb blast, which pulls the camera back to show it. `None` otherwise.
+    pub blast: Option<f32>,
+    /// A blast shoves the view away from it, then it springs back.
+    punch: Vec2,
+    punch_age: f32,
+}
+
+impl Shake {
+    pub fn punch(&mut self, shove: Vec2) {
+        self.punch = shove;
+        self.punch_age = 0.0;
+    }
 }
 
 /// Shot mode `--follow-action`: the camera follows this fighter instead of the local player.
@@ -71,10 +105,12 @@ pub struct CameraPlugin;
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Shake>()
+            .insert_resource(ViewWidth::load())
             .init_resource::<CursorWorld>()
             .add_systems(Startup, spawn_camera)
             .add_systems(PreUpdate, (fit_render_size, update_cursor_world).chain())
-            .add_systems(Update, (pick_fighter.run_if(resource_exists::<FollowAction>), follow).chain());
+            .add_systems(PreUpdate, toggle_bloom.run_if(resource_changed::<Graphics>))
+            .add_systems(Update, (wheel_zoom, pick_fighter.run_if(resource_exists::<FollowAction>), follow).chain());
     }
 }
 
@@ -84,20 +120,10 @@ fn spawn_camera(mut commands: Commands, window: Option<Single<(), With<PrimaryWi
         Camera2d,
         Hdr,
         Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::FixedHorizontal { viewport_width: VIEW_WIDTH },
+            scaling_mode: ScalingMode::FixedHorizontal { viewport_width: 1750.0 },
             ..OrthographicProjection::default_2d()
         }),
         Tonemapping::TonyMcMapface,
-        // Only HDR-bright things (muzzle flashes, tracers, explosions) glow, with a tight halo.
-        Bloom {
-            intensity: 0.18,
-            low_frequency_boost: 0.5,
-            low_frequency_boost_curvature: 0.8,
-            high_pass_frequency: 0.8,
-            prefilter: BloomPrefilter { threshold: 1.0, threshold_softness: 0.4 },
-            composite_mode: BloomCompositeMode::Additive,
-            ..Bloom::NATURAL
-        },
         DebandDither::Enabled,
     ));
     if window.is_none() {
@@ -118,8 +144,26 @@ fn spawn_camera(mut commands: Commands, window: Option<Single<(), With<PrimaryWi
     commands.spawn((ScreenImage, Sprite::default(), RenderLayers::layer(SCREEN_LAYER), Pickable::IGNORE));
 }
 
+fn toggle_bloom(graphics: Res<Graphics>, camera: Single<Entity, With<MainCamera>>, mut commands: Commands) {
+    if !graphics.bloom() {
+        commands.entity(*camera).remove::<Bloom>();
+        return;
+    }
+    // Only HDR-bright things (muzzle flashes, tracers, explosions) glow, with a tight halo.
+    commands.entity(*camera).insert(Bloom {
+        intensity: 0.18,
+        low_frequency_boost: 0.5,
+        low_frequency_boost_curvature: 0.8,
+        high_pass_frequency: 0.8,
+        prefilter: BloomPrefilter { threshold: 1.0, threshold_softness: 0.4 },
+        composite_mode: BloomCompositeMode::Additive,
+        ..Bloom::NATURAL
+    });
+}
+
 fn fit_render_size(
-    window: Option<Single<&Window, (With<PrimaryWindow>, Changed<Window>)>>,
+    window: Option<Single<&Window, With<PrimaryWindow>>>,
+    graphics: Res<Graphics>,
     mut images: ResMut<Assets<Image>>,
     mut main: Single<&mut RenderTarget, With<MainCamera>>,
     mut screen: Single<&mut Sprite, With<ScreenImage>>,
@@ -127,8 +171,10 @@ fn fit_render_size(
 ) {
     let Some(window) = window else { return };
     let physical = window.physical_size().as_vec2();
-    let size = (physical * (MAX_RENDER_WIDTH / physical.x).min(1.0)).round().as_uvec2().max(UVec2::ONE);
-    screen.custom_size = Some(window.size());
+    let size = (physical * (graphics.render_width() / physical.x).min(1.0)).round().as_uvec2().max(UVec2::ONE);
+    if screen.custom_size != Some(window.size()) {
+        screen.custom_size = Some(window.size());
+    }
     if size == *current {
         return;
     }
@@ -164,6 +210,34 @@ fn pick_fighter(sim: Res<Sim>, time: Res<Time>, mut events: MessageReader<SimEve
     }
 }
 
+fn wheel_zoom(
+    scroll: Res<AccumulatedMouseScroll>,
+    mut view: ResMut<ViewWidth>,
+    #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
+    #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
+) {
+    #[cfg(feature = "menu")]
+    if menu.0 {
+        return;
+    }
+    #[cfg(feature = "shop_ui")]
+    if shop.0 {
+        return;
+    }
+    let steps = match scroll.unit {
+        MouseScrollUnit::Line => scroll.delta.y,
+        MouseScrollUnit::Pixel => scroll.delta.y / 60.0,
+    };
+    if steps == 0.0 {
+        return;
+    }
+    let width = (view.0 * 0.9_f32.powf(steps)).clamp(ViewWidth::MIN, ViewWidth::MAX).round();
+    if width != view.0 {
+        view.0 = width;
+        view.save();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn follow(
     sim: Res<Sim>,
@@ -173,18 +247,24 @@ fn follow(
     fixed: Res<Time<Fixed>>,
     time: Res<Time>,
     mut shake: ResMut<Shake>,
+    view: Res<ViewWidth>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     mut camera: Single<&mut Transform, With<MainCamera>>,
+    mut projection: Single<&mut Projection, With<MainCamera>>,
     mut focus: Local<Option<Vec2>>,
     mut look: Local<Vec2>,
+    mut width: Local<Option<f32>>,
 ) {
+    let width = width.get_or_insert(view.0);
+    width.smooth_nudge(&view.0, 10.0, time.delta_secs());
+    let width = *width;
     // Look-ahead uses the cursor's screen offset, not its world point, so the camera
     // does not chase its own movement.
     if let Some(window) = &window
         && let Some(px) = window.cursor_position()
     {
         let half = window.size() / 2.0;
-        let offset = (px - half) * (VIEW_WIDTH / window.width());
+        let offset = (px - half) * (width / window.width());
         look.smooth_nudge(&(Vec2::new(offset.x, -offset.y) * LOOK_AHEAD), 8.0, time.delta_secs());
     }
 
@@ -193,28 +273,48 @@ fn follow(
     let watched = sim.0.soldier(id).and_then(|me| {
         Some(me).filter(|s| s.alive).or_else(|| sim.0.soldiers.iter().find(|s| s.alive && s.team == me.team))
     });
+    let aspect = window.as_ref().map_or(16.0 / 9.0, |w| w.width() / w.height());
     if let Some(s) = watched {
-        let target = lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()) + *look;
+        let target = lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()) + *look + Vec2::Y * FRAME_UP * width / aspect;
         match focus.as_mut() {
             Some(f) => f.smooth_nudge(&target, FOLLOW_RATE, time.delta_secs()),
             None => *focus = Some(target),
         }
     }
     let Some(mut center) = *focus else { return };
-    let aspect = window.as_ref().map_or(16.0 / 9.0, |w| w.width() / w.height());
-    center.y = center.y.max(LOWEST_VIEW + VIEW_WIDTH / aspect * 0.5);
+    // Out fast, hold while the cloud rises, then ease back in.
+    let pull = shake.blast.map_or(0.0, |t| {
+        if t < 0.5 {
+            1.0 - (1.0 - t / 0.5).powi(3)
+        } else {
+            1.0 - ((t - 3.0) / 3.5).clamp(0.0, 1.0).powi(2)
+        }
+    });
+    shake.blast = shake.blast.map(|t| t + time.delta_secs()).filter(|&t| t < 6.5);
+    // The ground keeps rumbling while the cloud climbs.
+    if let Some(t) = shake.blast {
+        shake.trauma = shake.trauma.max(0.75 * (1.0 - t / 3.5));
+    }
+    let scale = 1.0 + BLAST_PULL * pull;
+    if let Projection::Orthographic(o) = &mut **projection {
+        o.scale = scale;
+        o.scaling_mode = ScalingMode::FixedHorizontal { viewport_width: width };
+    }
+    center.y = center.y.max(LOWEST_VIEW + width * scale / aspect * 0.5);
 
     shake.trauma = (shake.trauma.min(1.0) - SHAKE_DECAY * time.delta_secs()).max(0.0);
     let amount = shake.trauma * shake.trauma;
     let t = time.elapsed_secs();
-    let offset = Vec2::new(noise(t, 0.0), noise(t, 7.3)) * SHAKE_OFFSET * amount;
+    shake.punch_age += time.delta_secs();
+    let spring = (shake.punch_age * 38.0).cos() * (-shake.punch_age * 7.0).exp();
+    let offset = Vec2::new(noise(t, 0.0), noise(t, 7.3)) * SHAKE_OFFSET * amount + shake.punch * spring;
 
     camera.translation.x = center.x + offset.x;
     camera.translation.y = center.y + offset.y;
     camera.rotation = Quat::from_rotation_z(noise(t, 13.1) * SHAKE_ANGLE * amount);
 }
 
-/// Smooth noise in -1..1 from two sines, enough for a camera shake.
+/// Smooth noise in -1..1 from sines: a slow sway under a fast rattle.
 fn noise(t: f32, seed: f32) -> f32 {
-    ((t * 23.0 + seed).sin() + (t * 37.0 + seed * 1.7).sin() * 0.5) / 1.5
+    ((t * 23.0 + seed).sin() + (t * 37.0 + seed * 1.7).sin() * 0.5 + (t * 71.0 + seed * 2.3).sin() * 0.6) / 2.1
 }

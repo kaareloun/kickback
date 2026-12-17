@@ -2,11 +2,14 @@ use glam::Vec2;
 
 use crate::{BODY_RADIUS, CROUCH_HEIGHT, DT, Event, HEAD_RADIUS, Map, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, World};
 
-const GRAVITY: f32 = 1300.0;
-const MAX_FALL: f32 = 1100.0;
-const RUN_SPEED: f32 = 300.0;
-const CROUCH_SPEED: f32 = 120.0;
-const PRONE_SPEED: f32 = 70.0;
+/// The whole game moves this much slower than Soldat. Speeds scale with it and accelerations with its
+/// square, so every jump arc and jet climb keeps its shape and only takes longer.
+const PACE: f32 = 0.85;
+const GRAVITY: f32 = 1300.0 * PACE * PACE;
+const MAX_FALL: f32 = 1100.0 * PACE;
+const RUN_SPEED: f32 = 300.0 * PACE;
+const CROUCH_SPEED: f32 = 120.0 * PACE;
+const PRONE_SPEED: f32 = 70.0 * PACE;
 // Speed eases toward its target. Each value is the time to close about 63% of the gap.
 const RUN_EASE: f32 = 0.07;
 const STOP_EASE: f32 = 0.045;
@@ -15,28 +18,28 @@ const OVERSPEED_EASE: f32 = 0.25;
 const AIR_EASE: f32 = 0.22;
 /// With no key held in the air the soldier keeps most of his momentum.
 const AIR_DRIFT_EASE: f32 = 1.5;
-const JUMP_SPEED: f32 = 480.0;
+const JUMP_SPEED: f32 = 480.0 * PACE;
 /// Letting go of jump while rising keeps this much of the up speed, so a tap is a short hop.
 const JUMP_CUT: f32 = 0.6;
 /// A jump still works this long after running off a ledge.
 const COYOTE_SECONDS: f32 = 0.1;
 /// A jump pressed this long before landing fires on landing.
 const JUMP_BUFFER_SECONDS: f32 = 0.12;
-const JET_ACCEL: f32 = 2300.0;
-const JET_MAX_RISE: f32 = 320.0;
+const JET_ACCEL: f32 = 2300.0 * PACE * PACE;
+const JET_MAX_RISE: f32 = 320.0 * PACE;
 /// Jetting from the ground starts at this up speed, so the feet leave the ground at once.
-const JET_TAKEOFF: f32 = 140.0;
-const JET_SECONDS: f32 = 1.4;
+const JET_TAKEOFF: f32 = 140.0 * PACE;
+const JET_SECONDS: f32 = 1.4 / PACE;
 const JET_REFILL_SECONDS: f32 = 2.5;
-const ROLL_SPEED: f32 = 390.0;
+const ROLL_SPEED: f32 = 390.0 * PACE;
 const ROLL_EASE: f32 = 0.3;
 /// A roll needs at least this much speed along the move key.
-const ROLL_MIN_SPEED: f32 = 100.0;
-pub const ROLL_SECONDS: f32 = 0.4;
+const ROLL_MIN_SPEED: f32 = 100.0 * PACE;
+pub const ROLL_SECONDS: f32 = 0.4 / PACE;
 /// Counted from the start of a roll.
-const ROLL_COOLDOWN: f32 = 0.8;
-const FLIP_SPEED: Vec2 = Vec2::new(230.0, 500.0);
-pub const FLIP_SECONDS: f32 = 0.55;
+const ROLL_COOLDOWN: f32 = 0.8 / PACE;
+const FLIP_SPEED: Vec2 = Vec2::new(230.0 * PACE, 500.0 * PACE);
+pub const FLIP_SECONDS: f32 = 0.55 / PACE;
 /// Ground with a flatter normal than this is a wall you slide down.
 const WALKABLE: f32 = 0.55;
 /// How far a running soldier sticks down to the ground on a downhill or over a crest.
@@ -46,7 +49,7 @@ const MAX_SUBSTEP: f32 = 5.0;
 const STEP_UP: f32 = 14.0;
 /// The ground probes sit this far left and right of the feet.
 const FOOT_SPREAD: f32 = 5.0;
-const LANDED_EVENT_SPEED: f32 = 250.0;
+const LANDED_EVENT_SPEED: f32 = 250.0 * PACE;
 /// Rising slower than this still lands on ground under the feet.
 const LAND_RISE_SPEED: f32 = 40.0;
 
@@ -84,10 +87,12 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
 
     let was_grounded = s.grounded;
     let move_x = input.move_x.signum() as f32;
-    if input.prone && !input.jump && !input.jet && s.grounded && s.roll_left == 0.0 {
+    let prone_pressed = input.prone && !s.prev_input.prone;
+    let get_up = prone_pressed || (input.jump && !s.prev_input.jump) || input.jet || !s.grounded;
+    if prone_pressed && !s.prone && s.grounded && s.roll_left == 0.0 {
         s.prone = true;
         s.crouching = false;
-    } else if s.prone && has_room(map, s.pos, CROUCH_HEIGHT) {
+    } else if s.prone && get_up && has_room(map, s.pos, CROUCH_HEIGHT) {
         s.prone = false;
         s.crouching = true;
     }
@@ -357,8 +362,8 @@ mod tests {
     #[test]
     fn fast_fall_does_not_pass_through_a_platform() {
         let mut world = World::new(7);
-        let walk = world.map.platforms.iter().find(|p| p.material == crate::map::Material::Metal && (p.points[1].x - p.points[0].x).abs() > 300.0);
-        let p = &walk.expect("the catwalk").points;
+        let walk = world.map.platforms.iter().find(|p| p.material == crate::map::Material::Concrete && (p.points[1].x - p.points[0].x).abs() > 300.0);
+        let p = &walk.expect("the base roof").points;
         let (x, top) = ((p[0].x + p[1].x) * 0.5, p.iter().fold(f32::MIN, |m, q| m.max(q.y)));
         let i = spawn(&mut world, Vec2::new(x, top + 600.0));
         world.soldiers[i].vel.y = -3000.0;
@@ -386,6 +391,26 @@ mod tests {
         run(&mut world, 1);
         assert!(world.events.iter().any(|e| matches!(e, Event::Flipped { .. })));
         assert!(!world.events.iter().any(|e| matches!(e, Event::Jumped { .. })));
+    }
+
+    #[test]
+    fn a_tap_of_prone_lies_down_until_the_next_tap() {
+        let mut world = World::new(7);
+        world.map = crate::Map::flat(2000.0, 0.0);
+        let i = spawn(&mut world, Vec2::new(1000.0, 2.0));
+        run(&mut world, 10);
+        for _ in 0..2 {
+            world.soldiers[i].input.prone = true;
+            run(&mut world, 1);
+            world.soldiers[i].input.prone = false;
+            run(&mut world, 30);
+            assert!(world.soldiers[i].prone);
+            world.soldiers[i].input.prone = true;
+            run(&mut world, 1);
+            world.soldiers[i].input.prone = false;
+            run(&mut world, 30);
+            assert!(!world.soldiers[i].prone);
+        }
     }
 
     #[test]

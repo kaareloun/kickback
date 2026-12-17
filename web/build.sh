@@ -11,3 +11,4 @@ if command -v wasm-opt >/dev/null; then
   wasm-opt -Oz --all-features -o dist/kickback_bg.wasm dist/kickback_bg.wasm
 fi
 cp web/index.html dist/
+gzip -9k dist/kickback_bg.wasm dist/kickback.js

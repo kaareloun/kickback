@@ -1,5 +1,8 @@
 use bevy::{prelude::*, text::LetterSpacing};
-use kickback_sim::{Soldier, Team, rules::MAX_PER_TEAM};
+use kickback_sim::{
+    Soldier, Team,
+    rules::{self, MAX_PER_TEAM},
+};
 
 use crate::{LocalPlayer, Sim};
 
@@ -42,9 +45,10 @@ fn setup(mut commands: Commands) {
             position_type: PositionType::Absolute,
             width: percent(100),
             height: percent(100),
+            flex_direction: FlexDirection::Column,
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            column_gap: px(64),
+            row_gap: px(36),
             display: Display::None,
             ..default()
         },
@@ -63,7 +67,9 @@ fn show(
     board: Single<(Entity, &mut Node), With<Board>>,
 ) {
     let (entity, mut node) = board.into_inner();
-    let open = demo.0 || keys.pressed(KeyCode::Tab);
+    let w = &sim.0;
+    let match_over = rules::match_decided(w) && w.round_over_in > 0.0;
+    let open = demo.0 || match_over || keys.pressed(KeyCode::Tab);
     board_open.0 = open;
     node.display = if open { Display::Flex } else { Display::None };
     if !open {
@@ -71,24 +77,40 @@ fn show(
     }
     // Rebuilt every frame while open: a few dozen nodes, and no state to keep in sync.
     commands.entity(entity).despawn_children().with_children(|p| {
-        for team in [Team::Red, Team::Blue] {
-            let mut players: Vec<&Soldier> = sim.0.soldiers.iter().filter(|s| s.team == team).collect();
-            players.sort_by_key(|s| (std::cmp::Reverse(s.kills), s.deaths));
-            p.spawn(Node { width: px(COLUMN_WIDTH), flex_direction: FlexDirection::Column, ..default() })
-                .with_children(|p| column(p, team, sim.0.score[team.index()], &players, me.0));
+        if match_over {
+            result(p, w);
         }
+        p.spawn(Node { column_gap: px(64), ..default() }).with_children(|p| {
+            for team in [Team::Red, Team::Blue] {
+                let mut players: Vec<&Soldier> = w.soldiers.iter().filter(|s| s.team == team).collect();
+                players.sort_by_key(|s| (std::cmp::Reverse(s.kills), s.deaths));
+                p.spawn(Node { width: px(COLUMN_WIDTH), flex_direction: FlexDirection::Column, ..default() })
+                    .with_children(|p| column(p, w, team, &players, me.0));
+            }
+        });
     });
 }
 
-fn column(p: &mut ChildSpawnerCommands, team: Team, score: u32, players: &[&Soldier], me: u32) {
-    let accent = match team {
-        Team::Red => RUST,
-        Team::Blue => SLATE,
-    };
-    let name = match team {
-        Team::Red => "RED",
-        Team::Blue => "BLUE",
-    };
+/// The match winner and final score, above the player lists until the next match starts.
+fn result(p: &mut ChildSpawnerCommands, world: &kickback_sim::World) {
+    let winner = if world.score[0] >= world.score[1] { Team::Red } else { Team::Blue };
+    let (accent, name) = role(world, winner);
+    let [red, blue] = world.score;
+    p.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(10), ..default() }).with_children(|p| {
+        p.spawn(caps("MATCH OVER", 14.0, DIM, 4.0));
+        p.spawn(caps(format!("{name} WIN"), 52.0, accent, 3.0));
+        p.spawn(text(format!("{red}  :  {blue}"), 72.0, INK));
+        p.spawn(caps(format!("NEW MATCH IN {:.0}", world.round_over_in.ceil()), 13.0, FAINT, 2.4));
+    });
+}
+
+fn role(world: &kickback_sim::World, team: Team) -> (Color, &'static str) {
+    if team == world.attackers { (RUST, "TERRORISTS") } else { (SLATE, "COUNTER-TERRORISTS") }
+}
+
+fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team, players: &[&Soldier], me: u32) {
+    let score = world.score[team.index()];
+    let (accent, name) = role(world, team);
     p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::FlexEnd, ..default() })
         .with_children(|p| {
             p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(4), ..default() }).with_children(|p| {
