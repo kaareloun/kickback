@@ -11,6 +11,10 @@ pub const MAX_SMOKES: usize = 32;
 use crate::artillery::{Spectator, Strike};
 use crate::drops::{DroppedGun, MAX_DROPS};
 pub const MAX_STRIKES: usize = 16;
+/// Ground columns of the widest map.
+const MAX_WATER: usize = 2048;
+/// Snapshots on ticks that divide by this carry the water. Clients run the same water in between.
+pub const WATER_EVERY: u64 = 30;
 pub const MAX_EVENTS: usize = 256;
 pub const MAX_HITS: usize = 256;
 pub const MAX_NAME_CHARS: usize = 16;
@@ -73,6 +77,8 @@ pub struct Snapshot {
     pub strikes: Vec<Strike>,
     /// Only the spectator of the player who gets this snapshot, if they spectate.
     pub spectators: Vec<Spectator>,
+    /// Water depth per ground column in half units, or empty when this snapshot does not carry it.
+    pub water: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,6 +216,7 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
         drops: world.drops.clone(),
         strikes: world.strikes.iter().take(MAX_STRIKES).cloned().collect(),
         spectators: world.spectator(you).into_iter().cloned().collect(),
+        water: if world.tick % WATER_EVERY == 0 { world.water.iter().map(|d| (d * 2.0).round().clamp(0.0, 255.0) as u8).collect() } else { Vec::new() },
     }
 }
 
@@ -218,6 +225,10 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
     world.tick = snap.tick as u64;
     if world.map.seed != snap.map_seed {
         world.map = crate::Map::generate(snap.map_seed);
+        world.water = crate::water::initial_depth(&world.map);
+    }
+    if snap.water.len() == world.water.len() {
+        world.water = snap.water.iter().map(|&d| d as f32 * 0.5).collect();
     }
     // Skips hits this client already has.
     let have = (world.map.hits.len() as u32).saturating_sub(snap.hits_from) as usize;
@@ -656,6 +667,17 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.var(sp.id);
         w.var(ticks(sp.strike_in));
     }
+    // Most columns are dry, so runs of zeros go as one count: (dry run, wet run, wet depths) until the end.
+    let n = w.len(snap.water.len(), MAX_WATER);
+    let mut i = 0;
+    while i < n {
+        let dry = snap.water[i..n].iter().take_while(|&&d| d == 0).count();
+        let wet = snap.water[i + dry..n].iter().take_while(|&&d| d != 0).count();
+        w.var(dry as u32);
+        w.var(wet as u32);
+        w.0.extend_from_slice(&snap.water[i + dry..i + dry + wet]);
+        i += dry + wet;
+    }
 }
 
 fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
@@ -769,6 +791,19 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
     for _ in 0..n {
         spectators.push(Spectator { id: r.var()?, name: String::new(), strike_in: r.secs()? });
     }
+    let n = r.len(MAX_WATER)?;
+    let mut water = Vec::with_capacity(n);
+    while water.len() < n {
+        let dry = r.var()? as usize;
+        let wet = r.var()? as usize;
+        if dry + wet == 0 || water.len() + dry + wet > n {
+            return Err(DecodeError);
+        }
+        water.resize(water.len() + dry, 0);
+        for _ in 0..wet {
+            water.push(r.u8()?);
+        }
+    }
     Ok(Snapshot {
         tick,
         last_input_tick_for_you,
@@ -789,6 +824,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         drops,
         strikes,
         spectators,
+        water,
     })
 }
 
@@ -1229,9 +1265,15 @@ mod tests {
         let bullets = snap.bullets.len();
         let with_bullets = encode_server(&ServerMsg::Snapshot(snap.clone())).len();
         snap.bullets.clear();
+        let with_water = encode_server(&ServerMsg::Snapshot(snap.clone())).len();
+        let ServerMsg::Snapshot(back) = server_round_trip(&ServerMsg::Snapshot(snap.clone())) else { panic!() };
+        assert_eq!(back.water, snap.water, "the water comes through whole");
+        // Most snapshots carry no water.
+        snap.water.clear();
         let size = encode_server(&ServerMsg::Snapshot(snap)).len();
-        println!("32 soldiers: {size} bytes, with {bullets} bullets: {with_bullets} bytes");
+        println!("32 soldiers: {size} bytes, with {bullets} bullets: {with_bullets} bytes, with water: {with_water} bytes");
         assert!(size < 1024, "{size} bytes");
+        assert!(with_water < size + 600, "{with_water} bytes with water");
     }
 
     #[test]

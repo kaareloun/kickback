@@ -10,7 +10,9 @@ pub mod movement;
 pub mod net;
 pub mod rules;
 pub mod shop;
+pub mod water;
 pub mod weapons;
+pub mod weather;
 
 pub use glam::Vec2;
 pub use map::Map;
@@ -186,6 +188,8 @@ pub struct Soldier {
     pub grenade_charge: f32,
     /// Seconds of blindness left from a flashbang.
     pub flashed: f32,
+    /// Seconds the head has been under water, less while it is out.
+    pub under_water: f32,
     /// Seconds of bleeding left.
     pub bleed: f32,
     /// 0..1, how far a teammate got reviving this dead soldier.
@@ -324,6 +328,8 @@ pub struct Bounds {
 pub struct World {
     pub tick: u64,
     pub map: Map,
+    /// Water depth over each column of `map.ground`.
+    pub water: Vec<f32>,
     pub soldiers: Vec<Soldier>,
     pub bullets: Vec<Bullet>,
     pub grenades: Vec<Grenade>,
@@ -361,6 +367,7 @@ impl World {
         let rng = fastrand::Rng::with_seed(seed);
         World {
             tick: 0,
+            water: water::initial_depth(&map),
             map,
             soldiers: Vec::new(),
             bullets: Vec::new(),
@@ -433,6 +440,7 @@ impl World {
             grenades: [0; 3],
             grenade_charge: 0.0,
             flashed: 0.0,
+            under_water: 0.0,
             bleed: 0.0,
             revive: 0.0,
             money: rules::START_MONEY,
@@ -472,6 +480,7 @@ impl World {
         combat::step(self);
         grenades::step(self);
         artillery::step(self);
+        water::update(self);
         rules::crush(self);
         drops::step(self);
         for s in &mut self.soldiers {

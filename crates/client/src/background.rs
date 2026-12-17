@@ -8,7 +8,7 @@ use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use bevy::transform::TransformSystems;
 
-use crate::{Sim, z};
+use crate::{Sim, camera::MainCamera, z};
 
 /// Camera height at which the layers sit where they were generated. Must match background.wesl.
 const CAM_REF_Y: f32 = 200.0;
@@ -16,6 +16,8 @@ const BOTTOM: f32 = -20000.0;
 const SKY: f32 = 0.0;
 const LAYER: f32 = 1.0;
 const FIRE: f32 = 2.0;
+/// The lowest the bottom of the view goes. Must match LOWEST_VIEW in camera.rs.
+const LOWEST_BOTTOM: f32 = 60.0;
 
 pub struct BackgroundPlugin;
 
@@ -47,17 +49,21 @@ impl Material2d for Backdrop {
     }
 }
 
-/// 0 moves with the camera, 1 is fixed to the world.
+/// 0 moves with the camera, 1 is fixed to the world, more than 1 is in front of the world and moves faster.
 #[derive(Component)]
 struct Parallax(f32);
 
-fn follow_camera(cameras: Query<&Transform, (With<Camera2d>, Without<Parallax>)>, mut layers: Query<(&Parallax, &mut Transform)>) {
-    let Some(cam) = cameras.iter().next() else { return };
+fn follow_camera(cameras: Query<(&Transform, &Projection), (With<MainCamera>, Without<Parallax>)>, mut layers: Query<(&Parallax, &mut Transform)>) {
+    let Some((cam, projection)) = cameras.iter().next() else { return };
+    let Projection::Orthographic(o) = projection else { return };
+    let bottom = cam.translation.y + o.area.min.y;
     let cam = cam.translation.truncate() - Vec2::new(0.0, CAM_REF_Y);
     for (parallax, mut transform) in &mut layers {
         let offset = cam * (1.0 - parallax.0);
         transform.translation.x = offset.x;
-        transform.translation.y = offset.y;
+        // The foreground hugs the bottom of the view. When the view climbs, the ground comes down to the bottom,
+        // so the foreground drops away faster to keep clear of where soldiers stand.
+        transform.translation.y = if parallax.0 > 1.0 { bottom - (bottom - LOWEST_BOTTOM).max(0.0) * (parallax.0 - 1.0) * 3.0 } else { offset.y };
     }
 }
 
@@ -73,20 +79,23 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
     ));
 
     // Far to near. Each layer is darker and less hazy than the one behind it, so the ranges read as separate bands.
-    let layers: [(f32, f32, [f32; 3], f32); 9] = [
+    let layers: [(f32, f32, [f32; 3], f32); 11] = [
         (0.03, 0.72, [0.06, 0.04, 0.045], 290.0),
         (0.07, 0.56, [0.05, 0.035, 0.04], 260.0),
         (0.12, 0.46, [0.035, 0.026, 0.03], 240.0),
         (0.18, 0.38, [0.02, 0.016, 0.02], 200.0),
-        (0.25, 0.3, [0.016, 0.013, 0.015], 200.0),
-        (0.33, 0.22, [0.012, 0.01, 0.012], 180.0),
-        (0.42, 0.15, [0.01, 0.009, 0.01], 165.0),
-        (0.52, 0.09, [0.009, 0.008, 0.008], 150.0),
-        (0.64, 0.04, [0.006, 0.005, 0.005], 110.0),
+        (0.25, 0.3, [0.016, 0.013, 0.019], 200.0),
+        (0.33, 0.22, [0.012, 0.01, 0.017], 180.0),
+        (0.42, 0.15, [0.01, 0.009, 0.017], 165.0),
+        (0.52, 0.09, [0.008, 0.008, 0.015], 150.0),
+        (0.64, 0.04, [0.006, 0.006, 0.013], 110.0),
+        // In front of the soldiers. Heights count from the bottom of the view; no mist on them.
+        (1.3, 0.0, [0.008, 0.007, 0.014], -1e5),
+        (1.75, 0.0, [0.0022, 0.0022, 0.005], -1e5),
     ];
     for (i, (parallax, haze, color, ground)) in layers.into_iter().enumerate() {
-        let x0 = -2500.0;
-        let x1 = parallax * map_width + 2500.0;
+        let x0 = -2500.0 * parallax.max(1.0);
+        let x1 = parallax * map_width + 2500.0 * parallax.max(1.0);
         let mut shape = Shape::default();
         let mut fires = Vec::new();
         match i {
@@ -98,9 +107,12 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
             5 => hills(&mut shape, &mut fires, &mut rng, x0, x1),
             6 => ridge(&mut shape, &mut rng, x0, x1, 170.0, 70.0, 380.0, Some((40.0, 70.0, 0.35))),
             7 => near(&mut shape, &mut rng, x0, x1),
+            9 => foreground(&mut shape, &mut rng, x0, x1, 85.0, false),
+            10 => foreground(&mut shape, &mut rng, x0, x1, 45.0, true),
             _ => ridge(&mut shape, &mut rng, x0, x1, 95.0, 55.0, 300.0, Some((45.0, 85.0, 0.15))),
         }
         let z = z::PARALLAX + i as f32 * 2.0;
+        let z = if parallax > 1.0 { z::FOREGROUND + i as f32 } else { z };
         commands
             .spawn((
                 Parallax(parallax),
@@ -159,6 +171,64 @@ fn mountains(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
     };
     let pts: Vec<Vec2> = (0..=((x1 - x0) / 10.0) as i32).map(|i| x0 + i as f32 * 10.0).map(|x| Vec2::new(x, height(x))).collect();
     shape.profile(&pts, BOTTOM);
+}
+
+/// Rubble, rocks and grass just in front of the soldiers. The nearest one has tall weeds and now and then
+/// a dead tree that leans up out of the view.
+fn foreground(shape: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32, base: f32, near: bool) {
+    let t = table(rng);
+    let height = |x: f32| base + 45.0 * fbm(&t, x / 260.0, 4) - 25.0;
+    let pts: Vec<Vec2> = (0..=((x1 - x0) / 8.0) as i32).map(|i| x0 + i as f32 * 8.0).map(|x| Vec2::new(x, height(x))).collect();
+    shape.profile(&pts, BOTTOM);
+    let mut x = x0;
+    while x < x1 {
+        let g = height(x);
+        let r = rng.f32();
+        if r < 0.55 {
+            // A tuft of grass.
+            let reach = if near { 70.0 + rng.f32() * 110.0 } else { 25.0 + rng.f32() * 40.0 };
+            for _ in 0..5 + rng.usize(..7) {
+                let from = Vec2::new(x + rng.f32() * 26.0, g - 4.0);
+                let lean = FRAC_PI_2 + (rng.f32() - 0.5) * 0.9;
+                let len = reach * (0.5 + rng.f32() * 0.5);
+                let mid = from + Vec2::from_angle(lean) * len * 0.55;
+                let tip = mid + Vec2::from_angle(lean + (lean - FRAC_PI_2) * 0.8) * len * 0.45;
+                shape.taper(from, mid, 4.0, 2.4);
+                shape.taper(mid, tip, 2.4, 0.4);
+            }
+        } else if r < 0.8 {
+            // A broken slab of concrete with rebar sticking out.
+            let w = 30.0 + rng.f32() * 60.0;
+            let h = 14.0 + rng.f32() * 26.0;
+            let tilt = (rng.f32() - 0.5) * 0.5;
+            let up = Vec2::from_angle(FRAC_PI_2 + tilt);
+            let side = Vec2::new(up.y, -up.x);
+            let a = Vec2::new(x, g - 8.0);
+            shape.quad(a, a + side * w, a + side * w + up * h * (0.6 + rng.f32() * 0.4), a + up * h);
+            for _ in 0..rng.usize(..3) {
+                let from = a + side * w * rng.f32() + up * h * 0.6;
+                shape.line(from, from + Vec2::from_angle(FRAC_PI_2 + (rng.f32() - 0.5) * 1.6) * (15.0 + rng.f32() * 25.0), 1.6);
+            }
+        } else if near && r < 0.83 {
+            // A dead tree that leans in from the edge, taller than the view.
+            let lean = FRAC_PI_2 + (rng.f32() - 0.5) * 0.35;
+            let len = 420.0 + rng.f32() * 260.0;
+            tree(shape, rng, Vec2::new(x, g - 10.0), lean, len, 34.0, 4);
+        } else {
+            // A rock.
+            let w = 20.0 + rng.f32() * 40.0;
+            let h = w * (0.4 + rng.f32() * 0.3);
+            let c = Vec2::new(x, g - 4.0);
+            let n = 8;
+            for k in 0..n {
+                let a = std::f32::consts::PI * k as f32 / n as f32;
+                let b = std::f32::consts::PI * (k + 1) as f32 / n as f32;
+                let p = |a: f32| c + Vec2::new(a.cos() * w * 0.5, a.sin() * h);
+                shape.tri(c, p(a), p(b));
+            }
+        }
+        x += if near { 160.0 + rng.f32() * 420.0 } else { 70.0 + rng.f32() * 200.0 };
+    }
 }
 
 /// A rolling ridge. With `pines` (min height, max height, share of ground covered) it carries a fir line.

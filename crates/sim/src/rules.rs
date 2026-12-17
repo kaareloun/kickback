@@ -335,6 +335,7 @@ fn new_round(world: &mut World) {
     }
     let seed = world.rng.u64(..);
     world.map = Map::generate(seed);
+    world.water = crate::water::initial_depth(&world.map);
     world.bounds = Bounds { left: 0.0, right: world.map.width, target_left: 0.0, target_right: world.map.width };
     world.bullets.clear();
     world.drops.clear();

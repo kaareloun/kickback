@@ -46,6 +46,7 @@ mod clips;
 mod soldier_view;
 #[cfg(feature = "terrain")]
 mod terrain;
+mod water;
 mod weather;
 
 use std::collections::HashMap;
@@ -166,6 +167,7 @@ pub mod z {
     pub const BULLETS: f32 = 20.0;
     pub const PARTICLES: f32 = 30.0;
     pub const LIGHTS: f32 = 40.0;
+    pub const FOREGROUND: f32 = 50.0;
 }
 
 /// Set of systems that run in `FixedUpdate`, in this order.
@@ -198,7 +200,7 @@ fn main() {
         .configure_sets(FixedUpdate, (TickSet::Input, TickSet::Step).chain())
         .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>)))
         .add_plugins(net_client::NetClientPlugin)
-        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin));
+        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin, water::WaterPlugin));
     #[cfg(feature = "audio")]
     app.add_plugins(audio::AudioPlugin);
     #[cfg(feature = "background")]

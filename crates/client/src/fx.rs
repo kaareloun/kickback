@@ -28,6 +28,7 @@ const MAX_SPARKS: usize = 400;
 const MAX_PUFFS: usize = 1400;
 const MAX_CASINGS: usize = 200;
 const MAX_CHIPS: usize = 900;
+const MAX_BLOCKS: usize = 400;
 const GRAVITY: f32 = 900.0;
 const MAX_SCORCHES: usize = 16;
 const SCORCH_LIFE: f32 = 20.0;
@@ -162,6 +163,10 @@ struct Fx {
     heat: HashMap<PlayerId, f32>,
     /// Artillery strikes: where, and seconds since.
     blasts: Vec<(Vec2, f32)>,
+    /// Whole blocks of a falling house. They burst into chips where they land.
+    blocks: Vec<Bit>,
+    /// Rubble heaps that still smoke: middle, half width, seconds left.
+    smolders: Vec<(Vec2, f32, f32)>,
 }
 
 fn set_limits(graphics: Res<Graphics>, mut fx: ResMut<Fx>) {
@@ -255,7 +260,7 @@ fn spawn_from_events(
     if let Some(fresh) = seen_rubble.and_then(|n| rubble.get(n..)) {
         for r in fresh {
             let blast = blasts.iter().copied().filter(|b| b.distance(r.pos) < 700.0).min_by(|a, b| a.distance(r.pos).total_cmp(&b.distance(r.pos)));
-            crumble(&mut fx, r, blast);
+            crumble(&mut fx, r, blast, fresh.len() >= 12);
         }
         // A whole house came down: dust rolls out along the ground from its foot.
         if fresh.len() >= 12 {
@@ -508,6 +513,39 @@ fn bounce(fx: &mut Fx, pos: Vec2, speed: f32) {
     }
 }
 
+/// A falling block hit something: it bursts into chips and a puff of dust.
+fn shatter(fx: &mut Fx, b: &Bit, at: Vec2) {
+    let half = b.size.x * 0.5;
+    for _ in 0..rand(5.0, 9.0) as usize {
+        let s = rand(4.0, 12.0);
+        let chip = Bit {
+            pos: at + Vec2::new(rand(-half, half), rand(2.0, 12.0)),
+            vel: Vec2::new(rand(-160.0, 160.0) + b.vel.x * 0.3, rand(60.0, 240.0)),
+            angle: rand(0.0, TAU),
+            spin: rand(-10.0, 10.0),
+            size: Vec2::new(s, s * rand(0.5, 0.9)),
+            color: (b.color * rand(0.6, 1.0)).with_w(1.0),
+            bounces: 1,
+            resting: false,
+            life: rand(4.0, 8.0),
+            fade: 1.0,
+        };
+        push(&mut fx.chips, MAX_CHIPS, chip);
+    }
+    let life = rand(2.5, 4.0);
+    let puff = Puff {
+        pos: at + Vec2::new(0.0, 10.0),
+        vel: Vec2::new(rand(-60.0, 60.0), rand(10.0, 50.0)),
+        size: rand(22.0, 34.0),
+        grow: rand(35.0, 60.0),
+        drift: Vec2::new(0.0, 6.0),
+        color: (b.color * 0.75).with_w(rand(0.4, 0.6)),
+        life,
+        max_life: life,
+    };
+    push(&mut fx.puffs, fx.max_puffs, puff);
+}
+
 fn shot(fx: &mut Fx, muzzle: Vec2, dir: Vec2, weapon: WeaponKind) {
     let flash_life = if weapon == WeaponKind::Sniper { 0.06 } else { 0.045 };
     fx.glows.push(Glow {
@@ -630,10 +668,28 @@ fn scatter(fx: &mut Fx, s: &Scatter) {
 }
 
 /// A block coming down: a few big tumbling chunks, small chips and dust. Near a blast the chunks fly out from it.
-fn crumble(fx: &mut Fx, r: &kickback_sim::map::Rubble, blast: Option<Vec2>) {
+/// A block of a falling house away from the blast drops whole and bursts where it lands.
+fn crumble(fx: &mut Fx, r: &kickback_sim::map::Rubble, blast: Option<Vec2>, house: bool) {
     let (_, dust, chip, shape, _) = debris(r.material);
     let half = r.width * 0.5;
     let center = r.pos + Vec2::new(0.0, r.width * 0.5);
+    if house && blast.is_none_or(|b| b.distance(center) > 260.0) {
+        let away = blast.map_or(Vec2::ZERO, |b| (center - b).normalize_or_zero() * rand(20.0, 90.0));
+        let block = Bit {
+            pos: center,
+            vel: away + Vec2::new(rand(-25.0, 25.0), rand(-30.0, 20.0)),
+            angle: rand(-0.08, 0.08),
+            spin: rand(-1.2, 1.2),
+            size: Vec2::new(r.width, r.width.min(40.0)) * 0.96,
+            color: (chip * rand(0.7, 0.95)).with_w(1.0),
+            bounces: 0,
+            resting: false,
+            life: 1.0,
+            fade: 1.0,
+        };
+        push(&mut fx.blocks, MAX_BLOCKS, block);
+        return;
+    }
     let fling = |p: Vec2| match blast {
         Some(b) => (p - b).normalize_or(Vec2::Y) * rand(250.0, 750.0) * (1.0 - b.distance(p) / 700.0).max(0.2) + Vec2::new(0.0, rand(80.0, 260.0)),
         None => Vec2::new(rand(-50.0, 50.0), rand(-40.0, 40.0)),
@@ -719,6 +775,7 @@ fn dust_wave(fx: &mut Fx, map: &kickback_sim::map::Map, fresh: &[kickback_sim::m
         };
         push(&mut fx.puffs, fx.max_puffs, puff);
     }
+    fx.smolders.push((Vec2::new(mid, map.ground_height(mid)), (hi - lo) * 0.5 + 20.0, 30.0));
 }
 
 fn impact(fx: &mut Fx, material: Material, pos: Vec2, normal: Vec2, weapon: WeaponKind) {
@@ -946,6 +1003,88 @@ fn simulate(time: Res<Time>, sim: Res<Sim>, mut fx: ResMut<Fx>) {
     }
     fx.casings.retain(|b| b.fade > 0.0);
     fx.chips.retain(|b| b.fade > 0.0);
+
+    let mut landed = Vec::new();
+    let mut trail = Vec::new();
+    fx.blocks.retain_mut(|b| {
+        if fastrand::f32() < dt * 14.0 {
+            trail.push(b.pos);
+        }
+        b.vel.y -= GRAVITY * dt;
+        b.angle += b.spin * dt;
+        let next = b.pos + b.vel * dt;
+        // The bottom edge, not the middle, has to reach the ground.
+        let foot = Vec2::new(0.0, b.size.y * 0.5);
+        match map.raycast(b.pos - foot, next - foot) {
+            Some(hit) => {
+                landed.push((Bit { ..*b }, hit.point));
+                false
+            }
+            None => {
+                b.pos = next;
+                b.pos.y > -2000.0
+            }
+        }
+    });
+    for (b, at) in landed {
+        shatter(fx, &b, at);
+    }
+    for at in trail {
+        let life = rand(1.2, 2.4);
+        let puff = Puff {
+            pos: at,
+            vel: Vec2::new(rand(-8.0, 8.0), rand(-4.0, 8.0)),
+            size: rand(8.0, 14.0),
+            grow: rand(16.0, 26.0),
+            drift: Vec2::new(10.0, 4.0),
+            color: Vec4::new(0.36, 0.33, 0.29, rand(0.18, 0.3)),
+            life,
+            max_life: life,
+        };
+        push(&mut fx.puffs, fx.max_puffs, puff);
+    }
+
+    // A fresh heap of rubble keeps smoking for a while, thinner as it cools.
+    for s in &mut fx.smolders {
+        s.2 -= dt;
+    }
+    fx.smolders.retain(|s| s.2 > 0.0);
+    for k in 0..fx.smolders.len() {
+        let (at, half, left) = fx.smolders[k];
+        let heat = (left / 30.0).min(1.0);
+        // Fires still burn in the heap for the first seconds, then only embers glow.
+        // The heap center comes from the ground line, which ignores craters and rubble.
+        let top = |x: f32| map.raycast(Vec2::new(x, at.y + 400.0), Vec2::new(x, at.y - 400.0)).map_or(at, |h| h.point);
+        if fastrand::f32() < heat * heat * dt * 12.0 {
+            let pos = top(at.x + rand(-half, half) * 0.8) + Vec2::new(0.0, rand(0.0, 20.0));
+            let life = rand(0.4, 1.0);
+            let fire = Glow { kind: GlowKind::Fire, pos, vel: Vec2::new(rand(-15.0, 15.0), rand(20.0, 60.0)), dir: Vec2::X, scale: rand(18.0, 46.0) * heat, life, max_life: life };
+            push(&mut fx.glows, fx.max_sparks, fire);
+            let light = Glow { kind: GlowKind::Light(260.0 * heat), pos, vel: Vec2::ZERO, dir: Vec2::X, scale: 0.5, life: 0.25, max_life: 0.25 };
+            push(&mut fx.glows, fx.max_sparks, light);
+        }
+        if fastrand::f32() < heat * dt * 7.0 {
+            let pos = top(at.x + rand(-half, half)) + Vec2::new(0.0, rand(0.0, 14.0));
+            let vel = Vec2::new(rand(-60.0, 60.0), rand(160.0, 340.0));
+            let ember = Glow { kind: GlowKind::Ember, pos, vel, dir: Vec2::X, scale: rand(0.6, 1.3), life: rand(0.8, 1.8), max_life: 1.8 };
+            push(&mut fx.glows, fx.max_sparks, ember);
+        }
+        if fastrand::f32() > heat * dt * 9.0 {
+            continue;
+        }
+        let life = rand(4.0, 7.0);
+        let puff = Puff {
+            pos: top(at.x + rand(-half, half)) + Vec2::new(0.0, rand(5.0, 30.0)),
+            vel: Vec2::new(rand(-10.0, 10.0), rand(25.0, 55.0)),
+            size: rand(10.0, 18.0),
+            grow: rand(18.0, 30.0),
+            drift: Vec2::new(14.0, 10.0),
+            color: Vec4::new(0.1, 0.095, 0.09, rand(0.25, 0.45) * (0.4 + 0.6 * heat)),
+            life,
+            max_life: life,
+        };
+        push(&mut fx.puffs, fx.max_puffs, puff);
+    }
 }
 
 fn draw(
@@ -1031,6 +1170,11 @@ fn draw(
     }
     for b in fx.chips.iter().chain(&fx.casings) {
         solid.solid(b.pos, b.size, b.angle, b.color.with_w(b.fade.clamp(0.0, 1.0)));
+    }
+    // A dark rim and a lighter face, so a falling block reads as a block and not a flat square.
+    for b in &fx.blocks {
+        solid.solid(b.pos, b.size, b.angle, (b.color * 0.55).with_w(1.0));
+        solid.solid(b.pos + Vec2::new(-1.0, 1.0), b.size - 6.0, b.angle, b.color);
     }
     for gr in &sim.0.grenades {
         let pos = gr.pos - gr.vel * DT * (1.0 - alpha);
