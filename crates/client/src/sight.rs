@@ -6,7 +6,7 @@ use kickback_sim::{
     grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS},
 };
 
-use crate::{LocalPlayer, PrevPositions, Sim, lerp_pos, z};
+use crate::{LocalPlayer, PrevPositions, Sim, lerp_pos, weather::Weather, z};
 
 const RAYS: usize = 600;
 /// Rays end here. Past the widest view.
@@ -79,6 +79,7 @@ fn update_sight(
     prev: Res<PrevPositions>,
     fixed: Res<Time<Fixed>>,
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
+    weather: Res<Weather>,
     mut seen: ResMut<Seen>,
     fog: Single<(&Mesh2d, &mut Visibility), With<Fog>>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -100,7 +101,7 @@ fn update_sight(
     let map = &world.map;
     let reach = |dir: Vec2| {
         let wall = map.raycast(eye, eye + dir * REACH).map_or(REACH, |h| h.t * REACH);
-        wall.min(smoke_hit(&world.smokes, eye, dir))
+        wall.min(smoke_hit(&world.smokes, eye, dir)).min(REACH * weather.visibility())
     };
 
     let me_team = world.soldier(me.0).map(|s| s.team);

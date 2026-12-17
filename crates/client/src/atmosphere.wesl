@@ -1,11 +1,15 @@
 import bevy_sprite_render::mesh2d::{vertex_output::VertexOutput, view_bindings::{view, globals}};
 
 struct Atmos {
-    // kind (0 air, 1 particles), seed
+    // kind (0 air, 1 particles), seed, 1 to draw ash
     params: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: Atmos;
+// rain, fog, gloom, lightning flash
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> weather: vec4<f32>;
+// wind, world x of the bolt, bolt seed
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> storm: vec4<f32>;
 
 // Sun placement from background.wesl, so the mist glows toward the drawn sun.
 const CAM_REF_Y: f32 = 200.0;
@@ -90,6 +94,42 @@ fn paper(rel: vec2<f32>, cam: vec2<f32>, cell: f32, p: f32, size: f32, density: 
     return smoothstep(0.8, 0.0, max(q.x, q.y));
 }
 
+// Rain streaks slanted by the wind. Returns their coverage at this pixel.
+fn rain(rel: vec2<f32>, cam: vec2<f32>, cell: f32, p: f32, density: f32, seed: f32) -> f32 {
+    if density <= 0.0 {
+        return 0.0;
+    }
+    let dir = normalize(vec2(-0.12 - 0.5 * storm.x, -1.0));
+    let q = rel + cam * p;
+    let across = dot(q, vec2(-dir.y, dir.x));
+    let along = dot(q, dir) - 1500.0 * p * globals.time;
+    let col = floor(across / cell);
+    let len = 22.0 + 26.0 * p;
+    let gap = len * 3.0;
+    let v = along / gap + hash(vec2(col, seed)) * 17.0;
+    let id = floor(v);
+    if hash(vec2(col + 0.5, id + seed)) > density {
+        return 0.0;
+    }
+    let x = (fract(across / cell) - 0.2 - 0.6 * hash(vec2(id, col + seed))) * cell;
+    let y = fract(v) * gap;
+    return smoothstep(0.0, len * 0.3, y) * smoothstep(len, len * 0.5, y) * smoothstep(1.3 * p, 0.0, abs(x));
+}
+
+// A lightning bolt from the clouds down to the ground at storm.y.
+fn bolt(world: vec2<f32>, above: f32) -> f32 {
+    let s = storm.z;
+    let wiggle = (fbm(vec2(world.y / 260.0, s), 3) - 0.5) * 320.0 + (noise(vec2(world.y / 28.0, s + 3.0)) - 0.5) * 36.0;
+    let d = abs(world.x - storm.y - wiggle);
+    return (smoothstep(3.5, 0.0, d) + 0.3 * smoothstep(70.0, 0.0, d)) * smoothstep(-5.0, 60.0, above);
+}
+
+// Lays a premultiplied layer of `color` at `alpha` over `under`.
+fn over(under: vec4<f32>, color: vec3<f32>, alpha: f32) -> vec4<f32> {
+    let a = clamp(alpha, 0.0, 1.0);
+    return vec4(color * a + under.rgb * (1.0 - a), a + under.a * (1.0 - a));
+}
+
 fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     let t = globals.time;
     let seed = material.params.y;
@@ -101,13 +141,14 @@ fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
 
     // Ground mist: pools in valleys, a thin rolling band on the ridges.
     var mist_a = 0.0;
-    let max_thick = (20.0 + in.uv.x * 0.55) * 1.45;
+    let fog = weather.y;
+    let max_thick = (20.0 + in.uv.x * 0.55) * 1.45 * (1.0 + 4.0 * fog);
     if above < max_thick {
         let n = fbm(vec2(world.x / 300.0 + t * 0.03, world.y / 50.0 - t * 0.01), 4);
         let fine = fbm(vec2(world.x / 80.0 - t * 0.06, world.y / 22.0), 2);
         let thick = max_thick * (0.38 + 0.62 * n);
         let dens = pow(clamp(1.0 - above / thick, 0.0, 1.0), 1.6) * smoothstep(-24.0, 2.0, above);
-        mist_a = dens * (0.1 + 0.2 * valley) * (0.55 + 0.7 * fine);
+        mist_a = min(dens * (0.1 + 0.2 * valley + 0.25 * fog) * (0.55 + 0.7 * fine), 0.85);
     }
     let toward_sun = exp(-abs(rel.x - sun.x) / 900.0);
     let mist = vec3(0.13, 0.08, 0.055) + vec3(0.22, 0.1, 0.04) * toward_sun;
@@ -118,16 +159,30 @@ fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
 
     let alpha = clamp(mist_a + a * (1.0 - mist_a) + pp, 0.0, 1.0);
     let c = mist * mist_a + ASH * 0.6 * a + PAPER * 0.6 * pp;
-    return vec4(c, alpha);
+    var out = vec4(c, alpha);
+    // Far rain, thinner and slower than the rain in front.
+    out = over(out, vec3(0.42, 0.44, 0.48), rain(rel, cam, 11.0, 0.7, 0.22 * weather.x, seed + 5.0) * 0.3);
+    out = over(out, vec3(0.9, 0.93, 1.0), bolt(world, above) * weather.w);
+    return out;
 }
 
 fn particles(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     let rel = in.world_position.xy - cam;
-    let near = ash(rel, cam, 120.0, 1.0, 3.0, 0.5, 11.0) * 0.8;
-    let blur = ash(rel, cam, 230.0, 1.3, 6.5, 0.3, 23.0) * 0.4;
-    let a = clamp(near + blur, 0.0, 1.0);
-    let pp = paper(rel, cam, 260.0, 1.05, 4.0, 0.05, 37.0);
-    return vec4(ASH * a * (1.0 - pp) + PAPER * pp, clamp(a + pp, 0.0, 1.0));
+    var out = vec4(0.0);
+    if material.params.z > 0.5 {
+        let near = ash(rel, cam, 120.0, 1.0, 3.0, 0.5, 11.0) * 0.8;
+        let blur = ash(rel, cam, 230.0, 1.3, 6.5, 0.3, 23.0) * 0.4;
+        let a = clamp(near + blur, 0.0, 1.0);
+        let pp = paper(rel, cam, 260.0, 1.05, 4.0, 0.05, 37.0);
+        out = vec4(ASH * a * (1.0 - pp) + PAPER * pp, clamp(a + pp, 0.0, 1.0));
+    }
+    let wet = rain(rel, cam, 8.0, 1.0, 0.3 * weather.x, 71.0) * 0.4 + rain(rel, cam, 15.0, 1.35, 0.25 * weather.x, 91.0) * 0.3;
+    out = over(out, vec3(0.55, 0.58, 0.63), wet);
+    // Fog closes in from the edges of the view: the middle stays clear.
+    let far = smoothstep(150.0, 1100.0, length(rel * vec2(1.0, 1.7)));
+    out = over(out, vec3(0.3, 0.29, 0.28) * (1.0 - 0.5 * weather.z), weather.y * (0.15 + 0.6 * far));
+    out = over(out, vec3(0.02, 0.025, 0.035), weather.z * 0.4);
+    return over(out, vec3(0.8, 0.86, 1.0), weather.w * 0.18);
 }
 
 @fragment

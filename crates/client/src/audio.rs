@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use fastrand::Rng;
 use kickback_sim::{Event, HitZone, PlayerId, Vec2, WeaponKind, artillery, map::Material};
 
-use crate::{LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet, camera::FreeLook};
+use crate::{LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet, camera::FreeLook, weather::Weather};
 
 pub struct AudioPlugin;
 
@@ -18,6 +18,8 @@ impl Plugin for AudioPlugin {
 
 const RATE: u32 = 44100;
 const SR: f32 = RATE as f32;
+/// Seconds in one rain clip.
+const RAIN_CLIP: f32 = 2.4;
 const MAX_VOICES: usize = 24;
 const HEARING_RANGE: f32 = 2000.0;
 /// Blasts closer than this leave the ears ringing.
@@ -53,6 +55,10 @@ enum Sfx {
     Strike,
     /// An artillery shell falling, from a high whistle down to a low one.
     Whistle,
+    /// A stretch of rain. Played back to back while it rains.
+    Rain,
+    /// A crack of lightning and the rumble after it.
+    Thunder,
     /// A smoke grenade going off and hissing out.
     Smoke,
     /// An overheated barrel venting steam.
@@ -130,6 +136,8 @@ fn play_sounds(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     free: Res<FreeLook>,
+    // Next rain clip, then the bolt and the time its thunder is due.
+    (weather, mut sky): (Res<Weather>, Local<(f32, u64, f32)>),
     time: Res<Time>,
     mut next_whiz: Local<f32>,
     mut heartbeat: Local<i64>,
@@ -191,6 +199,21 @@ fn play_sounds(
             play(Sfx::Distant, ear + Vec2::new(side * (700.0 + fastrand::f32() * 500.0), 0.0), 0.5 + fastrand::f32() * 0.5);
         }
         *next_distant = time.elapsed_secs() + 4.0 + fastrand::f32() * 10.0;
+    }
+
+    let now = time.elapsed_secs();
+    if weather.rain > 0.05 && now > sky.0 {
+        play(Sfx::Rain, ear, weather.rain * 0.55);
+        sky.0 = now + RAIN_CLIP - 0.4;
+    }
+    // Thunder comes a moment after the flash, later for a bolt farther away.
+    let far = (weather.bolt_x - ear.x).abs();
+    if weather.flash > 0.5 && weather.bolt != sky.1 {
+        (sky.1, sky.2) = (weather.bolt, now + 0.3 + far / 2000.0);
+    }
+    if sky.2 > 0.0 && now > sky.2 {
+        play(Sfx::Thunder, ear, (1.2 - far / 4000.0).max(0.4));
+        sky.2 = 0.0;
     }
 
     for miss in near_misses.read() {
@@ -1008,6 +1031,29 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         let mut air = Biquad::new(Pass::Band, 1400.0, 0.8);
         noise(&mut b, rng, 0.0, 0.15, fall * 0.8, fall * 0.2, |x| air.run(x));
         out.push((Sfx::Whistle, finish(b, 0.7)));
+    }
+    {
+        let mut b = vec![0.0; idx(RAIN_CLIP)];
+        let mut hiss = Biquad::new(Pass::Band, 5000.0, 0.4);
+        let mut patter = Biquad::new(Pass::Band, 1800.0, 0.7);
+        for (j, x) in b.iter_mut().enumerate() {
+            let t = j as f32 / SR;
+            let fade = (t / 0.4).min(1.0) * ((RAIN_CLIP - t) / 0.4).min(1.0);
+            let drop = if rng.f32() < 0.004 { rng.f32() * 2.0 - 1.0 } else { 0.0 };
+            *x = (hiss.run(rng.f32() * 2.0 - 1.0) * 0.5 + patter.run(drop) * 2.5) * fade;
+        }
+        out.push((Sfx::Rain, finish(b, 0.6)));
+    }
+    for _ in 0..2 {
+        let mut b = vec![0.0; idx(5.0)];
+        let mut crack = Biquad::new(Pass::High, 1500.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.2, 0.002, 0.12, |x| crack.run(x));
+        let mut lp = Biquad::new(Pass::Low, 220.0, 0.7);
+        noise(&mut b, rng, 0.05, 3.5, 0.3, jitter(1.6, 0.2), |x| lp.run(x));
+        let mut roll = Biquad::new(Pass::Low, 90.0, 0.7);
+        noise(&mut b, rng, 0.6, 4.0, 0.8, 1.8, |x| roll.run(x));
+        echo(&mut b, &[(jitter(0.5, 0.2), 0.4), (jitter(1.3, 0.2), 0.3)]);
+        out.push((Sfx::Thunder, finish(b, 0.9)));
     }
     {
         let mut b = vec![0.0; idx(3.4)];

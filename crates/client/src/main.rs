@@ -46,6 +46,7 @@ mod clips;
 mod soldier_view;
 #[cfg(feature = "terrain")]
 mod terrain;
+mod weather;
 
 use std::collections::HashMap;
 
@@ -197,7 +198,7 @@ fn main() {
         .configure_sets(FixedUpdate, (TickSet::Input, TickSet::Step).chain())
         .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>)))
         .add_plugins(net_client::NetClientPlugin)
-        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin));
+        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin));
     #[cfg(feature = "audio")]
     app.add_plugins(audio::AudioPlugin);
     #[cfg(feature = "background")]

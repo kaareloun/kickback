@@ -7,7 +7,7 @@ use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipe
 use bevy::transform::TransformSystems;
 use kickback_sim::map::Map;
 
-use crate::{Sim, camera::MainCamera, graphics::Graphics, z};
+use crate::{Sim, camera::MainCamera, graphics::Graphics, weather::Weather, z};
 
 const AIR: f32 = 0.0;
 const PARTICLES: f32 = 1.0;
@@ -28,16 +28,22 @@ impl Plugin for AtmospherePlugin {
         embedded_asset!(app, "atmosphere.wesl");
         app.add_plugins(Material2dPlugin::<Atmos>::default())
             .add_systems(Startup, spawn_particles)
-            .add_systems(Update, (rebuild, show_ash.run_if(resource_changed::<Graphics>)))
+            .add_systems(Update, (rebuild, apply_weather).chain())
             .add_systems(PostUpdate, follow_camera.before(TransformSystems::Propagate));
     }
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 struct Atmos {
-    /// Kind (air, particles), seed.
+    /// Kind (air, particles), seed, 1 to draw ash.
     #[uniform(0)]
     params: Vec4,
+    /// Rain, fog, gloom, lightning flash. See `Weather`.
+    #[uniform(1)]
+    weather: Vec4,
+    /// Wind, world x of the bolt, bolt seed.
+    #[uniform(2)]
+    storm: Vec4,
 }
 
 impl Material2d for Atmos {
@@ -76,14 +82,16 @@ fn spawn_particles(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
     commands.spawn((
         FollowCamera,
         Mesh2d(meshes.add(quad.with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0f32; 4]; count]))),
-        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(PARTICLES, 0.0, 0.0, 0.0) })),
+        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(PARTICLES, 0.0, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::PARTICLES + 2.0),
     ));
 }
 
-fn show_ash(graphics: Res<Graphics>, mut ash: Query<&mut Visibility, With<FollowCamera>>) {
-    for mut v in &mut ash {
-        *v = if graphics.ash() { Visibility::Inherited } else { Visibility::Hidden };
+fn apply_weather(weather: Res<Weather>, graphics: Res<Graphics>, mut materials: ResMut<Assets<Atmos>>) {
+    for (_, m) in materials.iter_mut() {
+        m.params.z = graphics.ash() as u8 as f32;
+        m.weather = Vec4::new(weather.rain, weather.fog, weather.gloom, weather.flash);
+        m.storm = Vec4::new(weather.wind, weather.bolt_x, (weather.bolt % 997) as f32, 0.0);
     }
 }
 
@@ -107,7 +115,7 @@ fn rebuild(
     commands.spawn((
         SeedBuilt,
         Mesh2d(meshes.add(air_mesh(map))),
-        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(AIR, seed, 0.0, 0.0) })),
+        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(AIR, seed, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::SPLATS + 0.5),
     ));
 }
