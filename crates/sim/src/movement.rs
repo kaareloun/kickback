@@ -10,9 +10,9 @@ const MAX_FALL: f32 = 1100.0 * PACE;
 const RUN_SPEED: f32 = 300.0 * PACE;
 const CROUCH_SPEED: f32 = 120.0 * PACE;
 const PRONE_SPEED: f32 = 70.0 * PACE;
-/// A dive from a run: the hop up and the speed forward.
-const DIVE_HOP: f32 = 230.0 * PACE;
-const DIVE_SPEED: f32 = 360.0 * PACE;
+/// A dive from a run: a low hop so the body goes flat in the air, then the belly stops it fast.
+const DIVE_HOP: f32 = 110.0 * PACE;
+const DIVE_STOP_EASE: f32 = 0.07;
 // Speed eases toward its target. Each value is the time to close about 63% of the gap.
 const RUN_EASE: f32 = 0.07;
 const STOP_EASE: f32 = 0.045;
@@ -112,15 +112,14 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
     let move_x = input.move_x.signum() as f32;
     let prone_pressed = input.prone && !s.prev_input.prone;
     // A dive stays prone in the air. A real fall stands the soldier up.
-    let get_up = prone_pressed || (input.jump && !s.prev_input.jump) || (!s.grounded && s.vel.y < -DIVE_HOP * 1.6);
+    let get_up = prone_pressed || (input.jump && !s.prev_input.jump) || (!s.grounded && s.vel.y < -JUMP_SPEED * 0.75);
     let running = move_x != 0.0 && s.vel.x * move_x > ROLL_MIN_SPEED;
     let mut dove = false;
     if prone_pressed && !s.prone && s.grounded && s.roll_left == 0.0 && !s.on_stairs {
         s.prone = true;
         s.crouching = false;
         if running {
-            // Prone from a run is a dive: a low hop forward, then a slide on the belly.
-            s.vel = Vec2::new(move_x * s.vel.x.abs().max(DIVE_SPEED), DIVE_HOP);
+            s.vel.y = DIVE_HOP;
             s.grounded = false;
             dove = true;
         }
@@ -159,7 +158,7 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>) {
         } else if move_x == 0.0 || along * move_x < 0.0 {
             (move_x * speed, STOP_EASE)
         } else if along.abs() > speed {
-            (move_x * speed, OVERSPEED_EASE)
+            (move_x * speed, if s.prone { DIVE_STOP_EASE } else { OVERSPEED_EASE })
         } else {
             (move_x * speed, RUN_EASE)
         };
@@ -567,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn prone_from_a_run_dives_forward_and_lands_prone() {
+    fn prone_from_a_run_dives_low_and_stops_fast_on_the_belly() {
         let mut world = World::new(7);
         world.map = crate::Map::flat(2000.0, 0.0);
         let i = spawn(&mut world, Vec2::new(500.0, 2.0));
@@ -577,13 +576,19 @@ mod tests {
         world.soldiers[i].input.prone = true;
         run(&mut world, 1);
         world.soldiers[i].input.prone = false;
-        run(&mut world, 8);
+        let mut top = 0.0f32;
+        for _ in 0..16 {
+            run(&mut world, 1);
+            top = top.max(world.soldiers[i].pos.y);
+        }
         let s = &world.soldiers[i];
-        assert!(s.prone && !s.grounded && s.pos.y > 5.0, "in the air, prone");
-        run(&mut world, 60);
+        assert!(s.prone && s.grounded, "down on the belly within a quarter second");
+        assert!(top < 10.0, "a low dive, not a jump: {top}");
+        run(&mut world, 20);
         let s = &world.soldiers[i];
-        assert!(s.prone && s.grounded, "landed prone");
-        assert!(s.pos.x - start > 150.0, "carried forward: {}", s.pos.x - start);
+        assert!(s.vel.x < 70.0, "stopped to a crawl: {}", s.vel.x);
+        let carried = s.pos.x - start;
+        assert!((40.0..140.0).contains(&carried), "carried forward: {carried}");
     }
 
     #[test]

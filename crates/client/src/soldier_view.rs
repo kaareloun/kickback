@@ -422,7 +422,8 @@ fn animate(
         rig.still = if resting { rig.still + dt } else { 0.0 };
         ease(&mut rig.run, smooth(s.vel.x.abs() / 50.0), 10.0);
         ease(&mut rig.crouch, s.crouching as u8 as f32, 14.0);
-        ease(&mut rig.prone, s.prone as u8 as f32, 9.0);
+        // A dive throws the body flat before it lands.
+        ease(&mut rig.prone, s.prone as u8 as f32, if s.prone && !s.grounded { 20.0 } else { 9.0 });
         ease(&mut rig.air, !s.grounded as u8 as f32, if s.grounded { 20.0 } else { 7.0 });
         ease(&mut rig.reload, (s.held().reload_left > 0.0) as u8 as f32, 12.0);
         ease(&mut rig.kneel, work.is_some() as u8 as f32, 8.0);
