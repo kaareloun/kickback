@@ -1,10 +1,12 @@
-//! Trees and bushes on the open ground. Client only, placed from the map seed. They sway in the
-//! wind, shed leaves when shot through or pushed aside, and blasts strip them.
+//! Trees and bushes on the open ground. Client only, placed from the map seed. Each biome grows its own: leafy
+//! trees in autumn, snowy pines in winter, a few dead trees on the steppe, reeds and willows in the marsh. They sway
+//! in the wind, shed leaves when shot through or pushed aside, and blasts strip them.
 
 use std::collections::HashMap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bevy::prelude::*;
+use kickback_sim::biome::{self, Biome};
 use kickback_sim::{Event, map::Map};
 
 use crate::soldier_view::{Shape, SoldierArt, rgb, tone};
@@ -27,6 +29,16 @@ enum Kind {
     Autumn,
     Pine,
     Bush,
+    /// A dead tree, bare branches only.
+    Bare,
+    Reeds,
+}
+
+impl Kind {
+    /// Bushes and reeds bend from the ground and soldiers push through them.
+    fn low(self) -> bool {
+        matches!(self, Kind::Bush | Kind::Reeds)
+    }
 }
 
 /// One plant. The entity is the leaves (a whole bush, or a tree crown); trunks do not move.
@@ -63,6 +75,20 @@ fn spots(map: &Map, rng: &mut fastrand::Rng, every: (f32, f32), clear: f32) -> V
     out
 }
 
+/// One of the biomes at `x`, picked by their shares, so plants of both mix where two biomes blend.
+fn pick(map: &Map, rng: &mut fastrand::Rng, x: f32) -> Biome {
+    let mut r = rng.f32();
+    let mut picked = Biome::Autumn;
+    for (b, share) in biome::ALL.into_iter().zip(biome::weights(map, x)).filter(|&(_, share)| share > 0.0) {
+        picked = b;
+        r -= share;
+        if r < 0.0 {
+            break;
+        }
+    }
+    picked
+}
+
 fn grow(
     mut commands: Commands,
     sim: Res<Sim>,
@@ -83,9 +109,9 @@ fn grow(
         }
     }
     let mut rng = fastrand::Rng::with_seed(map.seed ^ 0x7AEE);
-    let mut spawn = |rng: &mut fastrand::Rng, kind: Kind, x: f32, depth: f32| {
+    let mut spawn = |rng: &mut fastrand::Rng, kind: Kind, biome: Biome, x: f32, depth: f32| {
         let base = Vec2::new(x, map.ground_height(x) - 2.0);
-        let (trunk, crown, center, radius, leaf) = plant(rng, kind);
+        let (trunk, crown, center, radius, leaf) = plant(rng, kind, biome);
         let trunk = trunk.map(|t| {
             commands
                 .spawn((Mesh2d(meshes.add(t.mesh())), MeshMaterial2d(art.lit.clone()), Transform::from_translation(base.extend(depth - 0.01))))
@@ -99,18 +125,40 @@ fn grow(
         ));
     };
     for x in spots(map, &mut rng, (260.0, 600.0), 60.0) {
-        let kind = match rng.f32() {
-            r if r < 0.62 => Kind::Broadleaf,
-            r if r < 0.8 => Kind::Autumn,
-            _ => Kind::Pine,
+        let biome = pick(map, &mut rng, x);
+        let kind = match (biome, rng.f32()) {
+            (Biome::Autumn, r) if r < 0.62 => Kind::Broadleaf,
+            (Biome::Autumn, r) if r < 0.8 => Kind::Autumn,
+            (Biome::Winter, r) if r < 0.2 => Kind::Bare,
+            (Biome::Autumn | Biome::Winter, _) => Kind::Pine,
+            // The steppe is bare but for a dead tree now and then.
+            (Biome::Steppe, r) if r < 0.65 => continue,
+            (Biome::Steppe, _) => Kind::Bare,
+            (Biome::Marsh, r) if r < 0.25 => continue,
+            (Biome::Marsh, r) if r < 0.7 => Kind::Broadleaf,
+            (Biome::Marsh, _) => Kind::Bare,
         };
         let depth = z::BACKDROPS + 2.0 + rng.f32();
-        spawn(&mut rng, kind, x, depth);
+        spawn(&mut rng, kind, biome, x, depth);
     }
     for x in spots(map, &mut rng, (110.0, 330.0), 40.0) {
+        let biome = pick(map, &mut rng, x);
+        let kind = match (biome, rng.f32()) {
+            (Biome::Winter, r) if r < 0.4 => continue,
+            (Biome::Steppe, r) if r < 0.45 => continue,
+            (Biome::Marsh, r) if r < 0.8 => Kind::Reeds,
+            _ => Kind::Bush,
+        };
         // Most bushes stand behind the fighters. Low ones in front hide a crouching soldier, not a standing one.
         let depth = if rng.f32() < 0.3 { z::SOLDIERS + 1.2 } else { z::BACKDROPS + 4.0 + rng.f32() };
-        spawn(&mut rng, Kind::Bush, x, depth);
+        spawn(&mut rng, kind, biome, x, depth);
+        // Reeds grow in beds of a few clumps.
+        if kind == Kind::Reeds {
+            for k in 1..2 + rng.usize(..3) {
+                let x = x + k as f32 * (18.0 + rng.f32() * 16.0);
+                spawn(&mut rng, kind, biome, x, depth + 0.01 * k as f32);
+            }
+        }
     }
 }
 
@@ -145,24 +193,83 @@ fn leaves(shape: &mut Shape, rng: &mut fastrand::Rng, color: LinearRgba, center:
     }
 }
 
+/// Snow lying on branches and leaves, shaded so it reads in the dusk light.
+fn snow(p: Vec2, y0: f32, y1: f32) -> LinearRgba {
+    tone(rgb(0.7, 0.72, 0.8), 0.8 + 0.3 * ((p.y - y0) / (y1 - y0)).clamp(0.0, 1.0))
+}
+
+/// A bare limb that forks a few times, bending back up like dead wood does. In winter snow lies along its top.
+#[allow(clippy::too_many_arguments)]
+fn limb(shape: &mut Shape, rng: &mut fastrand::Rng, from: Vec2, angle: f32, len: f32, width: f32, depth: u32, bark: LinearRgba, snowy: bool) {
+    let dir = Vec2::from_angle(angle);
+    let to = from + dir * len;
+    let side = dir.perp();
+    shape.fill(&[from - side * width * 0.5, to - side * width * 0.3, to + side * width * 0.3, from + side * width * 0.5], move |_| bark);
+    if snowy && dir.y < 0.8 {
+        let up = if side.y > 0.0 { side } else { -side };
+        let (a, b) = (from + up * width * 0.5, to + up * width * 0.3);
+        shape.fill(&[a, b, b + up * 1.4, a + up * 1.8], move |p| snow(p, a.y - 1.0, a.y + 2.0));
+    }
+    if depth == 0 {
+        return;
+    }
+    for _ in 0..2 + rng.usize(..2) {
+        let a = angle + (rng.f32() - 0.5) * 1.5;
+        let a = a + (FRAC_PI_2 - a) * 0.25;
+        let len = len * (0.55 + rng.f32() * 0.25);
+        limb(shape, rng, to, a, len, width * 0.62, depth - 1, bark, snowy);
+    }
+}
+
 /// Builds one plant around its foot at (0, 0): the trunk (trees only), the crown or bush, and the
 /// crown's circle and leaf colour.
-fn plant(rng: &mut fastrand::Rng, kind: Kind) -> (Option<Shape>, Shape, Vec2, f32, Vec3) {
+fn plant(rng: &mut fastrand::Rng, kind: Kind, biome: Biome) -> (Option<Shape>, Shape, Vec2, f32, Vec3) {
     let bark = tone(rgb(0.16, 0.12, 0.09), 0.8 + 0.3 * rng.f32());
     let jitter = |rng: &mut fastrand::Rng, c: (f32, f32, f32)| rgb(c.0 * (0.85 + 0.3 * rng.f32()), c.1 * (0.85 + 0.3 * rng.f32()), c.2);
+    let snowy = biome == Biome::Winter;
     let mut crown = Shape::default();
-    let leaf = match kind {
-        Kind::Broadleaf => jitter(rng, (0.20, 0.30, 0.10)),
-        Kind::Autumn => jitter(rng, (0.55, 0.27, 0.07)),
-        Kind::Pine => jitter(rng, (0.10, 0.19, 0.11)),
-        Kind::Bush => jitter(rng, (0.21, 0.29, 0.11)),
+    let leaf = match (kind, biome) {
+        (Kind::Broadleaf, Biome::Marsh) => jitter(rng, (0.13, 0.22, 0.09)),
+        (Kind::Broadleaf, _) => jitter(rng, (0.20, 0.30, 0.10)),
+        (Kind::Autumn, _) => jitter(rng, (0.55, 0.27, 0.07)),
+        (Kind::Pine, _) => jitter(rng, (0.10, 0.19, 0.11)),
+        (Kind::Bush, Biome::Winter) => jitter(rng, (0.12, 0.18, 0.11)),
+        (Kind::Bush, Biome::Steppe) => jitter(rng, (0.38, 0.29, 0.12)),
+        (Kind::Bush, Biome::Marsh) => jitter(rng, (0.14, 0.24, 0.09)),
+        (Kind::Bush, Biome::Autumn) => jitter(rng, (0.21, 0.29, 0.11)),
+        (Kind::Reeds, _) => jitter(rng, (0.36, 0.36, 0.15)),
+        (Kind::Bare, _) => bark,
     };
     let leaf3 = Vec3::new(leaf.red, leaf.green, leaf.blue);
     if kind == Kind::Bush {
         let w = 18.0 + rng.f32() * 16.0;
         let h = 11.0 + rng.f32() * 9.0;
         leaves(&mut crown, rng, leaf, Vec2::new(0.0, h * 0.75), Vec2::new(w, h), 4);
+        if snowy {
+            let pts = blob(rng, Vec2::new(0.0, h * 1.35), Vec2::new(w * 0.75, h * 0.3));
+            crown.fill(&pts, move |p| snow(p, h, h * 1.7));
+        }
         return (None, crown, Vec2::new(0.0, h * 0.8), w, leaf3);
+    }
+    if kind == Kind::Reeds {
+        // Thin blades fanning out of one clump, some topped with a brown seed head.
+        let w = 10.0 + rng.f32() * 12.0;
+        let tall = 45.0 + rng.f32() * 40.0;
+        let head = rgb(0.24, 0.13, 0.07);
+        for _ in 0..7 + rng.usize(..7) {
+            let from = Vec2::new((rng.f32() - 0.5) * w, 0.0);
+            let len = tall * (0.5 + 0.5 * rng.f32());
+            let dir = Vec2::from_angle(FRAC_PI_2 + (rng.f32() - 0.5) * 0.6 - from.x * 0.01);
+            let tip = from + dir * len;
+            let side = dir.perp();
+            let hue = tone(leaf, 0.75 + 0.45 * rng.f32());
+            crown.fill(&[from - side * 1.3, tip - side * 0.2, tip + side * 0.2, from + side * 1.3], move |p| tone(hue, 0.7 + 0.4 * (p.y / tall).clamp(0.0, 1.0)));
+            if rng.f32() < 0.35 {
+                let (a, b) = (from + dir * len * 0.72, from + dir * len * 0.9);
+                crown.fill(&[a - side * 1.8, b - side * 1.6, b + side * 1.6, a + side * 1.8], move |_| head);
+            }
+        }
+        return (None, crown, Vec2::new(0.0, tall * 0.5), w.max(tall * 0.4), leaf3);
     }
     let height = 120.0 + rng.f32() * 80.0;
     let lean = (rng.f32() - 0.5) * 0.12;
@@ -186,6 +293,14 @@ fn plant(rng: &mut fastrand::Rng, kind: Kind) -> (Option<Shape>, Shape, Vec2, f3
         Kind::Pine => (top + Vec2::Y * height * 0.02, Vec2::new(height * 0.2, height * 0.42)),
         _ => (top, Vec2::new(height * (0.26 + rng.f32() * 0.08), height * 0.3)),
     };
+    if kind == Kind::Bare {
+        for _ in 0..2 + rng.usize(..2) {
+            let angle = FRAC_PI_2 + (rng.f32() - 0.5) * 1.3;
+            let len = height * (0.16 + rng.f32() * 0.08);
+            limb(&mut crown, rng, top, angle, len, 3.0, 2, bark, snowy);
+        }
+        return (Some(trunk), crown, top + Vec2::Y * height * 0.12, height * 0.22, Vec3::new(bark.red, bark.green, bark.blue));
+    }
     if kind == Kind::Pine {
         // Tiers of needles, narrower going up.
         for tier in 0..5 {
@@ -203,6 +318,17 @@ fn plant(rng: &mut fastrand::Rng, kind: Kind) -> (Option<Shape>, Shape, Vec2, f3
                 Vec2::new(center.x, y + h),
             ];
             crown.inked(&pts, move |p| tone(hue, 0.8 + 0.3 * ((p.y - y) / h).clamp(0.0, 1.0)));
+            // Snow on the upper part of the tier, with a sagging lower edge.
+            if snowy {
+                let cap = [
+                    Vec2::new(center.x - w * 0.55, y + h * 0.45),
+                    Vec2::new(center.x - w * 0.2, y + h * 0.37),
+                    Vec2::new(center.x + w * 0.2, y + h * 0.4),
+                    Vec2::new(center.x + w * 0.55, y + h * 0.45),
+                    Vec2::new(center.x, y + h),
+                ];
+                crown.fill(&cap, move |p| snow(p, y + h * 0.4, y + h));
+            }
         }
     } else {
         leaves(&mut crown, rng, leaf, center, size, 6);
@@ -261,7 +387,7 @@ fn disturb(
                 }
             }
         }
-        if p.kind == Kind::Bush {
+        if p.kind.low() {
             for s in world.soldiers.iter().filter(|s| s.alive && s.vel.x.abs() > 40.0) {
                 if (s.pos.x - p.base.x).abs() < p.radius && (s.pos.y - p.base.y).abs() < 20.0 {
                     p.lean_vel += s.vel.x * 0.045 * dt;
@@ -285,10 +411,10 @@ fn sway(time: Res<Time>, mut plants: Query<(&mut Plant, &mut Transform)>) {
         p.lean = (p.lean + p.lean_vel * dt).clamp(-0.35, 0.35);
         let gust = 0.5 + 0.5 * (t * 0.31 + p.base.x * 0.0007).sin();
         let wind = (t * 1.3 + p.base.x * 0.013).sin() * 0.025 * (0.4 + gust) + 0.012 * gust;
-        let stiff = if p.kind == Kind::Bush { 1.0 } else { 0.35 };
+        let stiff = if p.kind.low() { 1.0 } else { 0.35 };
         let angle = -(wind + p.lean) * stiff;
         // Trees bend at the crown's base, bushes at the ground.
-        let pivot = if p.kind == Kind::Bush { Vec2::ZERO } else { p.center - p.base - Vec2::Y * p.radius * 0.6 };
+        let pivot = if p.kind.low() { Vec2::ZERO } else { p.center - p.base - Vec2::Y * p.radius * 0.6 };
         let rot = Vec2::from_angle(angle);
         let at = p.base + pivot - rot.rotate(pivot);
         tf.translation.x = at.x;

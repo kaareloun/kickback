@@ -46,7 +46,7 @@ impl ViewWidth {
 
     fn load() -> ViewWidth {
         let saved = crate::config_file("zoom").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse().ok());
-        ViewWidth(saved.unwrap_or(1750.0_f32).clamp(Self::MIN, Self::MAX))
+        ViewWidth(saved.unwrap_or(Self::MIN).clamp(Self::MIN, Self::MAX))
     }
 
     pub fn save(&self) {

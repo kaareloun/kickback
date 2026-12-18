@@ -7,6 +7,9 @@ struct Backdrop {
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: Backdrop;
+// The map's biomes, see Biomes in weather.rs: the share of each biome (autumn, winter, steppe, marsh) in the end,
+// middle and centre bands, the band edges, then what falls and the fog in each biome now.
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> biome: array<vec4<f32>, 6>;
 
 // Must match CAM_REF_Y in background.rs.
 const CAM_REF_Y: f32 = 200.0;
@@ -40,6 +43,28 @@ fn fbm(p: vec2<f32>, octaves: i32) -> f32 {
         a *= 0.5;
     }
     return v;
+}
+
+// Share of each biome at world x. Must match kickback_sim::biome.
+fn biomes(x: f32) -> vec4<f32> {
+    let e = biome[3];
+    let d = min(x, e.w - x);
+    let middle = smoothstep(e.x - e.z * 0.5, e.x + e.z * 0.5, d);
+    let centre = smoothstep(e.y - e.z * 0.5, e.y + e.z * 0.5, d);
+    return mix(mix(biome[0], biome[1], middle), biome[2], centre);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// The dusk light of each biome: cold and pale over snow, dusty ochre over the steppe, grey green over the marsh.
+fn biome_light(c: vec3<f32>, b: vec4<f32>) -> vec3<f32> {
+    let l = luma(c);
+    let winter = mix(c, l * vec3(0.8, 0.92, 1.3), 0.6) * 1.15;
+    let steppe = c * vec3(1.15, 1.0, 0.68) + vec3(0.045, 0.028, 0.008);
+    let marsh = mix(c, l * vec3(0.9, 1.05, 0.88), 0.45) * 0.95;
+    return c + b.y * (winter - c) + b.z * (steppe - c) + b.w * (marsh - c);
 }
 
 // Where a point at backdrop height `y` with parallax `p` is, relative to the camera.
@@ -141,7 +166,7 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
     let off = vec2(hash(cell), hash(cell + 7.3)) * 0.8 + 0.1;
     let speck = smoothstep(0.09, 0.0, length(fract(dp) - off)) * step(0.94, hash(cell + 3.1));
     c += vec3(0.55, 0.36, 0.22) * speck * 0.07 * (0.4 + lit);
-    return c;
+    return biome_light(c, biomes(cam.x + rel.x));
 }
 
 fn layer(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
@@ -152,14 +177,27 @@ fn layer(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
     let y = local_y(rel.y, cam.y, p);
     let x = rel.x + p * cam.x;
     let grain = 0.82 + 0.27 * noise(vec2(x / 70.0, y / 30.0));
-    let base = material.color.rgb * grain;
+    let b = biomes(cam.x + rel.x);
+    // Snowy ranges are paler, the steppe browner, the marsh greener.
+    let tint = vec3(1.0) + b.y * (vec3(1.35, 1.5, 1.8) - 1.0) + b.z * (vec3(1.5, 1.15, 0.8) - 1.0) + b.w * (vec3(0.95, 1.25, 1.0) - 1.0);
+    var base = material.color.rgb * grain * tint;
+    let sky = biome_light(sky_haze(rel, cam.y), b);
+    // Snow on the peaks of the far ranges, lit by the dusk.
+    let snowline = 400.0 + 45.0 * fbm(vec2(x / 260.0, 3.0), 2);
+    if b.y > 0.0 && y > snowline {
+        let snow = mix(vec3(0.24, 0.2, 0.24), sky * 1.6, 0.35) * (0.8 + 0.25 * noise(vec2(x / 14.0, y / 40.0)));
+        base = mix(base, snow, b.y * smoothstep(snowline, snowline + 6.0, y));
+    }
     var mist = 0.0;
     if y < ground + 110.0 {
         let drift = fbm(vec2(x / 380.0 + t * 0.012, y / 60.0), 2);
-        mist = (1.0 - smoothstep(ground - 20.0, ground + 110.0, y)) * (0.45 + 0.55 * drift);
+        mist = (1.0 - smoothstep(ground - 20.0, ground + 110.0, y)) * (0.45 + 0.55 * drift) * (1.0 + 0.8 * b.w);
     }
-    let f = haze + (1.0 - haze) * 0.35 * mist;
-    return mix(base, sky_haze(rel, cam.y), f);
+    // Fog, snow and dust in the air hide the far ranges more.
+    let fall = b * biome[4];
+    let thick = clamp(dot(b, biome[5]) * 0.5 + fall.y * 0.3 + fall.z * 0.4 + b.z * 0.08, 0.0, 1.0) * step(p, 1.0);
+    let f = haze + (1.0 - haze) * clamp(0.35 * mist + thick * (1.0 - p), 0.0, 1.0);
+    return mix(base, sky, f);
 }
 
 fn fire(uv: vec2<f32>) -> vec4<f32> {

@@ -13,8 +13,32 @@ const RIM: vec3<f32> = vec3<f32>(0.95, 0.62, 0.38);
 // Cool sky seen in wet surfaces.
 const SHEEN: vec3<f32> = vec3<f32>(0.30, 0.36, 0.46);
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> wet: vec4<f32>;
+// How wet the outside surfaces are in each biome, then seconds for running water.
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> wet: array<vec4<f32>, 2>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> feet: array<vec4<f32>, 8>;
+// The map's biomes, see Biomes in weather.rs: the share of each biome (autumn, winter, steppe, marsh) in the end,
+// middle and centre bands, the band edges, then what falls and the fog in each biome now.
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> biome: array<vec4<f32>, 6>;
+const SNOW: vec3<f32> = vec3<f32>(0.42, 0.44, 0.5);
+
+// Share of each biome at world x. Must match kickback_sim::biome.
+fn biomes(x: f32) -> vec4<f32> {
+    let e = biome[3];
+    let d = min(x, e.w - x);
+    let middle = smoothstep(e.x - e.z * 0.5, e.x + e.z * 0.5, d);
+    let centre = smoothstep(e.y - e.z * 0.5, e.y + e.z * 0.5, d);
+    return mix(mix(biome[0], biome[1], middle), biome[2], centre);
+}
+
+// How wet the outside surfaces are at x. The marsh is never quite dry.
+fn wetness(b: vec4<f32>) -> f32 {
+    return min(dot(b, wet[0]) + 0.3 * b.w, 1.0);
+}
+
+// Mixes the look of each biome by its share: autumn is `c`.
+fn by_biome(b: vec4<f32>, c: vec3<f32>, winter: vec3<f32>, steppe: vec3<f32>, marsh: vec3<f32>) -> vec3<f32> {
+    return c + b.y * (winter - c) + b.z * (steppe - c) + b.w * (marsh - c);
+}
 
 fn hash12(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
@@ -69,7 +93,7 @@ fn voronoi(p: vec2<f32>) -> vec4<f32> {
     return best;
 }
 
-fn ground_color(p: vec2<f32>, d: f32) -> vec3<f32> {
+fn ground_color(p: vec2<f32>, d: f32, b: vec4<f32>) -> vec3<f32> {
     // Fake relief from a height field, lit by the sky from above.
     let hp = p * 0.06;
     let h0 = fbm(hp);
@@ -92,6 +116,9 @@ fn ground_color(p: vec2<f32>, d: f32) -> vec3<f32> {
     // Soil near the top: granular and warmer.
     let grain = noise(p * 0.9);
     var soil = mix(vec3<f32>(0.034, 0.022, 0.014), vec3<f32>(0.070, 0.045, 0.026), h0) * (0.8 + 0.4 * grain);
+    // Frozen soil is cold and grey, the steppe dry and pale, the marsh dark peat.
+    soil = by_biome(b, soil, soil * vec3<f32>(0.9, 1.0, 1.25), soil * vec3<f32>(2.3, 1.8, 1.2), soil * vec3<f32>(0.7, 0.75, 0.65));
+    rock = by_biome(b, rock, rock * vec3<f32>(0.95, 1.0, 1.2), rock * vec3<f32>(1.5, 1.3, 1.05), rock);
     let soil_to_rock = smoothstep(25.0, 110.0, d + (h0 - 0.5) * 90.0);
     var col = mix(soil, rock, soil_to_rock);
 
@@ -122,18 +149,29 @@ fn ground_color(p: vec2<f32>, d: f32) -> vec3<f32> {
         + 5.0 * smoothstep(0.7, 0.95, noise(vec2<f32>(p.x * 0.6, p.y * 0.04)));
     let moss_mix = noise(p * vec2<f32>(0.08, 0.3));
     var turf = mix(vec3<f32>(0.022, 0.034, 0.010), vec3<f32>(0.090, 0.068, 0.026), smoothstep(0.3, 0.75, moss_mix));
+    let dry = mix(vec3<f32>(0.12, 0.085, 0.035), vec3<f32>(0.24, 0.17, 0.075), smoothstep(0.3, 0.75, moss_mix));
+    let moss = mix(vec3<f32>(0.016, 0.036, 0.012), vec3<f32>(0.05, 0.075, 0.022), smoothstep(0.3, 0.75, moss_mix));
+    turf = by_biome(b, turf, turf, dry, moss);
     turf *= 0.7 + 0.6 * noise(p * vec2<f32>(1.4, 0.35));
     turf *= mix(1.0, 0.55, smoothstep(0.0, lip, d));
     let under_lip = smoothstep(lip, lip + 1.0, d);
     col = mix(turf, col * mix(0.45, 1.0, smoothstep(lip, lip + 10.0, d)), under_lip);
 
+    // A blanket of snow over the top, thinning out where winter gives way.
+    let snow_depth = b.y * (9.0 + 5.0 * noise(vec2<f32>(p.x * 0.02, 5.0)) + 2.0 * noise(p * 0.3));
+    if d < snow_depth {
+        let sparkle = step(0.97, hash12(floor(p * 0.8)));
+        col = SNOW * (0.75 + 0.2 * noise(p * vec2<f32>(0.05, 0.4)) + 0.25 * (1.0 - d / max(snow_depth, 0.001))) + vec3<f32>(0.2) * sparkle;
+        col *= mix(1.0, 0.7, smoothstep(snow_depth - 2.5, snow_depth, d));
+    }
+
     // Rim light where the surface meets the sky.
     col += RIM * 0.06 * (1.0 - smoothstep(0.0, 2.5, d));
 
     // Rain soaks the top soil: darker mud with a glossy skin and wet stones that catch the sky.
-    let w = wet.x * (1.0 - smoothstep(10.0, 90.0, d));
+    let w = wetness(b) * (1.0 - smoothstep(10.0, 90.0, d));
     col *= 1.0 - 0.4 * w;
-    let gloss = pow(noise(p * vec2<f32>(0.08, 0.5) + vec2<f32>(0.0, wet.y * 0.05)), 4.0);
+    let gloss = pow(noise(p * vec2<f32>(0.08, 0.5) + vec2<f32>(0.0, wet[1].x * 0.05)), 4.0);
     col += SHEEN * w * (0.08 * (1.0 - smoothstep(0.0, 3.0, d)) + 0.06 * gloss);
     if v.y < mix(0.3, 0.12, soil_to_rock) && v.x < radius * 0.5 && v.w > 0.0 {
         col += SHEEN * w * 0.05;
@@ -141,7 +179,7 @@ fn ground_color(p: vec2<f32>, d: f32) -> vec3<f32> {
     return col;
 }
 
-fn grass(p: vec2<f32>, d: f32) -> vec3<f32> {
+fn grass(p: vec2<f32>, d: f32, b: vec4<f32>) -> vec3<f32> {
     // Above the ground line: blades in tufts, or nothing.
     var lean = (noise(vec2<f32>(p.x * 0.05, 1.0)) - 0.5) * 0.9;
     // Blades lie away from a soldier's feet and sweep along with a running soldier.
@@ -154,16 +192,25 @@ fn grass(p: vec2<f32>, d: f32) -> vec3<f32> {
     let x = p.x + d * lean;
     let col_id = floor(x / 1.2);
     let tuft = smoothstep(0.3, 0.8, noise(vec2<f32>(x * 0.06, 7.0)));
-    let blade = GRASS * pow(hash12(vec2<f32>(col_id, 1.0)), 1.6) * (0.25 + 0.75 * tuft);
+    // Snow buries most blades. The steppe grass grows in thin clumps, the marsh grass thick.
+    let sparse = mix(0.25, 0.05, b.w) + 0.35 * b.z;
+    let blade = GRASS * pow(hash12(vec2<f32>(col_id, 1.0)), 1.6) * (sparse + (1.0 - sparse) * tuft) * (1.0 - 0.65 * b.y) * step(0.3 * b.z, hash12(vec2<f32>(col_id, 5.0)));
     let up = -d;
+    // Snow drifts a little above the ground line, in soft humps.
+    let drift = b.y * (1.5 + 2.0 * noise(vec2<f32>(p.x * 0.04, 2.0)));
+    if up < drift {
+        return SNOW * (0.95 + 0.25 * up / max(drift, 0.001)) + RIM * 0.1 * (1.0 - smoothstep(0.0, 1.0, drift - up));
+    }
     if up > blade {
         discard;
     }
     let dry = hash12(vec2<f32>(col_id, 2.0));
     var c = mix(vec3<f32>(0.030, 0.040, 0.015), vec3<f32>(0.11, 0.085, 0.035), dry);
+    c = by_biome(b, c, mix(c, SNOW * 0.5, 0.5), mix(vec3<f32>(0.12, 0.085, 0.035), vec3<f32>(0.2, 0.15, 0.07), dry), mix(vec3<f32>(0.02, 0.045, 0.014), vec3<f32>(0.06, 0.07, 0.025), dry));
     c *= 0.6 + 0.6 * (up / GRASS);
     c += RIM * 0.12 * (1.0 - smoothstep(0.0, 1.5, blade - up));
-    c = mix(c, c * vec3<f32>(0.7, 0.85, 0.7), wet.x) + SHEEN * 0.05 * wet.x * (1.0 - smoothstep(0.0, 1.5, blade - up));
+    let w = wetness(b);
+    c = mix(c, c * vec3<f32>(0.7, 0.85, 0.7), w) + SHEEN * 0.05 * w * (1.0 - smoothstep(0.0, 1.5, blade - up));
     return c;
 }
 
@@ -216,13 +263,17 @@ fn platform_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
     col *= ao;
 
     // In rain the outside walls darken and thin rivulets run down them.
-    if wet.x > 0.0 {
-        col *= 1.0 - 0.3 * wet.x;
+    let b = biomes(p.x);
+    let w = dot(b, wet[0]);
+    if w > 0.0 {
+        col *= 1.0 - 0.3 * w;
         let lane = floor(p.x / 5.0);
-        let run = fract(p.y * 0.004 + wet.y * (0.25 + 0.3 * hash12(vec2<f32>(lane, 4.0))) + hash12(vec2<f32>(lane, 9.0)));
+        let run = fract(p.y * 0.004 + wet[1].x * (0.25 + 0.3 * hash12(vec2<f32>(lane, 4.0))) + hash12(vec2<f32>(lane, 9.0)));
         let rivulet = step(0.8, hash12(vec2<f32>(lane, 6.0))) * smoothstep(0.75, 1.0, run) * (1.0 - smoothstep(1.0, 2.2, abs(fract(p.x / 5.0) * 5.0 - 2.5)));
-        col += SHEEN * wet.x * (0.05 * rivulet + 0.05 * (1.0 - smoothstep(0.0, 4.0, d)));
+        col += SHEEN * w * (0.05 * rivulet + 0.05 * (1.0 - smoothstep(0.0, 4.0, d)));
     }
+    // Frost greys the concrete in winter, dust browns it on the steppe.
+    col = by_biome(b, col, col * vec3<f32>(0.95, 1.0, 1.15), col * vec3<f32>(1.15, 1.05, 0.88), col);
     return col;
 }
 
@@ -355,10 +406,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     } else if in.uv.y >= 10000.0 {
         rgb = wood_color(p, d, in.uv.y - 10000.0);
     } else if in.uv.y < 0.0 {
+        let b = biomes(p.x);
         if d < 0.0 {
-            rgb = grass(p, d);
+            rgb = grass(p, d, b);
         } else {
-            rgb = ground_color(p, d);
+            rgb = ground_color(p, d, b);
         }
     } else {
         let level = floor(in.uv.y / 1000.0);

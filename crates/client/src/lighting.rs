@@ -267,7 +267,7 @@ fn draw_lights(
         data.lights[i * 2 + 1] = color.to_vec4().with_w(0.0);
     }
     let w = weather.0;
-    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - *night);
+    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - 0.3 * w.snow) * (1.0 - 0.4 * w.dust) * (1.0 - *night);
     data.solid = corner.extend(OCC_W as f32 * OCC_CELL).extend(OCC_H as f32 * OCC_CELL);
     data.sun = SUN_DIR.normalize().extend(sun).extend(*night);
     let start = center.x - (GROUND_SAMPLES / 2) as f32 * map.ground_step;

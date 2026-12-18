@@ -6,7 +6,7 @@ use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use kickback_sim::map::{Map, Material};
 
-use crate::{Sim, camera::MainCamera, weather::Weather, z};
+use crate::{Sim, camera::MainCamera, weather::Biomes, z};
 
 /// Grass blades stick out this far above the ground line.
 const GRASS_OVERHANG: f32 = 7.0;
@@ -33,12 +33,15 @@ impl Plugin for TerrainPlugin {
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 struct TerrainMaterial {
-    /// x: how wet the outside surfaces are, 0..1. y: seconds, for running water.
+    /// How wet the outside surfaces are in each biome, 0..1. Then x: seconds, for running water.
     #[uniform(0)]
-    wet: Vec4,
+    wet: [Vec4; 2],
     /// Feet of the soldiers nearest the camera: x, y, x speed. Grass bends away from them.
     #[uniform(1)]
     feet: [Vec4; FEET],
+    /// See `Biomes`.
+    #[uniform(2)]
+    biome: [Vec4; 6],
 }
 
 const FEET: usize = 8;
@@ -98,7 +101,7 @@ fn rebuild_terrain(
     for e in &old {
         commands.entity(e).despawn();
     }
-    let material = materials.add(TerrainMaterial { wet: Vec4::ZERO, feet: [Vec4::ZERO; FEET] });
+    let material = materials.add(TerrainMaterial { wet: [Vec4::ZERO; 2], feet: [Vec4::ZERO; FEET], biome: [Vec4::ZERO; 6] });
     let ground = meshes.add(terrain_mesh(map));
     let front = meshes.add(front_mesh(map));
     let crates = meshes.add(crate_mesh(map));
@@ -137,18 +140,31 @@ fn rebuild_terrain(
     ));
 }
 
-/// How wet things outside are, 0..1. `None` until the first frame, which starts at the current rain.
+/// How wet things outside are where the camera is, 0..1.
 #[derive(Resource, Default)]
-pub struct Wet(pub Option<f32>);
+pub struct Wet(pub f32);
 
-/// Surfaces get wet over some seconds of rain and dry slower after it.
-fn soak(time: Res<Time>, weather: Res<Weather>, mut wet: ResMut<Wet>, mut materials: ResMut<Assets<TerrainMaterial>>) {
-    let rain = weather.0.rain;
-    let wet = wet.0.get_or_insert(rain);
-    let rate = if rain > *wet { 0.12 } else { 0.03 };
-    *wet += (rain - *wet) * (rate * time.delta_secs()).min(1.0);
+/// Surfaces get wet over some seconds of rain and dry slower after it, in each biome on its own. The first frame
+/// starts at the current rain.
+fn soak(
+    time: Res<Time>,
+    sim: Res<Sim>,
+    biomes: Res<Biomes>,
+    camera: Single<&Transform, With<MainCamera>>,
+    mut soaked: Local<Option<Vec4>>,
+    mut wet: ResMut<Wet>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+) {
+    let rain = biomes[4] * Vec4::new(1.0, 0.0, 0.0, 1.0);
+    let soaked = soaked.get_or_insert(rain);
+    for k in 0..4 {
+        let rate = if rain[k] > soaked[k] { 0.12 } else { 0.03 };
+        soaked[k] += (rain[k] - soaked[k]) * (rate * time.delta_secs()).min(1.0);
+    }
+    wet.0 = Vec4::from_array(kickback_sim::biome::weights(&sim.0.map, camera.translation.x)).dot(*soaked);
     for (_, m) in materials.iter_mut() {
-        m.wet = Vec4::new(*wet, time.elapsed_secs_wrapped(), 0.0, 0.0);
+        m.wet = [*soaked, Vec4::new(time.elapsed_secs_wrapped(), 0.0, 0.0, 0.0)];
+        m.biome = biomes.0;
     }
 }
 

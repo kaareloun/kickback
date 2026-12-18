@@ -99,7 +99,8 @@ pub fn initial_depth(map: &Map) -> Vec<f32> {
 }
 
 /// Moves water for `dt` seconds: downhill to the neighbours, in from the rain and the ground water, out into the soil.
-pub fn step(ground: &[f32], depth: &mut [f32], rain: f32, dt: f32) {
+/// `rain` gives the rain over each column.
+pub fn step(ground: &[f32], depth: &mut [f32], rain: impl Fn(usize) -> f32, dt: f32) {
     let n = depth.len();
     let steps = (dt * FLOW / 0.3).ceil().max(1.0) as usize;
     let h = dt / steps as f32;
@@ -126,8 +127,8 @@ pub fn step(ground: &[f32], depth: &mut [f32], rain: f32, dt: f32) {
             depth[i + 1] += flow[i];
         }
     }
-    for (d, &g) in depth.iter_mut().zip(ground) {
-        *d += rain * RAIN_FILL * dt;
+    for (i, (d, &g)) in depth.iter_mut().zip(ground).enumerate() {
+        *d += rain(i) * RAIN_FILL * dt;
         // Below the water table the soil is full: water seeps in and nothing soaks away.
         if g + *d < WATER_TABLE {
             *d += SEEP * dt;
@@ -147,8 +148,11 @@ pub fn water_at(map: &Map, depth: &[f32], x: f32) -> Option<f32> {
 
 /// Moves the water one tick and drowns soldiers whose heads stay under it.
 pub fn update(world: &mut World) {
-    let rain = crate::weather::at(world.tick as f32 * DT, world.map.width).rain;
-    step(&world.map.ground, &mut world.water, rain, DT);
+    let t = world.tick as f32 * DT;
+    let rain = crate::biome::bands(&world.map).map(|b| crate::weather::of(b, t).rain);
+    let map = &world.map;
+    let rain_at = |i: usize| crate::biome::band_weights(map, i as f32 * map.ground_step).iter().zip(rain).map(|(k, r)| k * r).sum();
+    step(&map.ground, &mut world.water, rain_at, DT);
     for i in 0..world.soldiers.len() {
         let s = &mut world.soldiers[i];
         if !s.alive {
@@ -203,7 +207,7 @@ mod tests {
             map.ground[i] = 200.0;
         }
         for _ in 0..600 {
-            step(&map.ground, &mut depth, 0.0, 1.0 / 60.0);
+            step(&map.ground, &mut depth, |_| 0.0, 1.0 / 60.0);
         }
         assert!(depth[42] > 20.0, "the crater fills: {}", depth[42]);
         assert!((map.ground[42] + depth[42] - map.ground[33] - depth[33]).abs() < 1.0, "one flat water line");
@@ -219,7 +223,7 @@ mod tests {
         }
         let mut depth = vec![0.0; map.ground.len()];
         for _ in 0..60 * 600 {
-            step(&map.ground, &mut depth, 0.0, 1.0 / 60.0);
+            step(&map.ground, &mut depth, |_| 0.0, 1.0 / 60.0);
         }
         assert!((map.ground[12] + depth[12] - WATER_TABLE).abs() < 2.0, "the hole fills up to the table: {}", map.ground[12] + depth[12]);
         assert!(depth[30] < SHOWS);

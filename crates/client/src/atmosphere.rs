@@ -7,7 +7,7 @@ use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipe
 use bevy::transform::TransformSystems;
 use kickback_sim::map::Map;
 
-use crate::{Sim, camera::MainCamera, graphics::Graphics, weather::Weather, z};
+use crate::{Sim, camera::MainCamera, graphics::Graphics, weather::{Biomes, Weather}, z};
 
 const AIR: f32 = 0.0;
 const PARTICLES: f32 = 1.0;
@@ -38,12 +38,15 @@ struct Atmos {
     /// Kind (air, particles), seed, 1 to draw ash.
     #[uniform(0)]
     params: Vec4,
-    /// Rain, fog, gloom, lightning flash. See `Weather`.
+    /// Gloom and lightning flash where the camera is. Rain, snow, dust and fog come per pixel from `biome`.
     #[uniform(1)]
     weather: Vec4,
     /// Wind, world x of the bolt, bolt seed.
     #[uniform(2)]
     storm: Vec4,
+    /// See `Biomes`.
+    #[uniform(3)]
+    biome: [Vec4; 6],
 }
 
 impl Material2d for Atmos {
@@ -82,15 +85,16 @@ fn spawn_particles(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
     commands.spawn((
         FollowCamera,
         Mesh2d(meshes.add(quad.with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0f32; 4]; count]))),
-        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(PARTICLES, 0.0, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO })),
+        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(PARTICLES, 0.0, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO, biome: [Vec4::ZERO; 6] })),
         Transform::from_xyz(0.0, 0.0, z::PARTICLES + 2.0),
     ));
 }
 
-fn apply_weather(weather: Res<Weather>, graphics: Res<Graphics>, mut materials: ResMut<Assets<Atmos>>) {
+fn apply_weather(weather: Res<Weather>, biomes: Res<Biomes>, graphics: Res<Graphics>, mut materials: ResMut<Assets<Atmos>>) {
     for (_, m) in materials.iter_mut() {
+        m.biome = biomes.0;
         m.params.z = graphics.ash() as u8 as f32;
-        m.weather = Vec4::new(weather.rain, weather.fog, weather.gloom, weather.flash);
+        m.weather = Vec4::new(weather.gloom, weather.flash, 0.0, 0.0);
         m.storm = Vec4::new(weather.wind, weather.bolt_x, (weather.bolt % 997) as f32, 0.0);
     }
 }
@@ -115,7 +119,7 @@ fn rebuild(
     commands.spawn((
         SeedBuilt,
         Mesh2d(meshes.add(air_mesh(map))),
-        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(AIR, seed, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO })),
+        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(AIR, seed, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO, biome: [Vec4::ZERO; 6] })),
         Transform::from_xyz(0.0, 0.0, z::SPLATS + 0.5),
     ));
 }

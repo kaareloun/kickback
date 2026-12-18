@@ -29,41 +29,16 @@ const MAX_CAPTURERS: i32 = 3;
 pub const KILL_SCORE: u32 = 1;
 /// Each soldier in the area when the FOB turns gets this many points.
 pub const CAPTURE_SCORE: u32 = 3;
-pub const FLAG_W: usize = 16;
-pub const FLAG_H: usize = 10;
-/// One bit per cell of a drawn flag, row by row from the top, the pole on the left.
-pub type FlagArt = [u8; FLAG_W * FLAG_H / 8];
-/// Longest team name, the same as a player name.
-pub const MAX_TEXT: usize = 16;
+/// Flag patterns a round winner picks from. Pattern 0 is the side's own sign.
+pub const FLAG_STYLES: u8 = 8;
+/// Colours the pattern can take on the team's cloth.
+pub const FLAG_COLORS: u8 = 6;
 
-/// What a team made of itself: its flag and name. An empty part shows the default.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// A team's flag: a premade pattern in one of a few colours, always on the team's own cloth.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Banner {
-    pub flag: Option<FlagArt>,
-    pub name: String,
-}
-
-/// The parts of a banner. The best player of the winning team draws the flag, the second names
-/// the team. Alone, the best one makes both.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part {
-    Flag,
-    Name,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Edit {
-    Flag(FlagArt),
-    Name(String),
-}
-
-impl Edit {
-    pub fn part(&self) -> Part {
-        match self {
-            Edit::Flag(_) => Part::Flag,
-            Edit::Name(_) => Part::Name,
-        }
-    }
+    pub style: u8,
+    pub color: u8,
 }
 pub const REVIVE_SECONDS: f32 = 4.0;
 pub const REVIVE_REACH: f32 = 45.0;
@@ -329,50 +304,26 @@ fn end_round_if_decided(world: &mut World) {
     } else {
         ROUND_OVER_SECONDS
     };
-    // The winners' best humans make their banner. With no human on the team the old one stays.
-    let mut best: Vec<&crate::Soldier> = world.soldiers.iter().filter(|s| s.team == winner && !s.is_bot).collect();
-    best.sort_by_key(|s| std::cmp::Reverse(s.score));
-    world.makers = [0, 1].map(|k| best.get(k).or(best.first()).map(|s| s.id));
+    // The winners' best human picks their flag. With no human on the team the old one stays.
+    world.maker = world.soldiers.iter().filter(|s| s.team == winner && !s.is_bot).min_by_key(|s| std::cmp::Reverse(s.score)).map(|s| s.id);
     world.events.push(Event::RoundOver { winner });
 }
 
-/// True while `id` may make that part of the team banner: during the round break and the freeze after it.
-pub fn making(world: &World, id: PlayerId, part: Part) -> bool {
-    world.makers[part as usize] == Some(id) && (world.round_over_in > 0.0 || world.freeze_left > 0.0)
+/// True while `id` picks the team flag: during the round break and the freeze after it.
+pub fn making(world: &World, id: PlayerId) -> bool {
+    world.maker == Some(id) && (world.round_over_in > 0.0 || world.freeze_left > 0.0)
 }
 
-/// True while `id` makes any part of the banner.
-pub fn making_any(world: &World, id: PlayerId) -> bool {
-    [Part::Flag, Part::Name].into_iter().any(|p| making(world, id, p))
-}
-
-/// Applies a maker's edit to their team banner. False when `id` may not make that part now.
-pub fn edit_banner(world: &mut World, id: PlayerId, edit: Edit) -> bool {
-    let Some(team) = world.soldier(id).map(|s| s.team).filter(|_| making(world, id, edit.part())) else { return false };
-    let banner = &mut world.banners[team.index()];
-    match edit {
-        Edit::Flag(art) => banner.flag = Some(art),
-        Edit::Name(text) => banner.name = clean(&text),
-    }
+/// Sets the maker's team flag. False when `id` may not pick it now.
+pub fn edit_banner(world: &mut World, id: PlayerId, banner: Banner) -> bool {
+    let Some(team) = world.soldier(id).map(|s| s.team).filter(|_| making(world, id)) else { return false };
+    world.banners[team.index()] = Banner { style: banner.style % FLAG_STYLES, color: banner.color % FLAG_COLORS };
     true
 }
 
-/// Capitals, digits and a little punctuation, so a name reads the same in every font and stays short.
-pub fn clean(text: &str) -> String {
-    let kept: String = text.to_uppercase().chars().filter(|c| c.is_ascii_alphanumeric() || " !?'.-".contains(*c)).take(MAX_TEXT).collect();
-    kept.trim().to_string()
-}
-
-/// The team's own name, else the name of its side.
-pub fn team_name(world: &World, team: Team) -> String {
-    let own = &world.banners[team.index()].name;
-    if !own.is_empty() {
-        own.clone()
-    } else if team == world.attackers {
-        "RED TEAM".to_string()
-    } else {
-        "BLUE TEAM".to_string()
-    }
+/// The name of the team's side.
+pub fn team_name(world: &World, team: Team) -> &'static str {
+    if team == world.attackers { "RED TEAM" } else { "BLUE TEAM" }
 }
 
 /// A team has won the match. True from the last round end until the next match starts.
@@ -588,15 +539,14 @@ mod tests {
         world.round_points = [10.0, 40.0];
         update(&mut world);
         assert_eq!(world.score, [0, 1]);
-        let art = [0b1010_0101; 20];
-        assert!(!edit_banner(&mut world, a, Edit::Flag(art)), "the losers do not draw");
-        assert!(edit_banner(&mut world, d, Edit::Flag(art)));
-        assert!(edit_banner(&mut world, d, Edit::Name("wolves <3".into())), "the only winner makes every part");
+        let flag = Banner { style: 3, color: 9 };
+        assert!(!edit_banner(&mut world, a, flag), "the losers do not pick");
+        assert!(edit_banner(&mut world, d, flag));
         let team = world.soldier(d).unwrap().team;
-        assert_eq!((world.banners[team.index()].flag, team_name(&world, team).as_str()), (Some(art), "WOLVES 3"));
+        assert_eq!(world.banners[team.index()], Banner { style: 3, color: 9 % FLAG_COLORS });
         world.round_over_in = 0.0;
         world.freeze_left = 0.0;
-        assert!(!edit_banner(&mut world, d, Edit::Name("late".into())), "not once the next round is on");
+        assert!(!edit_banner(&mut world, d, flag), "not once the next round is on");
     }
 
     #[test]

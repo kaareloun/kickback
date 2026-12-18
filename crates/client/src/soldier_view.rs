@@ -212,7 +212,7 @@ fn sync_rigs(
 /// 0 for the attackers (red team), 1 for the defenders (blue team). The teams swap sides at half time.
 /// Rain darkens the cloth and leaves a cool sheen on the edges.
 fn soak(wet: Res<crate::terrain::Wet>, mut materials: ResMut<Assets<SoldierMaterial>>) {
-    let w = wet.0.unwrap_or(0.0);
+    let w = wet.0;
     if !wet.is_changed() {
         return;
     }

@@ -1535,8 +1535,9 @@ fn smoke_clouds(smokes: &[kickback_sim::Smoke], now: f32, solid: &mut Batch) {
 /// with a low haze along the ground that marks the capture area.
 fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Batch) {
     let map = &world.map;
-    let wind = kickback_sim::weather::at(world.tick as f32 / kickback_sim::TICK_HZ as f32, map.width).wind;
+    let t = world.tick as f32 / kickback_sim::TICK_HZ as f32;
     for (k, (&fob, &control)) in map.fobs.iter().zip(&world.territory).enumerate() {
+        let wind = kickback_sim::weather::at(map, t, fob.x).wind;
         let holder = if control > 0.0 { kickback_sim::Team::Red } else { kickback_sim::Team::Blue };
         let team = if holder == world.attackers { Vec4::new(0.62, 0.07, 0.02, 1.0) } else { Vec4::new(0.05, 0.16, 0.62, 1.0) };
         let tint = Vec4::new(0.5, 0.48, 0.44, 1.0).lerp(team, control.abs());
@@ -1574,8 +1575,7 @@ fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Bat
         glow.sprite(Vec2::new(fob.x + 1.5, top + 5.5), 5.0, Vec4::new(1.6, 1.2, 0.7, 0.5));
         // The flag hangs low on a neutral FOB and reaches the top once a team holds it.
         let fly = ground + 52.0 + (crate::FOB_POLE - 70.0) * control.abs();
-        let art = world.banners[holder.index()].flag.as_ref();
-        flag(solid, Vec2::new(fob.x + 2.5, fly), tint, control.abs(), holder == world.attackers, art, wind, now + k as f32 * 1.9);
+        flag(solid, Vec2::new(fob.x + 2.5, fly), tint, control.abs(), holder == world.attackers, world.banners[holder.index()], wind, now + k as f32 * 1.9);
         supply_post(map, fob, control.abs(), team, now + k as f32, glow, solid);
     }
 }
@@ -1685,7 +1685,7 @@ fn bunting(solid: &mut Batch, from: Vec2, to: Vec2, tint: Vec4, wind: f32, t: f3
 /// the light are brighter. Once a team holds the FOB its pale sign shows: the flag its players drew, else
 /// a chevron for the attackers and a ring for the defenders.
 #[allow(clippy::too_many_arguments)]
-fn flag(solid: &mut Batch, hoist: Vec2, tint: Vec4, held: f32, attackers: bool, art: Option<&rules::FlagArt>, wind: f32, t: f32) {
+fn flag(solid: &mut Batch, hoist: Vec2, tint: Vec4, held: f32, attackers: bool, banner: rules::Banner, wind: f32, t: f32) {
     const COLS: usize = 18;
     const ROWS: usize = 6;
     let (w, h) = (66.0, 40.0);
@@ -1700,7 +1700,6 @@ fn flag(solid: &mut Batch, hoist: Vec2, tint: Vec4, held: f32, attackers: bool, 
         hoist + Vec2::new((u * w - fork) * shrink * (0.82 + 0.18 * strength), -v * h + ripple - droop)
     };
     let light = |u: f32| 0.86 + 0.26 * (phase(u) + 0.6).cos() * u.sqrt();
-    let pale = Vec4::new(0.92, 0.88, 0.8, 1.0);
     for c in 0..COLS {
         let (u0, u1) = (c as f32 / COLS as f32, (c + 1) as f32 / COLS as f32);
         for r in 0..ROWS {
@@ -1715,33 +1714,55 @@ fn flag(solid: &mut Batch, hoist: Vec2, tint: Vec4, held: f32, attackers: bool, 
     if held < 0.05 {
         return;
     }
-    let sign = tint.lerp(pale, 0.8);
-    if let Some(art) = art {
-        // The drawing fills the cloth between the hem and the fork.
-        let (left, right, top, bottom) = (0.08, 0.9, 0.05, 0.95);
-        for i in (0..rules::FLAG_W * rules::FLAG_H).filter(|i| art[i / 8] & 1 << (i % 8) != 0) {
-            let (cx, cy) = ((i % rules::FLAG_W) as f32, (i / rules::FLAG_W) as f32);
-            let u = |c: f32| left + (right - left) * c / rules::FLAG_W as f32;
-            let v = |c: f32| top + (bottom - top) * c / rules::FLAG_H as f32;
-            let (a, b) = ((sign * light(u(cx))).with_w(held), (sign * light(u(cx + 1.0))).with_w(held));
-            solid.quad([at(u(cx), v(cy)), at(u(cx + 1.0), v(cy)), at(u(cx + 1.0), v(cy + 1.0)), at(u(cx), v(cy + 1.0))], [[0.5, 0.5]; 4], [a, b, b, a]);
+    let sign = tint.lerp(FLAG_COLORS[banner.color as usize % FLAG_COLORS.len()], 0.85);
+    // The pattern goes on in small cells that bend with the folds.
+    let (cols, rows) = (33, 20);
+    for cy in 0..rows {
+        for cx in (0..cols).filter(|&cx| flag_mark(banner.style, attackers, (cx as f32 + 0.5) / cols as f32, (cy as f32 + 0.5) / rows as f32)) {
+            let (u0, u1) = (cx as f32 / cols as f32, (cx + 1) as f32 / cols as f32);
+            let (v0, v1) = (cy as f32 / rows as f32, (cy + 1) as f32 / rows as f32);
+            let (a, b) = ((sign * light(u0)).with_w(held), (sign * light(u1)).with_w(held));
+            solid.quad([at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)], [[0.5, 0.5]; 4], [a, b, b, a]);
         }
-        return;
     }
-    // The sign as a line in cloth space, drawn as short strips that bend with the folds.
-    let path: Vec<Vec2> = if attackers {
-        vec![Vec2::new(0.3, 0.2), Vec2::new(0.42, 0.35), Vec2::new(0.54, 0.5), Vec2::new(0.42, 0.65), Vec2::new(0.3, 0.8)]
-    } else {
-        (0..=16).map(|i| Vec2::new(0.42, 0.5) + Vec2::from_angle(i as f32 / 16.0 * TAU) * Vec2::new(0.13, 0.22)).collect()
+}
+
+/// Colours a flag's pattern can take, by `Banner::color`: bone, soot, ochre, olive, ash and steel.
+pub(crate) const FLAG_COLORS: [Vec4; rules::FLAG_COLORS as usize] = [
+    Vec4::new(0.92, 0.88, 0.8, 1.0),
+    Vec4::new(0.07, 0.065, 0.06, 1.0),
+    Vec4::new(0.88, 0.62, 0.2, 1.0),
+    Vec4::new(0.44, 0.5, 0.24, 1.0),
+    Vec4::new(0.58, 0.57, 0.54, 1.0),
+    Vec4::new(0.34, 0.42, 0.5, 1.0),
+];
+
+/// True where flag `style` has its pattern, at `u` from the pole out and `v` from the top down, both 0..1.
+/// Style 0 is the side's own sign: a chevron for red, a ring for blue.
+pub(crate) fn flag_mark(style: u8, attackers: bool, u: f32, v: f32) -> bool {
+    // In cloth units, so round shapes stay round. Marks keep clear of the forked end.
+    let p = Vec2::new(u * 66.0, v * 40.0);
+    let near = |a: Vec2, b: Vec2, r: f32| {
+        let e = b - a;
+        p.distance(a + e * ((p - a).dot(e) / e.length_squared()).clamp(0.0, 1.0)) < r
     };
-    let thick = 0.07;
-    for pair in path.windows(2) {
-        let dir = (pair[1] - pair[0]).normalize();
-        // Each strip runs on past its ends, so the corners of the sign close up.
-        let (a, b) = (pair[0] - dir * thick * 0.5, pair[1] + dir * thick * 0.5);
-        let side = dir.perp() * Vec2::new(thick * h / w, thick);
-        let (ua, ub) = ((sign * light(a.x)).with_w(held), (sign * light(b.x)).with_w(held));
-        solid.quad([at(a.x + side.x, a.y + side.y), at(b.x + side.x, b.y + side.y), at(b.x - side.x, b.y - side.y), at(a.x - side.x, a.y - side.y)], [[0.5, 0.5]; 4], [ua, ub, ub, ua]);
+    let mid = Vec2::new(28.0, 20.0);
+    match style {
+        0 if attackers => near(Vec2::new(20.0, 8.0), Vec2::new(36.0, 20.0), 2.8) || near(Vec2::new(36.0, 20.0), Vec2::new(20.0, 32.0), 2.8),
+        0 => (p.distance(mid) - 8.7).abs() < 2.8,
+        1 => near(Vec2::new(11.0, 34.0), Vec2::new(50.0, 6.0), 4.0),
+        2 => p.y > 5.0 && p.y < 35.0 && ((30.0..35.0).contains(&p.x) || (39.0..44.0).contains(&p.x)),
+        3 => {
+            let tooth = 2.0 * (p.x / 14.0 - (p.x / 14.0 + 0.5).floor()).abs();
+            p.x > 6.0 && p.x < 52.0 && (p.y - 20.0 - 12.0 * (tooth - 0.5)).abs() < 2.8
+        }
+        4 => (p.distance(mid) - 11.0).abs() < 2.4 || p.distance(mid) < 4.0,
+        5 => {
+            let q = (p - mid).abs();
+            (0.62..1.0).contains(&(q.x / 15.0 + q.y / 13.0))
+        }
+        6 => (p.x - mid.x).abs() < 13.0 && [12.0, 21.0].iter().any(|&c| (p.y - c - 0.55 * (p.x - mid.x).abs()).abs() < 2.6),
+        _ => [Vec2::new(15.0, 11.0), Vec2::new(29.0, 21.0), Vec2::new(43.0, 31.0)].iter().any(|&c| p.distance(c) < 4.6),
     }
 }
 

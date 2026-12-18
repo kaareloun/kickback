@@ -1,6 +1,7 @@
 //! Game rules. Plain Rust, no engine: the server and the client run the same code.
 
 pub mod artillery;
+pub mod biome;
 pub mod bots;
 pub mod combat;
 pub mod drops;
@@ -345,10 +346,10 @@ pub struct World {
     pub map: Map,
     /// Water depth over each column of `map.ground`.
     pub water: Vec<f32>,
-    /// What each team made of itself after its round wins. By `Team::index`.
+    /// The flag each team picked after its round wins. By `Team::index`.
     pub banners: [rules::Banner; 2],
-    /// Who may make each part of the banner now, by `rules::Part`: from a round win until the next round starts.
-    pub makers: [Option<PlayerId>; 2],
+    /// Who may pick the winners' flag now: from a round win until the next round starts.
+    pub maker: Option<PlayerId>,
     pub soldiers: Vec<Soldier>,
     pub bullets: Vec<Bullet>,
     pub grenades: Vec<Grenade>,
@@ -388,7 +389,7 @@ impl World {
             tick: 0,
             water: water::initial_depth(&map),
             banners: Default::default(),
-            makers: [None; 2],
+            maker: None,
             map,
             soldiers: Vec::new(),
             bullets: Vec::new(),

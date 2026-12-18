@@ -80,7 +80,8 @@ fn show(
     let (entity, mut board, mut node, mut backdrop) = board.into_inner();
     let w = &sim.0;
     let match_over = rules::match_decided(w) && w.round_over_in > 0.0;
-    let open = demo.0 || match_over || keys.pressed(KeyCode::Tab);
+    // Tab picks the flag style while the panel is open.
+    let open = demo.0 || match_over || (keys.pressed(KeyCode::Tab) && !rules::making(w, me.0));
     board_open.0 = open;
     let step = time.delta_secs() / if open { OPEN_TIME } else { -CLOSE_TIME };
     board.0 = (board.0 + step).clamp(0.0, 1.0);
@@ -140,7 +141,7 @@ fn result(p: &mut ChildSpawnerCommands, world: &kickback_sim::World) {
 }
 
 fn role(world: &kickback_sim::World, team: Team) -> (Color, String) {
-    (if team == world.attackers { RUST } else { SLATE }, rules::team_name(world, team))
+    (if team == world.attackers { RUST } else { SLATE }, rules::team_name(world, team).to_string())
 }
 
 fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team, players: &[&Soldier], me: u32) {

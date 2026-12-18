@@ -239,16 +239,8 @@ fn team_color(world: &kickback_sim::World, team: Team) -> Color {
     if team == world.attackers { RUST } else { SLATE }
 }
 
-/// The team's own name, else its side.
-fn side_name(world: &kickback_sim::World, team: Team) -> String {
-    let own = &world.banners[team.index()].name;
-    if !own.is_empty() {
-        own.clone()
-    } else if team == world.attackers {
-        "RED".to_string()
-    } else {
-        "BLUE".to_string()
-    }
+fn side_name(world: &kickback_sim::World, team: Team) -> &'static str {
+    if team == world.attackers { "RED" } else { "BLUE" }
 }
 
 fn full_screen() -> Node {

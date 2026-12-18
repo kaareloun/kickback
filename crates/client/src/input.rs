@@ -41,8 +41,8 @@ fn send_input(
         sim.0.set_input(me.0, Input { aim: cursor.0, ..default() });
         return;
     }
-    // The banner panel takes the mouse and the keys while it is open.
-    if kickback_sim::rules::making_any(&sim.0, me.0) {
+    // The flag panel takes the keys while it is open.
+    if kickback_sim::rules::making(&sim.0, me.0) {
         sim.0.set_input(me.0, Input { aim: cursor.0, ..default() });
         return;
     }
