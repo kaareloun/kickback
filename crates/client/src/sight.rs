@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*, sprite_render::AlphaMode2d};
 use kickback_sim::{
-    PlayerId, Smoke,
+    HEAD_RADIUS, PlayerId, STAND_HEIGHT, Smoke,
     grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS},
 };
 
@@ -91,7 +91,11 @@ fn update_sight(
     #[cfg(not(feature = "menu"))]
     let in_menu = false;
     // From where the soldier is drawn this frame, so the shadows do not lag a tick behind.
-    let eye = world.soldier(me.0).filter(|s| s.alive && !in_menu).map(|s| s.head_center() - s.pos + lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()));
+    let eye = world.soldier(me.0).filter(|s| s.alive && !in_menu).map(|s| {
+        // A crouched soldier sees as if it stood: out over a window sill, while its head stays hidden from enemies outside.
+        let eye = if s.crouching && !s.prone { s.pos + Vec2::Y * (STAND_HEIGHT - HEAD_RADIUS) } else { s.head_center() };
+        eye - s.pos + lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction())
+    });
     let Some(eye) = eye else {
         seen.0.clear();
         visibility.set_if_neq(Visibility::Hidden);
