@@ -7,6 +7,7 @@ mod audio;
 mod background;
 #[cfg(feature = "blood")]
 mod blood;
+mod callout;
 mod camera;
 #[cfg(feature = "fx")]
 mod fx;
@@ -277,7 +278,7 @@ fn main() {
         .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>)))
         .add_plugins(net_client::NetClientPlugin)
         .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin, water::WaterPlugin, paint::PaintPlugin))
-        .add_plugins(progress::ProgressPlugin);
+        .add_plugins((progress::ProgressPlugin, callout::CalloutPlugin));
     #[cfg(target_arch = "wasm32")]
     app.add_systems(Update, tell_page_ready);
     app.add_systems(Update, toggle_fullscreen);

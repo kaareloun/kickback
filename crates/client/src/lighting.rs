@@ -147,6 +147,7 @@ fn spawn_light_layer(
 
 fn collect_flashes(
     time: Res<Time>,
+    sim: Res<Sim>,
     mut flashes: ResMut<Flashes>,
     mut events: MessageReader<SimEvent>,
     mut written: MessageReader<LightFlash>,
@@ -172,6 +173,13 @@ fn collect_flashes(
             Event::Impact { pos, normal, .. } => {
                 let color = LinearRgba::rgb(1.0, 0.68, 0.36) * 3.0;
                 flashes.0.push((LightFlash { pos: pos + normal * 6.0, color, radius: 110.0, life: 0.08 }, 0.0));
+            }
+            // A taken FOB lights up in the new owner's colour.
+            Event::Captured { fob, team } => {
+                let w = &sim.0;
+                let color = if team == w.attackers { LinearRgba::rgb(1.0, 0.36, 0.2) } else { LinearRgba::rgb(0.35, 0.55, 1.0) };
+                let pos = w.map.fobs[fob as usize] + Vec2::Y * 140.0;
+                flashes.0.push((LightFlash { pos, color: color * 7.0, radius: 1300.0, life: 1.6 }, 0.0));
             }
             _ => {}
         }

@@ -6,13 +6,18 @@ use bevy::prelude::*;
 use fastrand::Rng;
 use kickback_sim::{Event, HitZone, PlayerId, Vec2, WeaponKind, artillery, map::Material};
 
-use crate::{LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet, camera::FreeLook, weather::Weather};
+use crate::{
+    LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet,
+    callout::{Callout, Tone},
+    camera::FreeLook,
+    weather::Weather,
+};
 
 pub struct AudioPlugin;
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load_sounds).add_systems(FixedUpdate, play_sounds.after(TickSet::Step));
+        app.add_systems(Startup, load_sounds).add_systems(FixedUpdate, play_sounds.after(TickSet::Step)).add_systems(Update, play_callouts);
     }
 }
 
@@ -40,8 +45,8 @@ enum Sfx {
     Land(Material),
     Respawn,
     Empty,
-    /// A team took a sector.
-    Capture,
+    /// A big callout going up: a trailer-style hit for good news, a darker falling one for bad, a bell for a warning.
+    Callout(Tone),
     Step(Material),
     /// Your bullet hit someone.
     Tick,
@@ -64,9 +69,6 @@ enum Sfx {
     Smoke,
     /// An overheated barrel venting steam.
     Vent,
-    /// Minigun barrels winding up to speed, and winding down after the trigger is let go.
-    SpinUp,
-    SpinDown,
     /// A building coming down.
     Collapse,
     /// Fighting somewhere else in the city: gunfire and blasts, dulled by distance.
@@ -98,7 +100,6 @@ struct Track {
     stride: f32,
     held: Option<WeaponKind>,
     overheated: bool,
-    spinning: bool,
 }
 
 /// Gunshots recorded on a range. From The Free Firearm Sound Library (CC0) on OpenGameArt.
@@ -310,10 +311,6 @@ fn play_sounds(
                     play(Sfx::Ring, ear, 0.5);
                 }
             }
-            Event::Captured { team, .. } => {
-                let ours = world.soldier(me.0).is_some_and(|s| s.team == team);
-                play(Sfx::Capture, ear, if ours { 0.6 } else { 0.35 });
-            }
             Event::Flashbang { pos } => play(Sfx::Shot(WeaponKind::Rocket), pos, 1.0),
             Event::SmokePopped { pos } => play(Sfx::Smoke, pos, 0.8),
             Event::Spawned { pos, .. } => play(Sfx::Respawn, pos, 0.5),
@@ -373,14 +370,6 @@ fn play_sounds(
             play(Sfx::Vent, s.muzzle(), if s.id == me.0 { 0.7 } else { 0.5 });
         }
         track.overheated = s.held().overheated;
-        // Inputs of other players are not sent, so online only your own minigun is heard spinning.
-        let gun = s.held();
-        let spinning = s.alive && s.input.fire && gun.kind == WeaponKind::Minigun && gun.ammo > 0 && gun.reload_left <= 0.0 && !gun.overheated;
-        if spinning != track.spinning {
-            let volume = if s.id == me.0 { 0.6 } else { 0.45 };
-            play(if spinning { Sfx::SpinUp } else { Sfx::SpinDown }, s.muzzle(), volume);
-        }
-        track.spinning = spinning;
         if s.alive && s.grounded {
             track.stride += s.vel.x.abs() * time.delta_secs() * if s.on_stairs { 2.0 } else { 1.0 };
             let (every, volume) = if s.prone { (55.0, 0.12) } else if s.crouching { (30.0, 0.14) } else { (38.0, 0.24) };
@@ -390,6 +379,18 @@ fn play_sounds(
                 play(Sfx::Step(under), s.pos, if s.id == me.0 { volume * 0.8 } else { volume });
             }
         }
+    }
+}
+
+/// A callout's sound plays in both ears, as soon as the callout goes up.
+fn play_callouts(mut commands: Commands, mut callouts: MessageReader<Callout>, bank: Res<Bank>) {
+    for c in callouts.read() {
+        let volume = match c.tone {
+            Tone::Gain => 0.7,
+            Tone::Loss => 0.75,
+            Tone::Alert => 0.6,
+        };
+        commands.spawn((AudioPlayer::new(bank.0[&Sfx::Callout(c.tone)][0].clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)), Voice(volume)));
     }
 }
 
@@ -615,6 +616,35 @@ fn echo(buf: &mut [f32], taps: &[(f32, f32)]) {
         for (out, x) in buf.iter_mut().skip(idx(delay)).zip(&dry) {
             *out += lp.run(*x) * gain;
         }
+    }
+}
+
+/// Detuned saw waves, one set per note, through a low-pass that follows `cutoff(t)`: the brass-like swell of a film
+/// trailer hit. The pitch glides to `glide` times the start over the buffer.
+fn braam(buf: &mut [f32], notes: &[f32], glide: f32, amp: f32, attack: f32, decay: f32, cutoff: impl Fn(f32) -> f32) {
+    let mut voices: Vec<(f32, f32)> = notes.iter().flat_map(|&f| [0.996, 1.0, 1.005].map(|d| (f * d, fastrand::f32()))).collect();
+    let (mut lp1, mut lp2) = (Biquad::new(Pass::Low, cutoff(0.0), 0.9), Biquad::new(Pass::Low, cutoff(0.0), 0.9));
+    let (len, k, scale) = (buf.len() as f32 / SR, decay_factor(decay), amp / voices.len() as f32);
+    let mut env = 1.0;
+    for (j, out) in buf.iter_mut().enumerate() {
+        let t = j as f32 / SR;
+        if j % 32 == 0 {
+            lp1.set(Pass::Low, cutoff(t), 0.9);
+            lp2.set(Pass::Low, cutoff(t), 0.9);
+        }
+        let bend = glide.powf(t / len);
+        let mut x = 0.0;
+        for (f, phase) in &mut voices {
+            *phase = (*phase + *f * bend / SR) % 1.0;
+            x += 2.0 * *phase - 1.0;
+        }
+        let a = if t < attack {
+            t / attack
+        } else {
+            env *= k;
+            env
+        };
+        *out += lp2.run(lp1.run(x)) * a * scale;
     }
 }
 
@@ -917,12 +947,42 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         out.push((Sfx::Empty, finish(b, 0.7)));
     }
     {
-        // Two rising tones, like a field radio confirming the line moved.
-        let mut b = vec![0.0; idx(0.6)];
-        thump(&mut b, 0.0, 660.0, 660.0, 1.0, 0.8, 0.1);
-        thump(&mut b, 0.15, 990.0, 990.0, 1.0, 1.0, 0.2);
-        thump(&mut b, 0.15, 1980.0, 1980.0, 1.0, 0.12, 0.1);
-        out.push((Sfx::Capture, finish(b, 0.7)));
+        // Good news: a sub hit under an open power chord of brass-like saws and a struck steel plate.
+        let mut b = vec![0.0; idx(2.6)];
+        thump(&mut b, 0.0, 120.0, 40.0, 0.08, 1.0, 0.7);
+        let mut lp = Biquad::new(Pass::Low, 180.0, 0.7);
+        noise(&mut b, rng, 0.0, 3.0, 0.002, 0.35, |x| lp.run(x));
+        braam(&mut b, &[55.0, 82.4, 110.0, 164.8], 1.0, 1.4, 0.015, 0.9, |t| 300.0 + 2400.0 * (-t * 4.0).exp());
+        metal(&mut b, rng, 0.0, 0.35, 900.0, 0.9);
+        echo(&mut b, &[(0.18, 0.25), (0.4, 0.15)]);
+        drive(&mut b, 1.6);
+        out.push((Sfx::Callout(Tone::Gain), finish(b, 0.9)));
+    }
+    {
+        // Bad news: a deeper hit, a clashing chord that sinks in pitch and closes up, a darker plate.
+        let mut b = vec![0.0; idx(3.6)];
+        thump(&mut b, 0.0, 90.0, 28.0, 0.1, 1.0, 1.0);
+        let mut lp = Biquad::new(Pass::Low, 150.0, 0.7);
+        noise(&mut b, rng, 0.0, 3.0, 0.002, 0.45, |x| lp.run(x));
+        braam(&mut b, &[49.0, 51.9, 69.3, 98.0], 0.92, 1.4, 0.02, 1.3, |t| 200.0 + 1600.0 * (-t * 1.5).exp());
+        metal(&mut b, rng, 0.0, 0.25, 600.0, 1.2);
+        echo(&mut b, &[(0.22, 0.25), (0.5, 0.15)]);
+        drive(&mut b, 1.6);
+        out.push((Sfx::Callout(Tone::Loss), finish(b, 0.9)));
+    }
+    {
+        // A warning: two strokes of a big bronze bell.
+        let mut b = vec![0.0; idx(3.4)];
+        for (start, amp) in [(0.0, 1.0), (0.42, 0.8)] {
+            for (ratio, gain, decay) in [(0.5, 0.6, 2.2), (1.0, 0.8, 1.6), (1.19, 0.5, 1.2), (1.5, 0.3, 0.9), (2.0, 0.6, 1.0), (2.52, 0.25, 0.6), (2.98, 0.2, 0.4)] {
+                let f = 196.0 * ratio;
+                thump(&mut b, start, f, f, 1.0, amp * gain, decay);
+            }
+            thump(&mut b, start, 90.0, 50.0, 0.03, amp * 0.6, 0.15);
+            let mut bp = Biquad::new(Pass::Band, 1800.0, 1.0);
+            noise(&mut b, rng, start, amp * 1.5, 0.0, 0.004, |x| bp.run(x));
+        }
+        out.push((Sfx::Callout(Tone::Alert), finish(b, 0.85)));
     }
     {
         let mut b = vec![0.0; idx(0.09)];
@@ -1117,29 +1177,6 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
             *x += hiss.run(rng.f32() * 2.0 - 1.0) * (t / 0.04).min(1.0) * (-t / 0.5).exp() * 0.6;
         }
         out.push((Sfx::Vent, finish(b, 0.7)));
-    }
-    // An electric motor whine with the clatter of six barrels going round, rising to speed or falling from it.
-    for (key, len, up) in [(Sfx::SpinUp, kickback_sim::weapons::SPIN_UP, true), (Sfx::SpinDown, 1.1, false)] {
-        let mut b = vec![0.0; idx(len + 0.1)];
-        let (mut phase, mut turn, mut click) = (0.0f32, 0.0f32, 0.0f32);
-        let mut motor = Biquad::new(Pass::Band, 900.0, 1.2);
-        for (j, x) in b.iter_mut().enumerate() {
-            let t = (j as f32 / SR / len).min(1.0);
-            let speed = if up { t.powf(0.7) } else { (1.0 - t).powf(1.6) };
-            let f = 60.0 + 360.0 * speed;
-            phase = (phase + f / SR * TAU) % TAU;
-            let whine = phase.sin() * 0.5 + (2.0 * phase).sin() * 0.25 + (3.0 * phase).sin() * 0.12;
-            turn += f * 0.09 / SR;
-            if turn >= 1.0 {
-                turn -= 1.0;
-                click = 1.0;
-            }
-            click *= (-1.0 / (SR * 0.004)).exp();
-            let hiss = motor.run(rng.f32() * 2.0 - 1.0);
-            let level = if up { 0.3 + 0.7 * speed } else { speed };
-            *x = (whine * 0.6 + hiss * 0.5 + (rng.f32() * 2.0 - 1.0) * click * 0.5) * level * 0.6;
-        }
-        out.push((key, finish(b, 0.7)));
     }
     // A house coming down: the crack of the walls giving, a deep thump, a long low roar of masonry, stones
     // and bricks that keep hitting the pile, then dust and grit trickling down.

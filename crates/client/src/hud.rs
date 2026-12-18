@@ -13,6 +13,7 @@ use kickback_sim::{
 
 use crate::{
     LocalPlayer, NearMiss, Sim, SimEvent,
+    callout::FOB_NAMES,
     camera::{FreeLook, MainCamera},
     progress::{Award, AwardKind},
 };
@@ -46,7 +47,6 @@ const FEED_ROWS: usize = 5;
 /// The FOB strip under the clock stands for the whole map, this wide.
 const STRIP_WIDTH: f32 = 620.0;
 const BADGE: f32 = 34.0;
-pub const FOB_NAMES: [&str; rules::FOBS] = ["A", "B", "C", "D", "E"];
 
 pub struct HudPlugin;
 
