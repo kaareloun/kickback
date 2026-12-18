@@ -8,12 +8,13 @@ use std::collections::HashMap;
 
 use kickback_sim::{
     Event, GrenadeKind, HitZone, MAX_HEALTH, PlayerId, Team, WeaponKind,
-    rules::{self, CAPTURE_SCORE, KILL_SCORE, MAX_SPREE, STRIKE_COST},
+    rules::{self, MAX_SPREE, STRIKE_COST},
 };
 
 use crate::{
     LocalPlayer, NearMiss, Sim, SimEvent,
     camera::{FreeLook, MainCamera},
+    progress::{Award, AwardKind},
 };
 
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
@@ -33,11 +34,11 @@ const KILL_TIME: f32 = 0.4;
 const TICKER_TIME: f32 = 2.6;
 const TICKER_FADE: f32 = 0.6;
 const TICKER_LINES: usize = 5;
-/// Kills closer together than this chain into a double kill, a triple kill and so on.
-const CHAIN_SECONDS: f32 = 4.0;
 const POP_TIME: f32 = 1.2;
 const ARC_TIME: f32 = 1.2;
 const ARC_RADIUS: f32 = 130.0;
+/// How long a damage number floats up before it is gone.
+const NUMBER_TIME: f32 = 0.85;
 const FEED_LIFE: f32 = 5.0;
 const FEED_FADE: f32 = 0.6;
 const FEED_SLIDE: f32 = 0.18;
@@ -56,6 +57,8 @@ impl Plugin for HudPlugin {
             (
                 (read_events, (health, weapon, slots, score, spree, feed, crosshair, overlay, banner, (mvp, mvp_fade).chain(), objective, fob_strip, damage_arcs, accents)).chain(),
                 ticker,
+                damage_numbers,
+                strike_ready,
                 hide_under_screens,
                 soldier_only,
             ),
@@ -654,7 +657,11 @@ fn read_events(
                 let Some((victim_name, victim_color)) = name(victim) else { continue };
                 let mine = victim == me.0 || killer == Some(me.0);
                 let killer = killer.filter(|&k| k != victim).and_then(name);
-                let cause = weapon.map_or("BOUNDS".to_string(), |w| w.stats().name.to_uppercase());
+                let cause = match weapon {
+                    Some(w) => w.stats().name.to_uppercase(),
+                    None if killer.is_some() => "ARTILLERY".to_string(),
+                    None => "BOUNDS".to_string(),
+                };
                 let accent = killer.as_ref().map_or(victim_color, |k| k.1);
                 commands.entity(*feed).with_children(|p| {
                     feed_row(p, accent, mine, |p| {
@@ -748,7 +755,8 @@ fn weapon(
 /// Rebuilt when the carried weapons or the one in hand change. Keys as in the sim: 1 primary, 2 sidearm, 3 to 5 grenades.
 fn slots(mut commands: Commands, sim: Res<Sim>, me: Res<LocalPlayer>, row: Single<Entity, With<SlotsRow>>, mut last: Local<Vec<(String, String, bool)>>) {
     let Some(s) = sim.0.soldier(me.0) else { return };
-    let gun_out = s.holding.is_none();
+    // At a FOB gun no carried gun is in hand.
+    let gun_out = s.holding.is_none() && s.mount.is_none();
     let mut now = Vec::new();
     if s.has_primary() {
         now.push(("1".to_string(), s.weapon.kind.stats().name.to_uppercase(), gun_out && !s.using_secondary));
@@ -829,7 +837,8 @@ fn spree(
     for (pip, mut bg) in &mut pips {
         bg.0 = if pip.0 < s.spree { GOLD } else { TRACK };
     }
-    let lit = if s.spree >= STRIKE_COST { INK } else { TRACK };
+    // Pulses while a strike is paid for, so it is hard to miss.
+    let lit = if s.spree >= STRIKE_COST { GOLD.with_alpha(0.7 + 0.3 * (time.elapsed_secs() * 5.0).sin()) } else { TRACK };
     let parts: Vec<Entity> = strike_parts.iter().flat_map(|e| std::iter::once(e).chain(children.iter_descendants(e))).collect();
     for e in parts {
         let Ok((text, border)) = strike.get_mut(e) else { continue };
@@ -901,6 +910,7 @@ fn crosshair(
     mut marks: Query<(&HitMark, &mut Node, &mut BackgroundColor, &mut Outline), (Without<Crosshair>, Without<CrossLine>, Without<WindupBar>)>,
     mut gap: Local<f32>,
     mut law: Local<f32>,
+    mut spin: Local<f32>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
     #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
 ) {
@@ -940,11 +950,21 @@ fn crosshair(
     if !s.grounded {
         spread *= 3.0;
     }
-    // Online the server times the LAW, so the bar times the held trigger here.
+    // Online the server times the LAW and the minigun spin, so the bar times the held trigger here.
+    use kickback_sim::weapons::{LAW_AIM, SPIN_DOWN, SPIN_UP};
     let held = s.held();
-    let aiming = held.kind == WeaponKind::Rocket && s.holding.is_none() && s.input.fire && s.crouching && held.ammo > 0 && held.reload_left <= 0.0;
-    *law = if aiming { (*law + time.delta_secs()).min(kickback_sim::weapons::LAW_AIM) } else { 0.0 };
-    windup.width = px(40.0 * (s.grenade_charge / kickback_sim::grenades::WINDUP_SECONDS).max(*law / kickback_sim::weapons::LAW_AIM));
+    let ready = s.holding.is_none() && s.input.fire && held.ammo > 0 && held.reload_left <= 0.0;
+    let dt = time.delta_secs();
+    *law = if held.kind == WeaponKind::Rocket && ready && s.crouching { (*law + dt).min(LAW_AIM) } else { 0.0 };
+    *spin = if held.kind != WeaponKind::Minigun {
+        0.0
+    } else if ready && !held.overheated {
+        (*spin + dt / SPIN_UP).min(1.0)
+    } else {
+        (*spin - dt / SPIN_DOWN).max(0.0)
+    };
+    let charge = (s.grenade_charge / kickback_sim::grenades::WINDUP_SECONDS).max(*law / LAW_AIM);
+    windup.width = px(40.0 * if *spin < 1.0 { charge.max(*spin) } else { charge });
     let target = (4.0 + spread * 500.0 + s.recoil * 40.0).min(60.0);
     *gap += (target - *gap) * (1.0 - (-20.0 * time.delta_secs()).exp());
     for (line, mut node) in &mut lines {
@@ -982,6 +1002,7 @@ fn crosshair(
 fn ticker(
     mut commands: Commands,
     mut events: MessageReader<SimEvent>,
+    mut awards: MessageReader<Award>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     time: Res<Time>,
@@ -990,71 +1011,45 @@ fn ticker(
     mut lines: Query<(Entity, &mut TickerLine, &Children)>,
     mut colors: Query<&mut TextColor>,
     mut shake: ResMut<crate::camera::Shake>,
-    mut chain: Local<(f32, u32)>,
     mut streaks: Local<HashMap<PlayerId, u32>>,
 ) {
     let dt = time.delta_secs();
-    chain.0 += dt;
     let (list, shown) = *list;
-    let mut new: Vec<(Option<u32>, &str, bool)> = Vec::new();
     for SimEvent(event) in events.read() {
-        match *event {
-            Event::Killed { victim, killer, zone, .. } => {
-                streaks.remove(&victim);
-                if victim == me.0 {
-                    *chain = (0.0, 0);
-                }
-                let Some(by) = killer.filter(|&k| k != victim) else { continue };
-                let streak = streaks.entry(by).or_insert(0);
-                *streak += 1;
-                let streak = *streak;
-                if by != me.0 {
-                    if streak == 5 || streak == 10 {
-                        let Some(s) = sim.0.soldier(by) else { continue };
-                        let color = team_color(&sim.0, s.team);
-                        commands.entity(*feed).with_children(|p| {
-                            feed_row(p, color, false, |p| {
-                                p.spawn(feed_text(s.name.clone(), 15.0, color));
-                                p.spawn((feed_text(format!("{streak} KILL STREAK"), 11.0, GOLD), LetterSpacing::Px(1.8)));
-                            });
-                        });
-                    }
-                    continue;
-                }
-                shake.trauma += 0.12;
-                new.push((Some(KILL_SCORE), if zone == Some(HitZone::Head) { "HEADSHOT KILL" } else { "ENEMY KILLED" }, false));
-                *chain = (0.0, if chain.0 < CHAIN_SECONDS { chain.1 + 1 } else { 1 });
-                match chain.1 {
-                    2 => new.push((None, "DOUBLE KILL", true)),
-                    3 => new.push((None, "TRIPLE KILL", true)),
-                    n if n > 3 => new.push((None, "MULTI KILL", true)),
-                    _ => {}
-                }
-                match streak {
-                    3 => new.push((None, "3 KILL STREAK", true)),
-                    5 => new.push((None, "5 KILL STREAK", true)),
-                    10 => new.push((None, "10 KILL STREAK", true)),
-                    _ => {}
-                }
+        if let Event::Killed { victim, killer, .. } = *event {
+            streaks.remove(&victim);
+            // The local player's own streaks show in the ticker.
+            let Some(by) = killer.filter(|&k| k != victim && k != me.0) else { continue };
+            let streak = streaks.entry(by).or_insert(0);
+            *streak += 1;
+            let streak = *streak;
+            if streak == 5 || streak == 10 {
+                let Some(s) = sim.0.soldier(by) else { continue };
+                let color = team_color(&sim.0, s.team);
+                commands.entity(*feed).with_children(|p| {
+                    feed_row(p, color, false, |p| {
+                        p.spawn(feed_text(s.name.clone(), 15.0, color));
+                        p.spawn((feed_text(format!("{streak} KILL STREAK"), 11.0, GOLD), LetterSpacing::Px(1.8)));
+                    });
+                });
             }
-            Event::Suppressed { by, .. } if by == me.0 => new.push((Some(kickback_sim::combat::SUPPRESS_SCORE), "ENEMY SUPPRESSED", false)),
-            Event::Captured { fob, team } => {
-                let mine = sim.0.soldier(me.0).is_some_and(|s| s.alive && s.team == team && rules::fob_at(&sim.0.map, s.pos) == Some(fob as usize));
-                if mine {
-                    new.push((Some(CAPTURE_SCORE), "FOB TAKEN", false));
-                }
-            }
-            _ => {}
         }
     }
-    for (points, label, feat) in new {
+    for a in awards.read().filter(|a| !matches!(a.kind, AwardKind::RankUp | AwardKind::StrikeReady)) {
+        let feat = matches!(a.kind, AwardKind::Medal | AwardKind::Challenge);
+        if let AwardKind::Kill { chain } = a.kind {
+            shake.trauma += 0.12 + 0.06 * chain.min(4) as f32;
+        }
         let line = commands
             .spawn((TickerLine(0.0), Node { column_gap: px(8), align_items: AlignItems::Center, ..default() }))
             .with_children(|p| {
-                if let Some(n) = points {
-                    p.spawn(text(format!("+{n}"), 18.0, GOLD));
+                if a.xp > 0 {
+                    p.spawn(text(format!("+{}", a.xp), 18.0, GOLD));
                 }
-                p.spawn(caps(label, if feat { 20.0 } else { 13.0 }, if feat { GOLD } else { INK }));
+                if a.kind == AwardKind::Challenge {
+                    p.spawn(caps("CHALLENGE DONE", 13.0, INK));
+                }
+                p.spawn(caps(a.label.clone(), if feat { 20.0 } else { 13.0 }, if feat { GOLD } else { INK }));
             })
             .id();
         commands.entity(list).insert_children(0, &[line]);
@@ -1072,6 +1067,124 @@ fn ticker(
                 color.0.set_alpha(alpha);
             }
         }
+    }
+}
+
+/// "ARTILLERY READY" across the upper screen once a strike can be called, with how to call it.
+#[derive(Component)]
+struct ReadyBanner(f32);
+
+const READY_SECONDS: f32 = 3.5;
+
+fn strike_ready(
+    mut commands: Commands,
+    mut awards: MessageReader<Award>,
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    time: Res<Time>,
+    root: Single<Entity, With<HudRoot>>,
+    mut banners: Query<(Entity, &mut ReadyBanner, &mut UiTransform)>,
+) {
+    if awards.read().any(|a| a.kind == AwardKind::StrikeReady) {
+        for (e, ..) in &banners {
+            commands.entity(e).despawn();
+        }
+        let how = if sim.0.soldier(me.0).is_some() { "PRESS T TO SHELL THE SPOT UNDER YOUR CURSOR" } else { "CLICK TO SHELL THE SPOT UNDER YOUR CURSOR" };
+        commands
+            .spawn((
+                ChildOf(*root),
+                ReadyBanner(0.0),
+                Node { position_type: PositionType::Absolute, top: percent(30), width: percent(100), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(4), ..default() },
+                UiTransform::default(),
+            ))
+            .with_children(|p| {
+                p.spawn((text("ARTILLERY READY", 40.0, GOLD), LetterSpacing::Px(4.0)));
+                p.spawn(caps(how, 13.0, INK));
+            });
+    }
+    for (e, mut banner, mut ui) in &mut banners {
+        banner.0 += time.delta_secs();
+        if banner.0 > READY_SECONDS {
+            commands.entity(e).despawn();
+            continue;
+        }
+        let t = banner.0;
+        let out = ((READY_SECONDS - t) / 0.35).clamp(0.0, 1.0);
+        ui.scale = Vec2::splat((1.0 + 0.3 * (-t * 9.0).exp() * (t * 28.0).cos()) * (0.85 + 0.15 * out));
+    }
+}
+
+/// Damage the local player deals floats up from the hit. Hits on one soldier close together add up in one number.
+#[derive(Component)]
+struct DamageNumber {
+    victim: PlayerId,
+    at: Vec2,
+    age: f32,
+    damage: f32,
+    head: bool,
+}
+
+#[allow(clippy::type_complexity)]
+fn damage_numbers(
+    mut commands: Commands,
+    mut events: MessageReader<SimEvent>,
+    me: Res<LocalPlayer>,
+    time: Res<Time>,
+    root: Single<Entity, With<HudRoot>>,
+    camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut numbers: Query<(Entity, &mut DamageNumber, &mut Node, &mut Text, &mut TextColor, &mut UiTransform)>,
+) {
+    let mut fresh: Vec<DamageNumber> = Vec::new();
+    for SimEvent(event) in events.read() {
+        let Event::Hit { victim, attacker, pos, zone, damage, .. } = *event else { continue };
+        if attacker != me.0 || victim == me.0 {
+            continue;
+        }
+        let head = zone == HitZone::Head;
+        let open = numbers.iter_mut().map(|(_, n, ..)| n).find(|n| n.victim == victim && n.age < 0.3);
+        if let Some(mut n) = open {
+            n.damage += damage;
+            n.head |= head;
+            n.at = pos;
+            n.age = n.age.min(0.08);
+        } else if let Some(n) = fresh.iter_mut().find(|n| n.victim == victim) {
+            n.damage += damage;
+            n.head |= head;
+        } else {
+            fresh.push(DamageNumber { victim, at: pos, age: 0.0, damage, head });
+        }
+    }
+    for n in fresh {
+        let size = if n.head { 24.0 } else { 18.0 };
+        commands.spawn((
+            ChildOf(*root),
+            n,
+            Node { position_type: PositionType::Absolute, ..default() },
+            text("", size, INK),
+            UiTransform::default(),
+        ));
+    }
+    let (camera, transform) = *camera;
+    let scale = windows.single().ok().zip(camera.logical_viewport_size()).map_or(Vec2::ONE, |(w, view)| w.size() / view);
+    for (entity, mut n, mut node, mut label, mut color, mut ui) in &mut numbers {
+        n.age += time.delta_secs();
+        if n.age > NUMBER_TIME {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let t = n.age / NUMBER_TIME;
+        let world = n.at + Vec2::new(0.0, 26.0 + 60.0 * ease(t));
+        let Ok(screen) = camera.world_to_viewport(transform, world.extend(0.0)) else { continue };
+        let screen = screen * scale;
+        node.left = px(screen.x - 14.0);
+        node.top = px(screen.y - 12.0);
+        let value = format!("{:.0}", n.damage);
+        if label.0 != value {
+            label.0 = value;
+        }
+        color.0 = if n.head { GOLD } else { INK }.with_alpha(((NUMBER_TIME - n.age) / 0.25).min(1.0));
+        ui.scale = Vec2::splat(1.0 + 0.6 * (-n.age * 14.0).exp());
     }
 }
 
@@ -1392,8 +1505,13 @@ fn objective(
         return;
     }
     let gun = w.drops.iter().find(|d| d.pos.distance(s.pos + Vec2::Y * 10.0) < kickback_sim::drops::PICKUP_REACH);
-    let value = match gun {
-        Some(d) if value.is_empty() => format!("E  TAKE {}", d.weapon.kind.stats().name.to_uppercase()),
+    let manned = |k: usize| w.soldiers.iter().any(|o| o.alive && o.mount.as_ref().is_some_and(|m| m.at as usize == k));
+    let post = (0..w.emplacements.len()).find(|&k| !manned(k) && w.emplacements[k].pos(&w.map).distance(s.pos) < kickback_sim::emplacements::MAN_REACH);
+    let value = match (gun, post, &s.mount) {
+        _ if !value.is_empty() => value,
+        (_, _, Some(m)) => format!("E  LEAVE {}", m.gun.kind.stats().name.to_uppercase()),
+        (Some(d), _, _) => format!("E  TAKE {}", d.weapon.kind.stats().name.to_uppercase()),
+        (_, Some(k), _) => format!("E  MAN {}", w.emplacements[k].kind.stats().name.to_uppercase()),
         _ => value,
     };
     line.set_if_neq(Text::new(value));

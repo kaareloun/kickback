@@ -12,7 +12,7 @@ use bevy::{
 };
 use kickback_sim::{Event, Team, WeaponKind, map::Map};
 
-use crate::{Sim, SimEvent, camera::MainCamera, graphics::Graphics, weather::Weather, z};
+use crate::{Sim, SimEvent, camera::MainCamera, graphics::Graphics, weather::{Daylight, Weather}, z};
 
 const MAX_LIGHTS: usize = 64;
 /// Ground heights around the camera that the shader gets, so light does not shine deep into the earth.
@@ -163,7 +163,7 @@ fn collect_flashes(
                     WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (220.0, 5.0),
                     WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (260.0, 6.0),
                     WeaponKind::Shotgun | WeaponKind::SawnOff => (300.0, 7.0),
-                    WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => (340.0, 8.0),
+                    WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => (340.0, 8.0),
                 };
                 let power = power * fastrand::f32().mul_add(0.3, 0.85);
                 let color = LinearRgba::rgb(1.0, 0.58, 0.24) * power;
@@ -191,18 +191,14 @@ fn draw_lights(
     mut materials: ResMut<Assets<LightMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut built: Local<Option<(Vec2, u64, u32)>>,
-    mut night: Local<Option<f32>>,
+    daylight: Res<Daylight>,
     mut flare: Local<Option<(Vec2, f32)>>,
     dot: Single<(&mut Transform, &mut Visibility), (With<FlareDot>, Without<MainCamera>, Without<LightLayer>)>,
 ) {
     let (mut transform, material) = layer.into_inner();
     let center = camera.translation.truncate();
     transform.translation = center.extend(z::LIGHTS - 0.5);
-    // Each round plays at another time of day: dusk, night, then dawn.
-    let round = (sim.0.score[0] + sim.0.score[1]) as usize;
-    let dark = [0.0, 0.62, 0.28][round % 3];
-    let night = night.get_or_insert(dark);
-    night.smooth_nudge(&dark, 0.8, time.delta_secs());
+    let night = &daylight.night;
 
     // (pos, radius, colour, casts shadows)
     let mut lights: Vec<(Vec2, f32, LinearRgba, bool)> = Vec::new();
@@ -267,7 +263,7 @@ fn draw_lights(
         data.lights[i * 2 + 1] = color.to_vec4().with_w(0.0);
     }
     let w = weather.0;
-    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - 0.3 * w.snow) * (1.0 - 0.4 * w.dust) * (1.0 - *night);
+    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - 0.3 * w.snow) * (1.0 - 0.4 * w.dust) * (1.0 - *night) * (1.0 + 0.3 * daylight.day);
     data.solid = corner.extend(OCC_W as f32 * OCC_CELL).extend(OCC_H as f32 * OCC_CELL);
     data.sun = SUN_DIR.normalize().extend(sun).extend(*night);
     let start = center.x - (GROUND_SAMPLES / 2) as f32 * map.ground_step;

@@ -216,7 +216,7 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
 
     let keep = match me.held().kind {
         WeaponKind::Sniper => 900.0,
-        WeaponKind::Dmr | WeaponKind::Rocket => 700.0,
+        WeaponKind::Dmr | WeaponKind::Rocket | WeaponKind::Mortar => 700.0,
         WeaponKind::Rifle | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Lmg | WeaponKind::Minigun | WeaponKind::GrenadeLauncher => 550.0,
         WeaponKind::Smg | WeaponKind::Vector | WeaponKind::Revolver => 350.0,
         WeaponKind::Pistol | WeaponKind::MachinePistol => 300.0,

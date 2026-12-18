@@ -15,19 +15,49 @@ pub struct MusicPlugin;
 
 impl Plugin for MusicPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Render { mix: Mix::new(), bar: 0 })
-            .add_systems(Update, (render_step.run_if(resource_exists::<Render>), toggle_mute));
+        let saved = crate::config_file("music").and_then(|f| std::fs::read_to_string(f).ok());
+        let song = Song::ALL.into_iter().find(|s| saved.as_deref().is_some_and(|v| v.trim() == s.name())).unwrap_or(Song::JingleBells);
+        app.insert_resource(Render { mix: Mix::new(), bar: 0, song })
+            .init_resource::<Player>()
+            .add_systems(Update, (render_step.run_if(resource_exists::<Render>), toggle_mute, next_song));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Song {
+    Breakbeat,
+    JingleBells,
+    DeckTheHalls,
+}
+
+impl Song {
+    const ALL: [Song; 3] = [Song::Breakbeat, Song::JingleBells, Song::DeckTheHalls];
+
+    fn name(self) -> &'static str {
+        match self {
+            Song::Breakbeat => "breakbeat",
+            Song::JingleBells => "jingle-bells",
+            Song::DeckTheHalls => "deck-the-halls",
+        }
     }
 }
 
 #[derive(Component)]
 struct Music;
 
-/// The track is rendered one bar per frame, because the web build has no threads.
+/// Rendered songs, so switching back plays at once. M mutes every song.
+#[derive(Resource, Default)]
+struct Player {
+    songs: std::collections::HashMap<Song, Handle<AudioSource>>,
+    muted: bool,
+}
+
+/// A song is rendered one bar per frame, because the web build has no threads.
 #[derive(Resource)]
 struct Render {
     mix: Mix,
     bar: usize,
+    song: Song,
 }
 
 #[derive(Default)]
@@ -43,24 +73,60 @@ impl Mix {
     }
 }
 
-fn render_step(mut commands: Commands, mut render: ResMut<Render>, mut sources: ResMut<Assets<AudioSource>>) {
+fn render_step(mut commands: Commands, mut render: ResMut<Render>, mut sources: ResMut<Assets<AudioSource>>, mut player: ResMut<Player>, playing: Query<Entity, With<Music>>) {
     if render.bar < BARS {
-        let bar = render.bar;
-        render_bar(&mut render.mix, bar);
+        let (bar, song) = (render.bar, render.song);
+        render_bar(&mut render.mix, bar, song);
         render.bar += 1;
         return;
     }
     let samples = finish(std::mem::take(&mut render.mix));
     let handle = sources.add(AudioSource { bytes: wav(&samples).into() });
-    commands.spawn((Music, AudioPlayer(handle), PlaybackSettings::LOOP.with_volume(Volume::Linear(0.4))));
+    player.songs.insert(render.song, handle.clone());
+    play(&mut commands, &player, handle, &playing);
     commands.remove_resource::<Render>();
 }
 
-fn toggle_mute(keys: Res<ButtonInput<KeyCode>>, mut sinks: Query<&mut AudioSink, With<Music>>) {
+fn play(commands: &mut Commands, player: &Player, handle: Handle<AudioSource>, playing: &Query<Entity, With<Music>>) {
+    for e in playing {
+        commands.entity(e).despawn();
+    }
+    let settings = PlaybackSettings::LOOP.with_volume(Volume::Linear(0.4));
+    commands.spawn((Music, AudioPlayer(handle), if player.muted { settings.muted() } else { settings }));
+}
+
+fn toggle_mute(keys: Res<ButtonInput<KeyCode>>, mut player: ResMut<Player>, mut sinks: Query<&mut AudioSink, With<Music>>) {
     if keys.just_pressed(KeyCode::KeyM) {
+        player.muted = !player.muted;
         for mut sink in &mut sinks {
-            sink.toggle_mute();
+            if player.muted { sink.mute() } else { sink.unmute() }
         }
+    }
+}
+
+/// N plays the next song and remembers it. A song not heard yet renders first, in about half a second.
+fn next_song(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut commands: Commands,
+    player: Res<Player>,
+    render: Option<Res<Render>>,
+    mut current: Local<Option<Song>>,
+    playing: Query<Entity, With<Music>>,
+) {
+    let now = *current.get_or_insert_with(|| render.as_ref().map_or(Song::Breakbeat, |r| r.song));
+    if !keys.just_pressed(KeyCode::KeyN) || render.is_some() {
+        return;
+    }
+    let next = Song::ALL[(Song::ALL.iter().position(|&s| s == now).unwrap_or(0) + 1) % Song::ALL.len()];
+    *current = Some(next);
+    match player.songs.get(&next) {
+        Some(handle) => play(&mut commands, &player, handle.clone(), &playing),
+        None => commands.insert_resource(Render { mix: Mix::new(), bar: 0, song: next }),
+    }
+    if let Some(file) = crate::config_file("music") {
+        // A setting that cannot be saved only resets next time.
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(file, next.name());
     }
 }
 
@@ -70,8 +136,9 @@ const DROP_EVEN: &[(usize, usize, i32)] = &[(0, 3, 0), (3, 2, 12), (5, 1, 0), (6
 const DROP_ODD: &[(usize, usize, i32)] =
     &[(0, 3, 0), (3, 3, 0), (6, 2, 5), (8, 4, 3), (12, 1, 13), (13, 1, 1), (14, 2, -4)];
 
-/// Bars 0-7 groove, 8-15 adds stabs and hits, 16-19 break and build, 20-31 drop.
-fn render_bar(mix: &mut Mix, bar: usize) {
+/// Bars 0-7 groove, 8-15 adds stabs and hits, 16-19 break and build, 20-31 drop. The carols keep the drums
+/// and swap the bass line, stabs and lead for their own tune on bells.
+fn render_bar(mix: &mut Mix, bar: usize, song: Song) {
     let at = |step: usize| ((bar * 16 + step) as f64 * STEP).round() as usize;
     let odd = bar % 2 == 1;
     let build = (16..20).contains(&bar);
@@ -112,6 +179,17 @@ fn render_bar(mix: &mut Mix, bar: usize) {
         }
     }
 
+    if bar == 18 {
+        riser(mix, at(0), at(30) - at(0));
+    }
+    if bar == 20 {
+        impact(mix, at(0));
+    }
+    if let Some(carol) = carol(song) {
+        carol_bar(mix, bar, &carol);
+        return;
+    }
+
     let riff: &[(usize, usize, i32)] = match bar {
         16 | 18 => &[(0, 16, 0)],
         17 => &[(0, 8, -4), (8, 8, -2)],
@@ -142,11 +220,114 @@ fn render_bar(mix: &mut Mix, bar: usize) {
         lead(mix, at(8), 65, 0.8);
         lead(mix, at(11), 60, 0.7);
     }
-    if bar == 18 {
-        riser(mix, at(0), at(30) - at(0));
+}
+
+/// A carol: the tune as (start, length, MIDI note) in eighth notes, four to a bar of the loop, and the chord root
+/// of every two bars as an offset from D.
+struct Carol {
+    tune: Vec<(usize, usize, i32)>,
+    roots: [i32; 16],
+}
+
+const C: i32 = 60;
+const D: i32 = 62;
+const E: i32 = 64;
+const F: i32 = 65;
+const G: i32 = 67;
+const A: i32 = 69;
+const B: i32 = 71;
+
+fn carol(song: Song) -> Option<Carol> {
+    // Bars of the tune in eighths: (offset in the bar, length, note).
+    let line = |bars: &[&[(usize, usize, i32)]]| -> Vec<(usize, usize, i32)> {
+        bars.iter().enumerate().flat_map(|(b, notes)| notes.iter().map(move |&(s, l, n)| (b * 8 + s, l, n))).collect()
+    };
+    let shift = |notes: Vec<(usize, usize, i32)>, by: usize| notes.into_iter().map(move |(s, l, n)| (s + by, l, n));
+    match song {
+        Song::Breakbeat => None,
+        Song::JingleBells => {
+            let start: &[&[(usize, usize, i32)]] = &[
+                &[(0, 2, E), (2, 2, E), (4, 4, E)],
+                &[(0, 2, E), (2, 2, E), (4, 4, E)],
+                &[(0, 2, E), (2, 2, G), (4, 3, C), (7, 1, D)],
+                &[(0, 8, E)],
+                &[(0, 2, F), (2, 2, F), (4, 3, F), (7, 1, F)],
+                &[(0, 2, F), (2, 2, E), (4, 2, E), (6, 1, E), (7, 1, E)],
+            ];
+            let mut first = start.to_vec();
+            first.extend_from_slice(&[&[(0, 2, E), (2, 2, D), (4, 2, D), (6, 2, E)], &[(0, 4, D), (4, 4, G)]]);
+            let mut second = start.to_vec();
+            second.extend_from_slice(&[&[(0, 2, G), (2, 2, G), (4, 2, F), (6, 2, D)], &[(0, 8, C)]]);
+            let tune = line(&first).into_iter().chain(shift(line(&second), 64)).collect();
+            Some(Carol { tune, roots: [-2, -2, -2, -2, 3, -2, 0, 5, -2, -2, -2, -2, 3, -2, 5, -2] })
+        }
+        Song::DeckTheHalls => {
+            let fa_la: &[&[(usize, usize, i32)]] = &[
+                &[(0, 3, G), (3, 1, F), (4, 2, E), (6, 2, D)],
+                &[(0, 2, C), (2, 2, D), (4, 2, E), (6, 2, C)],
+                &[(0, 1, D), (1, 1, E), (2, 1, F), (3, 1, D), (4, 3, E), (7, 1, D)],
+                &[(0, 2, C), (2, 2, B - 12), (4, 4, C)],
+            ];
+            let season: &[&[(usize, usize, i32)]] = &[
+                &[(0, 3, D), (3, 1, E), (4, 2, F), (6, 2, D)],
+                &[(0, 3, E), (3, 1, F), (4, 2, G), (6, 2, D)],
+                &[(0, 1, E), (1, 1, F + 1), (2, 2, G), (4, 1, A), (5, 1, B), (6, 2, C + 12)],
+                &[(0, 2, B), (2, 2, A), (4, 4, G)],
+            ];
+            let tune = line(fa_la).into_iter().chain(shift(line(fa_la), 32)).chain(shift(line(season), 64)).chain(shift(line(fa_la), 96)).collect();
+            Some(Carol { tune, roots: [-2, -2, 5, -2, -2, -2, 5, -2, 5, -2, 0, 5, -2, -2, 5, -2] })
+        }
     }
-    if bar == 20 {
-        impact(mix, at(0));
+}
+
+fn carol_bar(mix: &mut Mix, bar: usize, carol: &Carol) {
+    let at = |step: usize| ((bar * 16 + step) as f64 * STEP).round() as usize;
+    let root = carol.roots[bar / 2];
+    for &(s, len, note) in &[(0, 3, root), (3, 3, root), (6, 4, root + 7), (10, 6, root)] {
+        reese(mix, at(s), at(s + len) - at(s), note);
+    }
+    // A major triad over the root, an octave up.
+    let triad = [50 + root, 54 + root, 57 + root, 62 + root];
+    if bar >= 8 && !(16..20).contains(&bar) {
+        stab(mix, at(6), triad, -0.5);
+        stab(mix, at(14), triad, 0.5);
+    }
+    for (s, _, note) in carol.tune.iter().filter(|n| n.0 / 4 == bar) {
+        bell(mix, at((s % 4) * 4), note + 12, 1.0);
+    }
+    for s in (0..16).step_by(2) {
+        sleigh(mix, at(s), if s % 4 == 2 { 1.0 } else { 0.55 });
+    }
+}
+
+/// A struck bell: a sine phase-modulated at an odd ratio, the clang dying faster than the tone.
+fn bell(mix: &mut Mix, at: usize, note: i32, vel: f32) {
+    let n = secs(1.6);
+    let f = midi(note);
+    let (mut carrier, mut modulator) = (0.0f32, 0.0f32);
+    for i in 0..n {
+        let t = i as f32 / SRF;
+        carrier = (carrier + f / SRF).fract();
+        modulator = (modulator + f * 3.5 / SRF).fract();
+        let index = 2.4 * (-t * 7.0).exp() + 0.25;
+        let x = (TAU * carrier + index * (TAU * modulator).sin()).sin();
+        let y = x * (-t * 3.0).exp() * 0.13 * vel * edge(i, n);
+        add(&mut mix.send, at + i, y * 0.85, y);
+    }
+}
+
+/// Sleigh bells: a short shake of bright metal on every eighth.
+fn sleigh(mix: &mut Mix, at: usize, vel: f32) {
+    let n = secs(0.12);
+    let mut rng = fastrand::Rng::with_seed(at as u64 ^ 0x51e1);
+    let mut bands = [Svf::default(); 3];
+    for i in 0..n {
+        let t = i as f32 / SRF;
+        let nz = noise(&mut rng);
+        let ring: f32 = bands.iter_mut().zip([6200.0, 8100.0, 10400.0]).map(|(b, fc)| b.run(nz, fc, 6.0).1).sum();
+        let shake = (-t * 38.0).exp() * (1.0 + 0.6 * (TAU * 45.0 * t).sin());
+        let x = ring * shake * 0.06 * vel * edge(i, n);
+        add(&mut mix.dry, at + i, x * 0.7, x);
     }
 }
 
@@ -444,13 +625,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_clean_loop() {
+    fn every_song_renders_a_clean_loop() {
+        for song in Song::ALL {
+            renders_clean_loop(song);
+        }
+    }
+
+    fn renders_clean_loop(song: Song) {
         let start = std::time::Instant::now();
         let mut mix = Mix::new();
         let mut slowest = std::time::Duration::ZERO;
         for bar in 0..BARS {
             let t = std::time::Instant::now();
-            render_bar(&mut mix, bar);
+            render_bar(&mut mix, bar, song);
             slowest = slowest.max(t.elapsed());
         }
         let t = std::time::Instant::now();
@@ -472,6 +659,6 @@ mod tests {
         assert!(jump < p99, "click at loop point");
 
         std::fs::create_dir_all("/tmp/kickback-music").unwrap();
-        std::fs::write("/tmp/kickback-music/loop.wav", bytes).unwrap();
+        std::fs::write(format!("/tmp/kickback-music/{}.wav", song.name()), bytes).unwrap();
     }
 }

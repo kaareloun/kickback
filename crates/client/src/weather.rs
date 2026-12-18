@@ -18,7 +18,27 @@ pub struct WeatherPlugin;
 
 impl Plugin for WeatherPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Weather>().init_resource::<Biomes>().add_systems(PreUpdate, update);
+        app.init_resource::<Weather>().init_resource::<Biomes>().init_resource::<Daylight>().add_systems(PreUpdate, (update, time_of_day));
+    }
+}
+
+/// The time of day this round, eased: day 1 is noon, night 1 is darkest. Both 0 is dusk.
+#[derive(Resource, Default, Clone, Copy, PartialEq)]
+pub struct Daylight {
+    pub day: f32,
+    pub night: f32,
+}
+
+// Each round plays at another time of day: day, dusk, day, night, then dawn.
+fn time_of_day(sim: Res<Sim>, time: Res<Time>, mut light: ResMut<Daylight>, mut eased: Local<Option<Daylight>>) {
+    let round = (sim.0.score[0] + sim.0.score[1]) as usize;
+    let (day, night) = [(1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 0.62), (0.4, 0.12)][round % 5];
+    let now = eased.get_or_insert(Daylight { day, night });
+    now.day.smooth_nudge(&day, 0.8, time.delta_secs());
+    now.night.smooth_nudge(&night, 0.8, time.delta_secs());
+    // Skips tiny steps, so the backdrop materials are not rewritten every frame.
+    if (now.day - light.day).abs() > 2e-3 || (now.night - light.night).abs() > 2e-3 {
+        *light = *now;
     }
 }
 

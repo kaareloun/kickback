@@ -7,7 +7,7 @@ use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipe
 use bevy::transform::TransformSystems;
 use kickback_sim::map::Map;
 
-use crate::{Sim, camera::MainCamera, graphics::Graphics, weather::{Biomes, Weather}, z};
+use crate::{Sim, camera::MainCamera, graphics::Graphics, weather::{Biomes, Daylight, Weather}, z};
 
 const AIR: f32 = 0.0;
 const PARTICLES: f32 = 1.0;
@@ -90,11 +90,11 @@ fn spawn_particles(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
     ));
 }
 
-fn apply_weather(weather: Res<Weather>, biomes: Res<Biomes>, graphics: Res<Graphics>, mut materials: ResMut<Assets<Atmos>>) {
+fn apply_weather(weather: Res<Weather>, biomes: Res<Biomes>, graphics: Res<Graphics>, daylight: Res<Daylight>, mut materials: ResMut<Assets<Atmos>>) {
     for (_, m) in materials.iter_mut() {
         m.biome = biomes.0;
         m.params.z = graphics.ash() as u8 as f32;
-        m.weather = Vec4::new(weather.gloom, weather.flash, 0.0, 0.0);
+        m.weather = Vec4::new(weather.gloom, weather.flash, daylight.day, 0.0);
         m.storm = Vec4::new(weather.wind, weather.bolt_x, (weather.bolt % 997) as f32, 0.0);
     }
 }

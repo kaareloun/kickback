@@ -12,7 +12,7 @@ use bevy::shader::ShaderRef;
 use kickback_sim::Event;
 use kickback_sim::grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS};
 
-use crate::{LocalPlayer, NearMiss, Sim, SimEvent, camera::MainCamera, graphics::Graphics};
+use crate::{LocalPlayer, NearMiss, Sim, SimEvent, camera::MainCamera, graphics::Graphics, weather::Daylight};
 
 const DAMAGE_DECAY: f32 = 2.2;
 const DEATH_RATE: f32 = 6.0;
@@ -21,6 +21,7 @@ const SMOKE_RATE: f32 = 4.0;
 const CAM_REF_Y: f32 = 200.0;
 const SKY_PARALLAX: f32 = 0.03;
 const SUN_Y: f32 = 455.0;
+const DAY_SUN_RISE: f32 = 260.0;
 /// Seconds the air shimmers over a blast.
 const HEAT_SECONDS: f32 = 3.0;
 const HEAT_RADIUS: f32 = 190.0;
@@ -62,6 +63,8 @@ struct PostSettings {
     /// x / y of the screen.
     aspect: f32,
     pinned: f32,
+    /// 0..1, see `Daylight`.
+    day: f32,
     /// Up to four hot spots: uv, radius in uv height, strength.
     heat: [Vec4; 4],
 }
@@ -154,6 +157,7 @@ fn sync(
     fx: Res<PostFx>,
     time: Res<Time>,
     graphics: Res<Graphics>,
+    daylight: Res<Daylight>,
     camera: Single<(&Transform, &Projection), With<MainCamera>>,
     mut settings: Query<&mut PostSettings>,
 ) {
@@ -162,7 +166,7 @@ fn sync(
     let size = o.area.size().max(Vec2::ONE);
     let cam = tf.translation.truncate();
     let to_uv = |p: Vec2| Vec2::new(0.5 + p.x / size.x, 0.5 - p.y / size.y);
-    let sun = Vec2::new(0.3 * size.x * 0.5, SUN_Y - CAM_REF_Y - SKY_PARALLAX * (cam.y - CAM_REF_Y));
+    let sun = Vec2::new(0.3 * size.x * 0.5, SUN_Y + DAY_SUN_RISE * daylight.day - CAM_REF_Y - SKY_PARALLAX * (cam.y - CAM_REF_Y));
     let mut heat = [Vec4::ZERO; 4];
     for (slot, (pos, age, radius)) in heat.iter_mut().zip(fx.heat.iter().rev()) {
         let uv = to_uv(*pos - cam);
@@ -181,5 +185,6 @@ fn sync(
         s.hit_dir = fx.hit_dir;
         s.smoke = fx.smoke;
         s.pinned = fx.pinned;
+        s.day = daylight.day;
     }
 }

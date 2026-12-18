@@ -31,6 +31,7 @@ mod net_client;
 mod menu;
 #[cfg(feature = "post")]
 mod post;
+mod progress;
 #[cfg(feature = "ragdoll")]
 mod ragdoll;
 #[cfg(feature = "scoreboard")]
@@ -128,6 +129,34 @@ fn tell_page_ready(frames: Res<bevy::diagnostic::FrameCount>, mut told: Local<bo
     if !*told && frames.0 >= 30 {
         *told = true;
         let _ = js_sys::Reflect::set(&web_sys::window().expect("browser window"), &"kickbackReady".into(), &true.into());
+    }
+}
+
+/// F toggles fullscreen. The menu swallows keys while it is open, so typing a name does not trigger it.
+#[cfg(not(target_arch = "wasm32"))]
+fn toggle_fullscreen(keys: Res<ButtonInput<KeyCode>>, mut window: Single<&mut Window, With<bevy::window::PrimaryWindow>>) {
+    use bevy::window::{MonitorSelection, WindowMode};
+    if keys.just_pressed(KeyCode::KeyF) {
+        window.mode = if window.mode == WindowMode::Windowed { WindowMode::BorderlessFullscreen(MonitorSelection::Current) } else { WindowMode::Windowed };
+    }
+}
+
+/// In the browser it asks the page directly, because Esc also leaves fullscreen there without Bevy knowing.
+#[cfg(target_arch = "wasm32")]
+fn toggle_fullscreen(keys: Res<ButtonInput<KeyCode>>) {
+    use wasm_bindgen::{JsCast, JsValue};
+    if !keys.just_pressed(KeyCode::KeyF) {
+        return;
+    }
+    let get = |o: &JsValue, key: &str| js_sys::Reflect::get(o, &key.into()).unwrap_or(JsValue::NULL);
+    let document = get(&web_sys::window().expect("browser window").into(), "document");
+    let (target, method) = if get(&document, "fullscreenElement").is_null() {
+        (get(&document, "documentElement"), "requestFullscreen")
+    } else {
+        (document, "exitFullscreen")
+    };
+    if let Ok(call) = get(&target, method).dyn_into::<js_sys::Function>() {
+        let _ = call.call0(&target);
     }
 }
 
@@ -247,9 +276,11 @@ fn main() {
         .configure_sets(FixedUpdate, (TickSet::Input, TickSet::Step).chain())
         .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>)))
         .add_plugins(net_client::NetClientPlugin)
-        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin, water::WaterPlugin, paint::PaintPlugin));
+        .add_plugins((input::InputPlugin, camera::CameraPlugin, shot::ShotPlugin, sight::SightPlugin, weather::WeatherPlugin, water::WaterPlugin, paint::PaintPlugin))
+        .add_plugins(progress::ProgressPlugin);
     #[cfg(target_arch = "wasm32")]
     app.add_systems(Update, tell_page_ready);
+    app.add_systems(Update, toggle_fullscreen);
     #[cfg(feature = "audio")]
     app.add_plugins(audio::AudioPlugin);
     #[cfg(feature = "background")]

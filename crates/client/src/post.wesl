@@ -12,6 +12,7 @@ struct PostSettings {
     sun: vec2<f32>,
     aspect: f32,
     pinned: f32,
+    day: f32,
     heat: array<vec4<f32>, 4>,
 }
 
@@ -106,7 +107,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         }
         rays /= f32(steps);
         let toward = 1.0 - smoothstep(0.0, 1.3, length(to_sun * vec2(settings.aspect, 1.0)));
-        let shafts = rays * vec3(1.15, 0.72, 0.42) * (0.55 + 1.1 * toward);
+        // By day the whole sky is bright, so the shafts are faint and white.
+        let shafts = rays * mix(vec3(1.15, 0.72, 0.42), vec3(0.9, 0.9, 0.85), settings.day) * (0.55 + 1.1 * toward) * (1.0 - 0.75 * settings.day);
         lin += shafts;
 
         // Anamorphic streaks: bright points smear sideways in a thin blue line, like a cinema lens.
@@ -149,13 +151,14 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // Grade in gamma space: teal shadows, warm highlights, a soft S-curve.
     var col = pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2));
     let tone = luma(col);
-    col += SHADOW_TINT * smoothstep(0.0, 0.1, tone) * (1.0 - smoothstep(0.1, 0.5, tone)) + HIGHLIGHT_TINT * smoothstep(0.4, 0.9, tone);
+    let dusk = 1.0 - 0.7 * settings.day;
+    col += (SHADOW_TINT * smoothstep(0.0, 0.1, tone) * (1.0 - smoothstep(0.1, 0.5, tone)) + HIGHLIGHT_TINT * smoothstep(0.4, 0.9, tone)) * dusk;
     col = mix(col, col * col * (3.0 - 2.0 * col), 0.2);
     col = mix(vec3(luma(col)), col, 1.12 - settings.dead * 0.92 - settings.low_health * 0.5);
     col *= 1.0 - settings.dead * 0.18;
 
     let vignette = smoothstep(0.42, 1.05, edge);
-    col *= 1.0 - vignette * (0.38 + settings.dead * 0.25);
+    col *= 1.0 - vignette * (0.38 - settings.day * 0.14 + settings.dead * 0.25);
     // The red is strongest on the side the shot came from.
     let toward = c * vec2(size.x / size.y, -1.0);
     let side = pow(max(dot(normalize(toward + vec2(1e-4)), settings.hit_dir), 0.0), 2.0);

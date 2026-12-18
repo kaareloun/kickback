@@ -4,6 +4,8 @@ struct Backdrop {
     color: vec4<f32>,
     // kind (0 sky, 1 layer, 2 fire, 3 battle), parallax, haze, seed or ground y
     params: vec4<f32>,
+    // x: how much it is day, 0..1
+    day: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: Backdrop;
@@ -15,6 +17,8 @@ struct Backdrop {
 const CAM_REF_Y: f32 = 200.0;
 const SKY_PARALLAX: f32 = 0.03;
 const SUN_Y: f32 = 455.0;
+// How much higher the sun stands at noon. Must match post.rs.
+const DAY_SUN_RISE: f32 = 260.0;
 
 fn hash(p: vec2<f32>) -> f32 {
     var q = fract(p * vec2(0.1031, 0.1030));
@@ -74,7 +78,7 @@ fn local_y(rel_y: f32, cam_y: f32, p: f32) -> f32 {
 
 fn sun_rel(cam_y: f32) -> vec2<f32> {
     let half_width = 1.0 / view.clip_from_view[0][0];
-    return vec2(0.3 * half_width, SUN_Y - CAM_REF_Y - SKY_PARALLAX * (cam_y - CAM_REF_Y));
+    return vec2(0.3 * half_width, SUN_Y + DAY_SUN_RISE * material.day.x - CAM_REF_Y - SKY_PARALLAX * (cam_y - CAM_REF_Y));
 }
 
 // Sky gradient plus the sun's glow, without clouds. Layers mix toward this for haze.
@@ -92,7 +96,13 @@ fn sky_haze(rel: vec2<f32>, cam_y: f32) -> vec3<f32> {
     c += vec3(1.0, 0.5, 0.18) * 0.42 * exp(-r / 70.0);
     c += vec3(0.9, 0.36, 0.1) * 0.22 * exp(-r / 260.0);
     c += vec3(0.6, 0.2, 0.06) * 0.12 * exp(-abs(d.y) / 90.0) * exp(-abs(d.x) / 1400.0);
-    return c;
+    // Noon: pale blue haze on the horizon, deep blue overhead, a small white glow round the sun.
+    var noon = mix(vec3(0.7, 0.84, 1.0), vec3(0.32, 0.58, 1.0), smoothstep(0.0, 0.45, t));
+    noon = mix(noon, vec3(0.14, 0.34, 0.85), smoothstep(0.4, 1.0, t));
+    noon = mix(noon, vec3(0.08, 0.22, 0.65), smoothstep(750.0, 1500.0, y));
+    noon = mix(noon, vec3(0.44, 0.52, 0.58), smoothstep(200.0, 40.0, y));
+    noon += vec3(1.0, 0.96, 0.86) * (0.6 * exp(-r / 60.0) + 0.2 * exp(-r / 320.0));
+    return mix(c, noon, material.day.x);
 }
 
 fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
@@ -103,7 +113,7 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
 
     let sun = rel - sun_rel(cam.y);
     let disc = smoothstep(28.0, 22.0, length(sun));
-    c = mix(c, vec3(1.0, 0.62, 0.3) * 0.85, disc * 0.85);
+    c = mix(c, mix(vec3(1.0, 0.62, 0.3) * 0.85, vec3(1.0, 0.97, 0.9) * 3.0, material.day.x), disc * 0.85);
 
     // Smoke streaks low across the sun.
     // Noise is the costly part; skip it where the result cannot show.
@@ -140,7 +150,7 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
             let body = (1.0 - smoothstep(w * 0.5, w, abs(x - cx))) * (1.0 - smoothstep(rise * 0.6, rise, up)) * exp(-age / 8.0);
             if body > 0.0 {
                 let puff = 0.55 + 0.45 * fbm(vec2(x / 38.0, (y - t * 14.0) / 38.0), 2);
-                c = mix(c, vec3(0.08, 0.065, 0.06), body * puff * 0.5);
+                c = mix(c, mix(vec3(0.08, 0.065, 0.06), vec3(0.24, 0.23, 0.22), material.day.x), body * puff * 0.5);
             }
         }
     }
@@ -155,7 +165,9 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
         let dens = smoothstep(0.46, 0.78, n) * band;
         if dens > 0.0 {
             let underside = smoothstep(0.55, 0.4, noise(cp + vec2(0.0, 0.08)) * 0.75);
-            let cloud = mix(vec3(0.03, 0.03, 0.038), vec3(0.62, 0.23, 0.08), lit * (0.45 + 0.55 * underside));
+            let dusk_cloud = mix(vec3(0.03, 0.03, 0.038), vec3(0.62, 0.23, 0.08), lit * (0.45 + 0.55 * underside));
+            let noon_cloud = mix(vec3(0.4, 0.43, 0.48), vec3(0.92, 0.92, 0.94), 0.3 + 0.7 * underside);
+            let cloud = mix(dusk_cloud, noon_cloud, material.day.x);
             c = mix(c, cloud, dens * 0.8);
         }
     }
@@ -180,12 +192,13 @@ fn layer(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
     let b = biomes(cam.x + rel.x);
     // Snowy ranges are paler, the steppe browner, the marsh greener.
     let tint = vec3(1.0) + b.y * (vec3(1.35, 1.5, 1.8) - 1.0) + b.z * (vec3(1.5, 1.15, 0.8) - 1.0) + b.w * (vec3(0.95, 1.25, 1.0) - 1.0);
-    var base = material.color.rgb * grain * tint;
+    // By day the ranges show their olive and brown instead of a dusk silhouette.
+    var base = material.color.rgb * grain * tint * (1.0 + material.day.x * vec3(5.5, 7.5, 5.5));
     let sky = biome_light(sky_haze(rel, cam.y), b);
     // Snow on the peaks of the far ranges, lit by the dusk.
     let snowline = 400.0 + 45.0 * fbm(vec2(x / 260.0, 3.0), 2);
     if b.y > 0.0 && y > snowline {
-        let snow = mix(vec3(0.24, 0.2, 0.24), sky * 1.6, 0.35) * (0.8 + 0.25 * noise(vec2(x / 14.0, y / 40.0)));
+        let snow = mix(mix(vec3(0.24, 0.2, 0.24), sky * 1.6, 0.35), vec3(0.75, 0.8, 0.86), material.day.x * 0.7) * (0.8 + 0.25 * noise(vec2(x / 14.0, y / 40.0)));
         base = mix(base, snow, b.y * smoothstep(snowline, snowline + 6.0, y));
     }
     var mist = 0.0;

@@ -28,7 +28,7 @@ const RECOIL_SCALE: f32 = 256.0;
 const TIME_SCALE: f32 = 60.0;
 
 /// Goes up whenever the wire format changes. The server turns away clients with another one.
-pub const PROTOCOL: u16 = 15;
+pub const PROTOCOL: u16 = 16;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
@@ -133,6 +133,8 @@ pub struct SoldierState {
     pub kit: Option<crate::Kit>,
     pub secondary_reload_left: f32,
     pub grenades: [u8; 3],
+    /// The FOB gun this soldier mans. The weapon fields then describe that gun.
+    pub mount: Option<u8>,
     pub holding: Option<GrenadeKind>,
     pub flashed: f32,
     pub recoil: f32,
@@ -175,6 +177,9 @@ pub struct DecodeError;
 type Res<T> = Result<T, DecodeError>;
 
 pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32, hits_from: usize) -> Snapshot {
+    fn gun(s: &crate::Soldier) -> &crate::WeaponState {
+        s.mount.as_ref().map_or(&s.weapon, |m| &m.gun)
+    }
     Snapshot {
         tick: world.tick as u32,
         last_input_tick_for_you,
@@ -210,18 +215,19 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 vault_left: s.vault_left,
                 is_bot: s.is_bot,
                 health: s.health,
-                weapon: s.weapon.kind,
-                ammo: s.weapon.ammo,
-                reload_left: s.weapon.reload_left,
-                heat: s.weapon.heat,
-                overheated: s.weapon.overheated,
-                using_secondary: s.using_secondary,
+                weapon: gun(s).kind,
+                ammo: gun(s).ammo,
+                reload_left: gun(s).reload_left,
+                heat: gun(s).heat,
+                overheated: gun(s).overheated,
+                using_secondary: s.using_secondary && s.mount.is_none(),
+                mount: s.mount.as_ref().map(|m| m.at),
                 secondary: s.secondary.kind,
                 revive: s.revive,
                 respawn_in: s.respawn_in,
                 kit: (!s.alive).then_some(s.kit),
                 secondary_ammo: s.secondary.ammo,
-                spare: s.weapon.spare,
+                spare: gun(s).spare,
                 secondary_spare: s.secondary.spare,
                 secondary_reload_left: s.secondary.reload_left,
                 grenades: s.grenades,
@@ -247,6 +253,7 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
     world.tick = snap.tick as u64;
     if world.map.seed != snap.map_seed {
         world.map = crate::Map::generate(snap.map_seed);
+        world.emplacements = crate::emplacements::build(&world.map);
         world.water = crate::water::initial_depth(&world.map);
     }
     if snap.water.len() == world.water.len() {
@@ -297,11 +304,11 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.on_stairs = st.on_stairs;
         s.vault_left = st.vault_left;
         s.health = st.health;
-        s.weapon.kind = st.weapon;
-        s.weapon.ammo = st.ammo;
-        s.weapon.reload_left = st.reload_left;
-        s.weapon.heat = st.heat;
-        s.weapon.overheated = st.overheated;
+        let gun = crate::WeaponState { kind: st.weapon, ammo: st.ammo, spare: st.spare, reload_left: st.reload_left, heat: st.heat, overheated: st.overheated, ..crate::WeaponState::new(st.weapon) };
+        match st.mount {
+            Some(at) => s.mount = Some(crate::emplacements::Mount { at, gun }),
+            None => (s.mount, s.weapon) = (None, gun),
+        }
         s.using_secondary = st.using_secondary;
         s.secondary.kind = st.secondary;
         s.revive = st.revive;
@@ -310,7 +317,6 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
             s.kit = kit;
         }
         s.secondary.ammo = st.secondary_ammo;
-        s.weapon.spare = st.spare;
         s.secondary.spare = st.secondary_spare;
         s.secondary.reload_left = st.secondary_reload_left;
         s.grenades = st.grenades;
@@ -646,6 +652,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.u8(frag | flash << 2 | smoke << 4 | s.holding.map_or(0, |k| k as u8 + 1) << 6);
         w.u8((s.flashed * FLASH_SCALE).round().min(255.0) as u8);
         w.u8((ticks(s.coyote_left).min(15) | ticks(s.jump_buffer).min(15) << 4) as u8);
+        w.u8(s.mount.map_or(0, |at| at + 1));
         w.pos(s.pos);
         w.vel(s.vel);
         w.angle(s.aim_angle);
@@ -692,7 +699,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.pos(g.pos);
         w.vel(g.vel);
         w.var(ticks(g.fuse));
-        w.u8(g.weapon.map_or(0, |k| k as u8 + 1) | (g.kind as u8) << 4);
+        w.u8(g.weapon.map_or(0, |k| k as u8 + 1) | (g.kind as u8) << 5);
     }
     let n = w.len(snap.smokes.len(), MAX_SMOKES);
     for smoke in &snap.smokes[..n] {
@@ -773,8 +780,14 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         let kit = r.u8()?;
         let flashed = r.u8()? as f32 / FLASH_SCALE;
         let jump = r.u8()?;
+        let mount = match r.u8()? {
+            0 => None,
+            at if (at as usize) <= crate::emplacements::COUNT => Some(at - 1),
+            _ => return Err(DecodeError),
+        };
         soldiers.push(SoldierState {
             id,
+            mount,
             coyote_left: (jump & 15) as f32 / TIME_SCALE,
             jump_buffer: (jump >> 4) as f32 / TIME_SCALE,
             team: team(flags & BLUE != 0),
@@ -825,11 +838,11 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
     for _ in 0..n {
         let (id, pos, vel, fuse) = (r.var()?, r.pos()?, r.vel()?, r.secs()?);
         let bits = r.u8()?;
-        let weapon = match bits & 15 {
+        let weapon = match bits & 31 {
             0 => None,
             k => Some(*WeaponKind::EVERY.get(k as usize - 1).ok_or(DecodeError)?),
         };
-        let kind = *GrenadeKind::ALL.get(bits as usize >> 4).ok_or(DecodeError)?;
+        let kind = *GrenadeKind::ALL.get(bits as usize >> 5).ok_or(DecodeError)?;
         grenades.push(GrenadeState { id, pos, vel, fuse, weapon, kind });
     }
     let n = r.len(MAX_SMOKES)?;
@@ -848,7 +861,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
     let n = r.len(MAX_STRIKES)?;
     let mut strikes = Vec::with_capacity(n);
     for _ in 0..n {
-        strikes.push(Strike { pos: r.pos()?, left: r.secs()? });
+        strikes.push(Strike { pos: r.pos()?, left: r.secs()?, caller: None });
     }
     let n = r.len(1)?;
     let mut spectators = Vec::with_capacity(n);
@@ -1292,7 +1305,7 @@ mod tests {
     fn server_messages_round_trip() {
         let mut w = busy_world();
         let eye = w.add_spectator("eye");
-        w.strikes.push(Strike { pos: Vec2::new(900.0, 40.0), left: 2.5 });
+        w.strikes.push(Strike { pos: Vec2::new(900.0, 40.0), left: 2.5, caller: None });
         let snap = make_snapshot(&w, 5, 1000, 0);
         assert!(snap.spectators.is_empty(), "a soldier gets no spectator");
         let ServerMsg::Snapshot(watcher) = server_round_trip(&ServerMsg::Snapshot(make_snapshot(&w, eye, 0, 0))) else { panic!() };

@@ -8,7 +8,7 @@ use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use bevy::transform::TransformSystems;
 
-use crate::{Sim, camera::MainCamera, weather::Biomes, z};
+use crate::{Sim, camera::MainCamera, weather::{Biomes, Daylight}, z};
 
 /// Camera height at which the layers sit where they were generated. Must match background.wesl.
 const CAM_REF_Y: f32 = 200.0;
@@ -39,6 +39,9 @@ struct Backdrop {
     /// Kind (sky, layer, fire, battle), parallax, haze, fire seed or layer ground height.
     #[uniform(0)]
     params: Vec4,
+    /// x: how much it is day, 0..1. See `Daylight`.
+    #[uniform(0)]
+    day: Vec4,
     /// See `Biomes`.
     #[uniform(1)]
     biome: [Vec4; 6],
@@ -54,12 +57,13 @@ impl Material2d for Backdrop {
     }
 }
 
-fn apply_biomes(biomes: Res<Biomes>, mut materials: ResMut<Assets<Backdrop>>) {
-    if !biomes.is_changed() {
+fn apply_biomes(biomes: Res<Biomes>, daylight: Res<Daylight>, mut materials: ResMut<Assets<Backdrop>>) {
+    if !biomes.is_changed() && !daylight.is_changed() {
         return;
     }
     for (_, m) in materials.iter_mut() {
         m.biome = biomes.0;
+        m.day = Vec4::new(daylight.day, daylight.night, 0.0, 0.0);
     }
 }
 
@@ -88,14 +92,14 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
     commands.spawn((
         Parallax(0.0),
         Mesh2d(meshes.add(Rectangle::new(40000.0, 40000.0))),
-        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(SKY, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6] })),
+        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(SKY, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6], day: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::SKY),
     ));
     // The far battle, just in front of the ridge at parallax 0.12 so the fights sit on it.
     commands.spawn((
         Parallax(0.0),
         Mesh2d(meshes.add(Rectangle::new(40000.0, 40000.0))),
-        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(BATTLE, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6] })),
+        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(BATTLE, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6], day: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::PARALLAX + 2.0 * 2.0 + 1.0),
     ));
 
@@ -142,6 +146,7 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
                     color: LinearRgba::rgb(color[0], color[1], color[2]),
                     params: Vec4::new(LAYER, parallax, haze, ground),
                     biome: [Vec4::ZERO; 6],
+                    day: Vec4::ZERO,
                 })),
                 Transform::from_xyz(0.0, 0.0, z),
             ))
@@ -153,6 +158,7 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
                             color: LinearRgba::BLACK,
                             params: Vec4::new(FIRE, 0.0, 0.0, rng.f32() * 100.0),
                             biome: [Vec4::ZERO; 6],
+                            day: Vec4::ZERO,
                         })),
                         // Behind its own layer, so roofs and hills hide the base of the flames.
                         Transform::from_xyz(pos.x, pos.y + size.y * 0.45, -1.0),

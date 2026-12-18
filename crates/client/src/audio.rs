@@ -54,6 +54,8 @@ enum Sfx {
     Strike,
     /// An artillery shell falling, from a high whistle down to a low one.
     Whistle,
+    /// An artillery gun firing far behind the lines: a dull thud and a long rolling echo.
+    FarGun,
     /// A stretch of rain. Played back to back while it rains.
     Rain,
     /// A crack of lightning and the rumble after it.
@@ -62,6 +64,9 @@ enum Sfx {
     Smoke,
     /// An overheated barrel venting steam.
     Vent,
+    /// Minigun barrels winding up to speed, and winding down after the trigger is let go.
+    SpinUp,
+    SpinDown,
     /// A building coming down.
     Collapse,
     /// Fighting somewhere else in the city: gunfire and blasts, dulled by distance.
@@ -75,8 +80,7 @@ enum Sfx {
     /// A window pane shattering.
     Glass,
     /// Leaves shot through or pushed aside.
-    Rustle,
-}
+    Rustle,}
 
 /// All variations of each sound.
 #[derive(Resource)]
@@ -94,6 +98,7 @@ struct Track {
     stride: f32,
     held: Option<WeaponKind>,
     overheated: bool,
+    spinning: bool,
 }
 
 /// Gunshots recorded on a range. From The Free Firearm Sound Library (CC0) on OpenGameArt.
@@ -141,7 +146,7 @@ fn play_sounds(
     mut next_whiz: Local<f32>,
     mut heartbeat: Local<i64>,
     // When the next far-off fight and the next siren are due.
-    mut next_distant: Local<(f32, f32)>,
+    (mut next_distant, mut fired_shells): (Local<(f32, f32)>, Local<Vec<Vec2>>),
     mut seen_rubble: Local<Option<usize>>,
     bank: Res<Bank>,
     voices: Query<(Entity, &Voice)>,
@@ -193,6 +198,18 @@ fn play_sounds(
         playing.push((entity, volume));
     };
 
+    // Each shell's gun fires far off a few seconds before it lands, then its whistle grows.
+    fired_shells.retain(|p| world.strikes.iter().any(|s| s.pos == *p));
+    for s in world.strikes.iter().filter(|s| s.left <= artillery::FLIGHT_SECONDS) {
+        if fired_shells.contains(&s.pos) {
+            continue;
+        }
+        fired_shells.push(s.pos);
+        let (from, _) = artillery::shell_flight(world.map.width, s.pos, artillery::FLIGHT_SECONDS);
+        let side = (from.x - ear.x).signum();
+        play(Sfx::FarGun, ear + Vec2::new(side * HEARING_RANGE * 0.5, 0.0), 1.6 + fastrand::f32() * 0.6);
+        play(Sfx::Whistle, ear + (s.pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 0.45);
+    }
     if time.elapsed_secs() > next_distant.0 {
         if next_distant.0 > 0.0 {
             let side = if fastrand::bool() { 1.0 } else { -1.0 };
@@ -287,7 +304,6 @@ fn play_sounds(
                     play(Sfx::Ring, ear, 0.2 + 0.4 * near);
                 }
             }
-            Event::StrikeCalled { pos } => play(Sfx::Whistle, ear + (pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 1.0),
             Event::StrikeLanded { pos } => {
                 play(Sfx::Strike, ear + (pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 1.8);
                 if in_body && pos.distance(ear) < RING_REACH * 2.0 {
@@ -357,6 +373,14 @@ fn play_sounds(
             play(Sfx::Vent, s.muzzle(), if s.id == me.0 { 0.7 } else { 0.5 });
         }
         track.overheated = s.held().overheated;
+        // Inputs of other players are not sent, so online only your own minigun is heard spinning.
+        let gun = s.held();
+        let spinning = s.alive && s.input.fire && gun.kind == WeaponKind::Minigun && gun.ammo > 0 && gun.reload_left <= 0.0 && !gun.overheated;
+        if spinning != track.spinning {
+            let volume = if s.id == me.0 { 0.6 } else { 0.45 };
+            play(if spinning { Sfx::SpinUp } else { Sfx::SpinDown }, s.muzzle(), volume);
+        }
+        track.spinning = spinning;
         if s.alive && s.grounded {
             track.stride += s.vel.x.abs() * time.delta_secs() * if s.on_stairs { 2.0 } else { 1.0 };
             let (every, volume) = if s.prone { (55.0, 0.12) } else if s.crouching { (30.0, 0.14) } else { (38.0, 0.24) };
@@ -757,6 +781,7 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
             *x += 0.8 * (1.0 - 2.0 * j as f32 / idx(0.0008) as f32);
         }
         out.push((Sfx::Shot(WeaponKind::Rocket), finish(buf, 0.95)));
+        out.push((Sfx::Shot(WeaponKind::Mortar), finish(gun(rng, &shotgun), 0.95)));
     }
 
     for kind in WeaponKind::EVERY {
@@ -1008,8 +1033,30 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         echo(&mut b, &[(0.28, 0.4), (0.65, 0.3), (1.2, 0.25), (2.1, 0.18), (3.4, 0.1)]);
         out.push((Sfx::Strike, finish(b, 0.97)));
     }
+    let far_gun = Gun {
+        len: 3.2,
+        crack: 0.0,
+        crack_decay: 0.002,
+        body_freq: 260.0,
+        body_decay: 0.08,
+        boom_freq: 90.0,
+        boom: 7.0,
+        boom_decay: 0.5,
+        thump_hi: 62.0,
+        thump_lo: 24.0,
+        thump: 1.8,
+        thump_decay: 0.45,
+        tail_freq: 170.0,
+        tail: 2.6,
+        tail_decay: 1.3,
+        drive: 1.6,
+        echoes: &[(0.45, 0.45), (1.0, 0.3), (1.7, 0.18), (2.4, 0.1)],
+    };
+    for _ in 0..3 {
+        out.push((Sfx::FarGun, finish(gun(rng, &far_gun), 0.9)));
+    }
     {
-        let fall = artillery::FALL_SECONDS;
+        let fall = artillery::FLIGHT_SECONDS;
         let mut b = vec![0.0; idx(fall)];
         let mut phase = 0.0f32;
         for (j, x) in b.iter_mut().enumerate() {
@@ -1070,6 +1117,29 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
             *x += hiss.run(rng.f32() * 2.0 - 1.0) * (t / 0.04).min(1.0) * (-t / 0.5).exp() * 0.6;
         }
         out.push((Sfx::Vent, finish(b, 0.7)));
+    }
+    // An electric motor whine with the clatter of six barrels going round, rising to speed or falling from it.
+    for (key, len, up) in [(Sfx::SpinUp, kickback_sim::weapons::SPIN_UP, true), (Sfx::SpinDown, 1.1, false)] {
+        let mut b = vec![0.0; idx(len + 0.1)];
+        let (mut phase, mut turn, mut click) = (0.0f32, 0.0f32, 0.0f32);
+        let mut motor = Biquad::new(Pass::Band, 900.0, 1.2);
+        for (j, x) in b.iter_mut().enumerate() {
+            let t = (j as f32 / SR / len).min(1.0);
+            let speed = if up { t.powf(0.7) } else { (1.0 - t).powf(1.6) };
+            let f = 60.0 + 360.0 * speed;
+            phase = (phase + f / SR * TAU) % TAU;
+            let whine = phase.sin() * 0.5 + (2.0 * phase).sin() * 0.25 + (3.0 * phase).sin() * 0.12;
+            turn += f * 0.09 / SR;
+            if turn >= 1.0 {
+                turn -= 1.0;
+                click = 1.0;
+            }
+            click *= (-1.0 / (SR * 0.004)).exp();
+            let hiss = motor.run(rng.f32() * 2.0 - 1.0);
+            let level = if up { 0.3 + 0.7 * speed } else { speed };
+            *x = (whine * 0.6 + hiss * 0.5 + (rng.f32() * 2.0 - 1.0) * click * 0.5) * level * 0.6;
+        }
+        out.push((key, finish(b, 0.7)));
     }
     // A house coming down: the crack of the walls giving, a deep thump, a long low roar of masonry, stones
     // and bricks that keep hitting the pile, then dust and grit trickling down.
@@ -1219,7 +1289,7 @@ fn reload_beats(kind: WeaponKind) -> Vec<(f32, Beat)> {
         WeaponKind::SawnOff => vec![(0.08, BreakOpen), (0.18, ShellsOut), (0.34, Pouch), (0.5, Shell), (0.62, Shell), (0.82, BreakClose)],
         WeaponKind::Revolver => vec![(0.08, CylinderOut), (0.2, Eject), (0.4, Pouch), (0.62, SpeedLoad), (0.84, CylinderIn)],
         WeaponKind::GrenadeLauncher => vec![(0.08, BreakOpen), (0.18, ShellsOut), (0.36, Pouch), (0.58, TubeIn), (0.82, BreakClose)],
-        WeaponKind::Rocket => vec![(0.14, Pouch), (0.48, TubeIn), (0.78, TubeLock)],
+        WeaponKind::Rocket | WeaponKind::Mortar => vec![(0.14, Pouch), (0.48, TubeIn), (0.78, TubeLock)],
     }
 }
 
@@ -1230,7 +1300,7 @@ fn reload_pitch(kind: WeaponKind) -> f32 {
         WeaponKind::Smg | WeaponKind::Vector => 1.12,
         WeaponKind::Rifle | WeaponKind::Dmr | WeaponKind::Sniper | WeaponKind::Ak | WeaponKind::Aug => 1.0,
         WeaponKind::Shotgun | WeaponKind::SawnOff | WeaponKind::Lmg | WeaponKind::Minigun => 0.88,
-        WeaponKind::GrenadeLauncher | WeaponKind::Rocket => 0.72,
+        WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => 0.72,
     }
 }
 
@@ -1352,4 +1422,3 @@ fn reload_beat(b: &mut [f32], rng: &mut Rng, t: f32, beat: Beat, p: f32) {
         }
     }
 }
-

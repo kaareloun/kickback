@@ -101,8 +101,9 @@ pub struct SoldierRig {
     /// Speed last frame and a smoothed acceleration, for leaning into starts and stops.
     last_vx: f32,
     accel: f32,
-    /// Where the hand goes down in the last vault, in world space.
+    /// Where the hand goes down in the last vault, in world space, and which way that vault went.
     vault_hand: Vec2,
+    vault_dir: f32,
 }
 
 /// World-space joints of a soldier, updated every frame while alive and frozen at the last
@@ -138,8 +139,7 @@ pub struct SoldierArt {
     /// Grenades by `GrenadeKind as usize`, then the reload items: magazine, shell, big round.
     pub in_hand: [Handle<Mesh>; 6],
     /// Indexed by `WeaponKind as usize`.
-    /// Indexed by `WeaponKind as usize`.
-    pub guns: [Handle<Mesh>; 16],
+    pub guns: [Handle<Mesh>; 17],
     pub lit: Handle<SoldierMaterial>,
     /// Darker tint for the far limbs.
     pub shade: Handle<SoldierMaterial>,
@@ -301,6 +301,7 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
         hit_push: 0.0,
         last_vx: 0.0,
         vault_hand: Vec2::ZERO,
+        vault_dir: 0.0,
         accel: 0.0,
     });
 }
@@ -337,7 +338,7 @@ fn gun_spec(kind: WeaponKind) -> (Vec2, Vec2, f32, f32) {
         WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (vec2(8.2, -4.2), vec2(18.5, -1.8), 2.2, 0.08),
         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (vec2(7.0, -4.2), vec2(11.2, -5.6), 1.6, 0.06),
         WeaponKind::Shotgun | WeaponKind::SawnOff => (vec2(5.2, -1.8), vec2(16.5, -1.8), 4.5, 0.22),
-        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => (vec2(9.2, -4.2), vec2(19.5, -1.6), 5.0, 0.3),
+        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => (vec2(9.2, -4.2), vec2(19.5, -1.6), 5.0, 0.3),
     }
 }
 
@@ -472,6 +473,7 @@ fn animate(
         // Vault: the off hand goes down on the obstacle, the knees tuck and the body leans over it.
         if let Some(&(_, hand)) = vaults.iter().find(|v| v.0 == s.id) {
             rig.vault_hand = hand;
+            rig.vault_dir = (hand.x - s.pos.x).signum();
         }
         let vault_p = 1.0 - (s.vault_left - alpha * DT).max(0.0) / VAULT_SECONDS;
         let vault_w = if s.vault_left > 0.0 { smooth((vault_p / 0.12).min(1.0)) * (1.0 - smooth(((vault_p - 0.55) / 0.45).clamp(0.0, 1.0))) } else { 0.0 };
@@ -598,7 +600,11 @@ fn animate(
         let off_hand = shoulder + body(off_hand - shoulder, |p| p.hands[1]);
         // Grenade: the free hand draws back behind the head while fire is held with a grenade out, then whips forward over the shoulder.
         let off_hand = shoulder + (off_hand - shoulder).lerp(throw.hands[1], throw_w);
-        let off_hand = off_hand.lerp(vec2((rig.vault_hand.x - pos.x) * f, rig.vault_hand.y - pos.y), vault_w);
+        // The hand stays on the gun when the soldier faces away from the vault, or when the vault event was missed
+        // and the spot is an old one: either way the arm would reach far behind the back.
+        let plant = vec2((rig.vault_hand.x - pos.x) * f, rig.vault_hand.y - pos.y);
+        let planted = rig.vault_dir == f && plant.length() < 90.0;
+        let off_hand = off_hand.lerp(plant, if planted { vault_w } else { 0.0 });
         let shoulders = [shoulder + vec2(0.4, 0.0), shoulder + vec2(-0.4, 0.4)];
         // The grip hand stays on the gun, except in a crawl or a kneel, where the clip moves it.
         let targets = [shoulder + body(on_gun(grip) - shoulder, |p| p.hands[0]), off_hand];
@@ -693,7 +699,7 @@ fn reload_clip(kind: WeaponKind) -> &'static Clip {
         WeaponKind::SawnOff => &clips::RELOAD_BREAK,
         WeaponKind::GrenadeLauncher => &clips::RELOAD_GRENADE,
         WeaponKind::Revolver => &clips::RELOAD_CYLINDER,
-        WeaponKind::Rocket => &clips::RELOAD_TUBE,
+        WeaponKind::Rocket | WeaponKind::Mortar => &clips::RELOAD_TUBE,
     }
 }
 
@@ -841,6 +847,15 @@ fn vgrad(c: LinearRgba, y0: f32, y1: f32) -> impl Fn(Vec2) -> LinearRgba {
     move |p| tone(c, 0.72 + 0.45 * ((p.y - y0) / (y1 - y0)).clamp(0.0, 1.0))
 }
 
+/// A Santa hat on the head, its top flopping back behind the soldier. `top` is the height of the crown.
+fn santa_hat(head: &mut Shape, top: f32) {
+    let red = rgb(0.62, 0.05, 0.06);
+    let fur = rgb(0.9, 0.9, 0.86);
+    head.inked(&poly(&[(-5.6, top - 0.6), (6.0, top), (3.2, top + 4.6), (-1.0, top + 6.4), (-6.2, top + 5.0), (-8.6, top + 2.2), (-6.4, top + 2.8)]), vgrad(red, top - 1.0, top + 6.0));
+    head.inked(&rrect(-6.4, top - 2.2, 6.8, top + 0.4, 1.2), vgrad(fur, top - 2.2, top + 0.4));
+    head.inked(&arc(vec2(-8.8, top + 1.4), 1.9, 0.0, TAU, 10), flat(fur));
+}
+
 /// Round limb: dark back edge, light front edge (front turns to top when the limb points forward).
 fn side(c: LinearRgba, r: f32) -> impl Fn(Vec2) -> LinearRgba {
     move |p| tone(c, 0.7 + 0.5 * (p.x / r * 0.5 + 0.5).clamp(0.0, 1.0))
@@ -944,6 +959,7 @@ fn make_art(
             head.fill(&poly(&[(-4.6, 9.0), (3.6, 10.6), (3.8, 10.0), (-4.4, 8.3)]), flat(tone(k.headgear, 0.75)));
             // A red scarf around the neck under the shemagh.
             head.inked(&poly(&[(-2.6, 2.4), (3.6, 1.2), (5.2, -0.6), (-0.6, -1.4), (-4.8, 0.2)]), side(k.armband, 3.0));
+            santa_hat(&mut head, 11.6);
         } else {
             head.inked(&face, hg(skin));
             head.fill(&poly(&[(5.3, 5.4), (6.6, 4.2), (5.5, 3.6)]), flat(tone(skin, 0.85)));
@@ -958,6 +974,7 @@ fn make_art(
             head.fill(&poly(&[(-5.5, 8.0), (6.0, 8.6), (5.9, 9.8), (-5.3, 9.3)]), flat(k.armband));
             // Night-vision mount on the helmet front.
             head.inked(&rrect(3.2, 11.0, 5.4, 12.6, 0.4), flat(rgb(0.08, 0.08, 0.09)));
+            santa_hat(&mut head, 13.2);
         }
 
         TeamArt {
@@ -1171,6 +1188,7 @@ fn make_art(
     let mut round = Shape::default();
     round.inked(&poly(&[(-1.3, -4.5), (1.3, -4.5), (1.3, 2.5), (0.0, 5.0), (-1.3, 2.5)]), side(rgb(0.3, 0.33, 0.22), 1.3));
     round.fill(&rrect(-1.3, -1.0, 1.3, -0.3, 0.1), flat(rgb(0.75, 0.65, 0.2)));
+    let round = add(round);
 
     let art = SoldierArt {
         teams,
@@ -1180,7 +1198,7 @@ fn make_art(
             add(nade(rgb(0.27, 0.3, 0.27), rgb(0.75, 0.75, 0.72), false)),
             add(magazine),
             add(shell),
-            add(round),
+            round.clone(),
         ],
         boot: add(boot),
         hand: add(hand),
@@ -1202,6 +1220,8 @@ fn make_art(
             add(ak),
             add(aug),
             add(vector),
+            // At the mortar the soldier holds the next round.
+            round,
         ],
         lit: soldier_materials.add(SoldierMaterial { tint: LinearRgba::WHITE, wet: Vec4::ZERO }),
         shade: soldier_materials.add(SoldierMaterial { tint: Color::srgba(0.6, 0.6, 0.65, 0.5).into(), wet: Vec4::ZERO }),

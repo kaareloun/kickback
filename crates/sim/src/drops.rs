@@ -18,7 +18,7 @@ pub fn drop(world: &mut World, pos: Vec2, vel: Vec2, weapon: WeaponState) {
     if world.drops.len() >= MAX_DROPS {
         world.drops.remove(0);
     }
-    world.drops.push(DroppedGun { pos, vel, weapon: WeaponState { reload_left: 0.0, cooldown: 0.0, ..weapon } });
+    world.drops.push(DroppedGun { pos, vel, weapon: WeaponState { reload_left: 0.0, cooldown: 0.0, spin: 0.0, ..weapon } });
 }
 
 pub fn step(world: &mut World) {
@@ -42,7 +42,7 @@ pub fn step(world: &mut World) {
     for i in 0..world.soldiers.len() {
         let s = &world.soldiers[i];
         // At a fallen teammate E revives, so their gun stays for them.
-        if !s.alive || crate::rules::patient_of(world, s).is_some() {
+        if !s.alive || s.mount.is_some() || crate::rules::patient_of(world, s).is_some() {
             continue;
         }
         let at = s.pos + Vec2::Y * 10.0;

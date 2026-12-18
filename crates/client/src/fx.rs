@@ -411,7 +411,7 @@ fn spawn_from_events(
                         WeaponKind::Minigun => 0.025,
                         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => 0.05,
                         WeaponKind::Shotgun | WeaponKind::SawnOff => 0.22,
-                        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => 0.3,
+                        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => 0.3,
                     };
                     // The view kicks back against the shot.
                     let kick = match weapon {
@@ -419,7 +419,7 @@ fn spawn_from_events(
                         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Vector => 3.0,
                         WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Revolver => 5.0,
                         WeaponKind::Shotgun | WeaponKind::SawnOff => 12.0,
-                        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => 16.0,
+                        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => 16.0,
                     };
                     shake.punch(-dir * kick);
                 }
@@ -515,6 +515,24 @@ fn spawn_from_events(
         let wading = kickback_sim::water::water_at(&sim.0.map, &sim.0.water, s.pos.x).is_some_and(|l| s.pos.y < l + 2.0);
         if !wading && fastrand::f32() < dt * 7.0 {
             kick(&mut fx, s.pos, Vec2::new(-s.vel.x.signum() * rand(20.0, 60.0), rand(8.0, 30.0)), 7.0, weather.0.rain);
+        }
+    }
+    // Breath in the cold air: a pale puff at the mouth now and then, more often while running.
+    for s in sim.0.soldiers.iter().filter(|s| s.alive) {
+        let rate = if s.vel.x.abs() > 180.0 { 1.1 } else { 0.45 };
+        if fastrand::f32() < dt * rate {
+            let max_puffs = fx.max_puffs;
+            let life = rand(1.1, 1.6);
+            push(&mut fx.puffs, max_puffs, Puff {
+                pos: s.head_center() + Vec2::new(s.facing * 6.0, -2.5),
+                vel: Vec2::new(s.facing * rand(16.0, 28.0) + s.vel.x * 0.4, rand(2.0, 8.0)),
+                size: rand(3.0, 4.5),
+                grow: rand(9.0, 13.0),
+                drift: Vec2::new(0.0, 5.0),
+                color: Vec4::new(0.82, 0.85, 0.9, rand(0.1, 0.16)),
+                life,
+                max_life: life,
+            });
         }
     }
 }
@@ -753,7 +771,7 @@ fn shot(fx: &mut Fx, muzzle: Vec2, dir: Vec2, weapon: WeaponKind) {
         WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (120.0, 0.07),
         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (100.0, 0.06),
         WeaponKind::Shotgun | WeaponKind::SawnOff => (150.0, 0.09),
-        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => (170.0, 0.12),
+        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => (170.0, 0.12),
     };
     fx.glows.push(Glow {
         kind: GlowKind::Light(radius),
@@ -787,7 +805,7 @@ fn shot(fx: &mut Fx, muzzle: Vec2, dir: Vec2, weapon: WeaponKind) {
     let up = if dir.x >= 0.0 { dir.perp() } else { -dir.perp() };
     let (size, color) = match weapon {
         WeaponKind::Shotgun | WeaponKind::SawnOff => (Vec2::new(7.0, 3.2), Vec4::new(0.25, 0.03, 0.02, 1.0)),
-        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => (Vec2::new(6.5, 2.0), Vec4::new(0.42, 0.26, 0.07, 1.0)),
+        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => (Vec2::new(6.5, 2.0), Vec4::new(0.42, 0.26, 0.07, 1.0)),
         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (Vec2::new(3.6, 1.7), Vec4::new(0.4, 0.25, 0.07, 1.0)),
         WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (Vec2::new(4.6, 1.7), Vec4::new(0.42, 0.26, 0.07, 1.0)),
     };
@@ -1578,6 +1596,58 @@ fn fobs(world: &kickback_sim::World, now: f32, glow: &mut Batch, solid: &mut Bat
         flag(solid, Vec2::new(fob.x + 2.5, fly), tint, control.abs(), holder == world.attackers, world.banners[holder.index()], wind, now + k as f32 * 1.9);
         supply_post(map, fob, control.abs(), team, now + k as f32, glow, solid);
     }
+    for (k, e) in world.emplacements.iter().enumerate() {
+        let crew = world.soldiers.iter().find(|s| s.alive && s.mount.as_ref().is_some_and(|m| m.at as usize == k));
+        emplacement(map, e, crew, solid);
+    }
+}
+
+/// A FOB gun behind a low ring of sandbags. The minigun's crew holds the gun itself, so a manned nest shows
+/// only the tripod. The mortar tube leans toward where its crew aims.
+fn emplacement(map: &kickback_sim::Map, e: &kickback_sim::emplacements::Emplacement, crew: Option<&kickback_sim::Soldier>, solid: &mut Batch) {
+    let g = e.pos(map);
+    let steel = Vec4::new(0.12, 0.125, 0.12, 1.0);
+    let dark = Vec4::new(0.06, 0.06, 0.055, 1.0);
+    for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+        for b in 0..5 {
+            let (row, col) = ((b / 3) as f32, (b % 3) as f32);
+            let shade = 0.82 + 0.18 * (((b + i * 3) * 7 % 5) as f32 / 4.0);
+            let bag = Vec4::new(0.27 * shade, 0.24 * shade, 0.17 * shade, 1.0);
+            let x = e.x + side * (30.0 + col * 13.0 - row * 6.0);
+            solid.solid(Vec2::new(x, map.ground_height(x) + 4.5 + row * 8.0), Vec2::new(13.5, 8.5), 0.0, bag);
+        }
+    }
+    let facing = crew.map_or(1.0, |s| s.facing);
+    if e.kind == WeaponKind::Minigun {
+        for lean in [-0.45f32, 0.45] {
+            let foot = g + Vec2::new(lean * 30.0, 0.0);
+            let top = g + Vec2::new(0.0, 26.0);
+            solid.solid((foot + top) * 0.5, Vec2::new(2.5, foot.distance(top)), (top - foot).to_angle() - std::f32::consts::FRAC_PI_2, steel);
+        }
+        if crew.is_none() {
+            let pivot = g + Vec2::new(0.0, 29.0);
+            let angle = 0.12f32;
+            let dir = Vec2::from_angle(angle);
+            solid.solid(pivot + dir * 4.0, Vec2::new(22.0, 9.0), angle, steel);
+            solid.solid(pivot + dir * 24.0, Vec2::new(26.0, 5.0), angle, dark);
+            solid.solid(pivot - dir * 10.0 - dir.perp() * 6.0, Vec2::new(9.0, 9.0), angle, Vec4::new(0.22, 0.25, 0.15, 1.0));
+        }
+    } else {
+        let base = g + Vec2::new(facing * 16.0, 3.0);
+        let up: f32 = if crew.is_some() { 1.15 } else { 1.3 };
+        let dir = Vec2::new(facing * up.cos(), up.sin());
+        solid.solid(base, Vec2::new(18.0, 4.0), 0.0, steel);
+        solid.solid(base + dir * 22.0, Vec2::new(44.0, 7.0), dir.to_angle(), Vec4::new(0.16, 0.18, 0.13, 1.0));
+        solid.solid(base + dir * 43.0, Vec2::new(3.0, 8.5), dir.to_angle(), dark);
+        let leg = base + dir * 26.0;
+        let foot = base + Vec2::new(facing * 14.0, -2.0);
+        solid.solid((leg + foot) * 0.5, Vec2::new(2.0, leg.distance(foot)), (leg - foot).to_angle() - std::f32::consts::FRAC_PI_2, steel);
+        let crate_at = g + Vec2::new(-facing * 20.0, 6.0);
+        solid.solid(crate_at, Vec2::new(16.0, 12.0), 0.0, Vec4::new(0.24, 0.27, 0.16, 1.0));
+        for dx in [-4.0, 0.0, 4.0] {
+            solid.solid(crate_at + Vec2::new(dx, 8.0), Vec2::new(2.6, 5.0), 0.0, Vec4::new(0.3, 0.33, 0.22, 1.0));
+        }
+    }
 }
 
 /// A field post at a FOB, so it reads as the place to heal and rearm: sandbags, a timber hut with a tin roof,
@@ -1786,15 +1856,23 @@ fn strikes(world: &kickback_sim::World, me: PlayerId, cursor: Vec2, now: f32, gl
         let ground = world.map.ground_height(x);
         glow.streak(Vec2::new(x, ground), Vec2::new(x, ground + 2400.0), 3.0, Vec4::new(4.0, 0.4, 0.15, 0.5 * pulse), Vec4::new(4.0, 0.4, 0.15, 0.0));
     }
-    for s in &world.strikes {
-        let pos = s.pos + Vec2::Y * s.left * SHELL_SPEED;
-        solid.solid(pos, Vec2::new(14.0, 46.0), 0.0, Vec4::new(0.08, 0.08, 0.07, 1.0));
-        glow.streak(pos + Vec2::Y * 20.0, pos + Vec2::Y * 420.0, 10.0, Vec4::new(3.0, 1.2, 0.4, 0.8), Vec4::new(0.6, 0.3, 0.2, 0.0));
+    for s in world.strikes.iter().filter(|s| s.left <= artillery::FLIGHT_SECONDS) {
+        let (pos, vel) = artillery::shell_flight(world.map.width, s.pos, s.left);
+        let dir = vel.normalize_or(Vec2::NEG_Y);
+        // A smoke trail along the arc behind it, hot near the shell.
+        let mut head = pos - dir * 14.0;
+        for j in 1..=16 {
+            let (tail, _) = artillery::shell_flight(world.map.width, s.pos, s.left + j as f32 * 0.05);
+            let fade = 1.0 - j as f32 / 16.0;
+            let hot = Vec4::new(3.0, 1.3, 0.45, 0.7 * fade);
+            glow.streak(head, tail, 3.0 + 5.0 * (1.0 - fade), hot, Vec4::new(0.5, 0.45, 0.4, 0.35 * fade));
+            head = tail;
+        }
+        solid.solid(pos, Vec2::new(34.0, 11.0), dir.to_angle(), Vec4::new(0.08, 0.08, 0.07, 1.0));
+        solid.solid(pos + dir * 15.0, Vec2::new(8.0, 7.0), dir.to_angle(), Vec4::new(0.36, 0.3, 0.16, 1.0));
+        glow.sprite(pos - dir * 18.0, 34.0, Vec4::new(3.0, 1.4, 0.5, 0.55));
     }
 }
-
-/// How fast an artillery shell falls on screen.
-const SHELL_SPEED: f32 = 600.0;
 
 /// A green cross over each fallen teammate, so you can find them to revive. It fills while they are revived.
 fn revive_markers(world: &kickback_sim::World, me: kickback_sim::PlayerId, now: f32, glow: &mut Batch) {
@@ -1812,7 +1890,7 @@ fn revive_markers(world: &kickback_sim::World, me: kickback_sim::PlayerId, now: 
 
 fn tracer(batch: &mut Batch, origin: Vec2, head: Vec2, vel: Vec2, kind: WeaponKind, fade: f32) {
     let (length, width, power): (f32, f32, f32) = match kind {
-        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => (320.0, 2.6, 14.0),
+        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => (320.0, 2.6, 14.0),
         WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (130.0, 1.8, 7.0),
         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (100.0, 1.6, 5.5),
         WeaponKind::Shotgun | WeaponKind::SawnOff => (60.0, 1.4, 4.0),
@@ -1833,7 +1911,7 @@ fn flash(batch: &mut Batch, pos: Vec2, dir: Vec2, scale: f32, kind: WeaponKind, 
         WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => &[(0.0, 40.0, 13.0), (1.3, 11.0, 4.5), (-1.3, 11.0, 4.5)],
         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => &[(0.0, 28.0, 11.0), (0.7, 12.0, 5.0), (-0.7, 12.0, 5.0)],
         WeaponKind::Shotgun | WeaponKind::SawnOff => &[(0.0, 50.0, 22.0), (0.45, 26.0, 9.0), (-0.45, 26.0, 9.0)],
-        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => &[(0.0, 60.0, 16.0), (1.57, 22.0, 9.0), (-1.57, 22.0, 9.0)],
+        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => &[(0.0, 60.0, 16.0), (1.57, 22.0, 9.0), (-1.57, 22.0, 9.0)],
     };
     let a = fade.sqrt();
     let flame = Vec4::new(7.0, 2.8, 0.6, a);

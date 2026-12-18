@@ -5,6 +5,7 @@ pub mod biome;
 pub mod bots;
 pub mod combat;
 pub mod drops;
+pub mod emplacements;
 pub mod grenades;
 pub mod map;
 pub mod movement;
@@ -84,11 +85,13 @@ pub struct WeaponState {
     pub heat: f32,
     /// Set at heat 1, cleared once cooled to `weapons::COOLED`. No shots while set.
     pub overheated: bool,
+    /// Minigun barrel speed, 0 still, 1 fast enough to fire. Not sent to clients.
+    pub spin: f32,
 }
 
 impl WeaponState {
     pub fn new(kind: WeaponKind) -> Self {
-        WeaponState { kind, ammo: kind.stats().mag, spare: kind.full_spare(), reload_left: 0.0, cooldown: 0.0, heat: 0.0, overheated: false }
+        WeaponState { kind, ammo: kind.stats().mag, spare: kind.full_spare(), reload_left: 0.0, cooldown: 0.0, heat: 0.0, overheated: false, spin: 0.0 }
     }
 }
 
@@ -176,6 +179,8 @@ pub struct Soldier {
     pub secondary: WeaponState,
     /// True while the pistol is in hand.
     pub using_secondary: bool,
+    /// The FOB gun this soldier mans. It stands in for the guns carried until the soldier leaves it.
+    pub mount: Option<emplacements::Mount>,
     /// A grenade in hand in place of a gun. Fire winds it up, release throws it.
     pub holding: Option<GrenadeKind>,
     /// Grenades carried, indexed by `GrenadeKind as usize`.
@@ -207,6 +212,8 @@ pub struct Soldier {
     pub input: Input,
     /// Input of the last tick, to find new presses.
     pub prev_input: Input,
+    /// Set by the click that respawns. Fire is ignored until the button is let go, so that click does not shoot.
+    pub fire_locked: bool,
     /// How many ticks in the past this player sees enemies. Its bullets hit them there. 0 offline and for bots.
     pub view_delay_ticks: u16,
 }
@@ -242,7 +249,9 @@ impl Soldier {
     }
     /// The weapon in hand.
     pub fn held(&self) -> &WeaponState {
-        if self.using_secondary { &self.secondary } else { &self.weapon }
+        if let Some(m) = &self.mount {
+            &m.gun
+        } else if self.using_secondary { &self.secondary } else { &self.weapon }
     }
     pub fn has_primary(&self) -> bool {
         !self.weapon.kind.is_secondary()
@@ -357,6 +366,8 @@ pub struct World {
     pub spectators: Vec<artillery::Spectator>,
     pub strikes: Vec<artillery::Strike>,
     pub drops: Vec<drops::DroppedGun>,
+    /// The fixed guns of the FOBs, `emplacements::COUNT` of them.
+    pub emplacements: Vec<emplacements::Emplacement>,
     pub events: Vec<Event>,
     pub bounds: Bounds,
     /// Rounds won this match per team, indexed by `Team::index`.
@@ -383,6 +394,7 @@ pub struct World {
 impl World {
     pub fn new(seed: u64) -> World {
         let map = Map::generate(seed);
+        let guns = emplacements::build(&map);
         let bounds = Bounds { left: 0.0, right: map.width, target_left: 0.0, target_right: map.width };
         let rng = fastrand::Rng::with_seed(seed);
         World {
@@ -398,6 +410,7 @@ impl World {
             spectators: Vec::new(),
             strikes: Vec::new(),
             drops: Vec::new(),
+            emplacements: guns,
             events: Vec::new(),
             bounds,
             score: [0, 0],
@@ -458,6 +471,7 @@ impl World {
             weapon: pistol.clone(),
             secondary: pistol,
             using_secondary: true,
+            mount: None,
             holding: None,
             grenades: [0; 3],
             kit: Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol, grenades: [0; 3] },
@@ -476,6 +490,7 @@ impl World {
             pinned: 0.0,
             input: Input::default(),
             prev_input: Input::default(),
+            fire_locked: false,
             view_delay_ticks: 0,
         });
         id
@@ -502,12 +517,17 @@ impl World {
                 s.input = frozen(s.input);
             }
         }
+        for s in &mut self.soldiers {
+            s.fire_locked &= s.input.fire;
+            s.input.fire &= !s.fire_locked;
+        }
         movement::step(self);
         combat::step(self);
         grenades::step(self);
         artillery::step(self);
         water::update(self);
         drops::step(self);
+        emplacements::step(self);
         for s in &mut self.soldiers {
             s.prev_input = s.input;
         }

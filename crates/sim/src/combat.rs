@@ -98,11 +98,15 @@ fn fire(world: &mut World) {
         if !s.alive {
             continue;
         }
-        select(s, events);
+        if s.mount.is_none() {
+            select(s, events);
+        }
         let primary = s.weapon.kind.stats();
         let pistol = s.secondary.kind.stats();
-        // Both guns tick, so a primary reload goes on while the pistol is out.
-        for (w, stats) in [(&mut s.weapon, &primary), (&mut s.secondary, &pistol)] {
+        let manned = s.mount.as_ref().map(|m| m.gun.kind.stats());
+        // All guns tick, so a primary reload goes on while the pistol is out.
+        let mount = s.mount.as_mut().zip(manned.as_ref()).map(|(m, stats)| (&mut m.gun, stats));
+        for (w, stats) in [(&mut s.weapon, &primary), (&mut s.secondary, &pistol)].into_iter().chain(mount) {
             if w.cooldown > 0.0 {
                 w.cooldown -= DT;
             }
@@ -129,7 +133,11 @@ fn fire(world: &mut World) {
         };
         let muzzle = s.muzzle();
         let dir = s.aim_dir();
-        let (w, stats) = if s.using_secondary { (&mut s.secondary, &pistol) } else { (&mut s.weapon, &primary) };
+        let (w, stats) = match (s.mount.as_mut(), manned.as_ref()) {
+            (Some(m), Some(stats)) => (&mut m.gun, stats),
+            _ if s.using_secondary => (&mut s.secondary, &pistol),
+            _ => (&mut s.weapon, &primary),
+        };
         // Sums of DT leave tiny float remainders; without the margin a shot slips one tick late.
         let ready = w.cooldown <= 1e-4;
         let law = w.kind == WeaponKind::Rocket;
@@ -137,17 +145,29 @@ fn fire(world: &mut World) {
         s.law_aim = if law && held && s.crouching && s.holding.is_none() && ready && w.ammo > 0 && w.reload_left <= 0.0 { s.law_aim + DT } else { 0.0 };
         let pulled = if law { s.law_aim >= crate::weapons::LAW_AIM - 1e-4 } else if stats.automatic { held } else { pressed };
         let trigger = s.holding.is_none() && !busy.contains(&s.id) && pulled;
-        let fired = trigger && ready && w.ammo > 0 && w.reload_left <= 0.0 && !w.overheated;
+        let can_fire = w.ammo > 0 && w.reload_left <= 0.0 && !w.overheated;
+        if w.kind == WeaponKind::Minigun {
+            use crate::weapons::{SPIN_DOWN, SPIN_UP};
+            w.spin = if trigger && can_fire { (w.spin + DT / SPIN_UP).min(1.0) } else { (w.spin - DT / SPIN_DOWN).max(0.0) };
+        }
+        let spun = w.kind != WeaponKind::Minigun || w.spin >= 1.0 - 1e-4;
+        let fired = trigger && ready && can_fire && spun;
         if fired {
             w.ammo -= 1;
             w.cooldown += stats.fire_interval;
             w.heat += w.kind.heat_per_shot();
             w.overheated = w.heat >= 1.0;
             let spread = stats.spread * (1.0 + s.vel.length() / 300.0) * spread_mult;
-            if stats.blast.is_some() {
-                let angle = s.aim_angle + (rng.f32() * 2.0 - 1.0) * spread;
-                let vel = Vec2::from_angle(angle) * stats.bullet_speed;
-                grenades.push(Grenade { id: *next_id, owner: s.id, team: s.team, pos: muzzle, vel, fuse: SHELL_FUSE, weapon: Some(w.kind), kind: crate::GrenadeKind::Frag });
+            if let Some(blast) = &stats.blast {
+                let jitter = (rng.f32() * 2.0 - 1.0) * spread;
+                let (pos, vel) = if w.kind == WeaponKind::Mortar {
+                    let from = s.pos + Vec2::Y * 36.0;
+                    let gravity = crate::grenades::GRAVITY * blast.gravity;
+                    (from, Vec2::from_angle(jitter).rotate(crate::emplacements::mortar_launch(from, s.input.aim, stats.bullet_speed, gravity)))
+                } else {
+                    (muzzle, Vec2::from_angle(s.aim_angle + jitter) * stats.bullet_speed)
+                };
+                grenades.push(Grenade { id: *next_id, owner: s.id, team: s.team, pos, vel, fuse: SHELL_FUSE, weapon: Some(w.kind), kind: crate::GrenadeKind::Frag });
                 *next_id += 1;
             }
             for _ in 0..stats.pellets * stats.blast.is_none() as u8 {
@@ -170,13 +190,9 @@ fn fire(world: &mut World) {
         } else if ready {
             s.recoil = (s.recoil - RECOIL_RECOVERY * DT).max(0.0);
         }
-        let spent_law = fired && w.kind == WeaponKind::Rocket;
-        if !spent_law && w.reload_left <= 0.0 && w.spare > 0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
+        if w.reload_left <= 0.0 && w.spare > 0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
             w.reload_left = stats.reload;
             events.push(Event::ReloadStarted { id: s.id });
-        }
-        if spent_law {
-            s.secondary = crate::WeaponState { cooldown: SWITCH_SECONDS, ..crate::WeaponState::new(WeaponKind::Pistol) };
         }
     }
 }
@@ -400,6 +416,7 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
         k.score += crate::rules::KILL_SCORE;
         k.spree = (k.spree + 1).min(crate::rules::MAX_SPREE);
     }
+    crate::emplacements::leave(world, i);
     world.events.push(Event::Killed { victim, killer, weapon, zone, pos, vel });
     // The body lies where teammates can reach it to revive.
     world.soldiers[i].pos = crate::rules::resting_point(&world.map, pos);
@@ -490,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn the_law_fires_once_after_a_second_held_crouched_then_the_slot_holds_a_pistol() {
+    fn the_law_fires_after_a_second_held_crouched_then_reloads_slowly() {
         let mut w = duel();
         let s = &mut w.soldiers[0];
         s.secondary = crate::WeaponState::new(WeaponKind::Rocket);
@@ -511,8 +528,27 @@ mod tests {
             step(&mut w);
         }
         assert!(fired(&w));
-        assert!(!w.events.iter().any(|e| matches!(e, Event::ReloadStarted { .. })));
-        assert_eq!(w.soldiers[0].secondary.kind, WeaponKind::Pistol);
+        let law = &w.soldiers[0].secondary;
+        assert_eq!((law.kind, law.ammo, law.spare), (WeaponKind::Rocket, 0, 3));
+        assert!(law.reload_left > 5.0, "a slow reload");
+    }
+
+    #[test]
+    fn the_minigun_fires_only_after_it_spins_up() {
+        let mut w = duel();
+        let s = &mut w.soldiers[0];
+        s.weapon = crate::WeaponState::new(WeaponKind::Minigun);
+        s.using_secondary = false;
+        s.input.fire = true;
+        let fired = |w: &World| w.events.iter().any(|e| matches!(e, Event::Shot { weapon: WeaponKind::Minigun, .. }));
+        for _ in 0..(crate::weapons::SPIN_UP / DT) as usize - 2 {
+            step(&mut w);
+            assert!(!fired(&w), "not while spinning up");
+        }
+        for _ in 0..4 {
+            step(&mut w);
+        }
+        assert!(fired(&w));
     }
 
     #[test]

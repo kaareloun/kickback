@@ -359,6 +359,10 @@ fn new_round(world: &mut World) {
     }
     let seed = world.rng.u64(..);
     world.map = Map::generate(seed);
+    world.emplacements = crate::emplacements::build(&world.map);
+    for s in &mut world.soldiers {
+        s.mount = None;
+    }
     world.water = crate::water::initial_depth(&world.map);
     world.bounds = Bounds { left: 0.0, right: world.map.width, target_left: 0.0, target_right: world.map.width };
     world.bullets.clear();
@@ -392,6 +396,7 @@ fn respawn(world: &mut World) {
         s.respawn_in = (s.respawn_in - DT).max(0.0);
         let clicked = s.input.fire && !s.prev_input.fire;
         if s.new_joiner || (s.respawn_in <= 0.0 && (s.is_bot || clicked)) {
+            s.fire_locked = clicked;
             s.strip();
             spawn(world, i);
         }
@@ -476,9 +481,9 @@ mod tests {
         spawn(&mut world, i);
         assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Ak, "the dropped gun comes back");
         crate::combat::kill(&mut world, i, None, None, None, Vec2::ZERO);
-        assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Minigun), Ok(()));
+        assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Sniper), Ok(()));
         spawn(&mut world, i);
-        assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Minigun);
+        assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Sniper);
     }
 
     fn duel() -> (World, crate::PlayerId, crate::PlayerId) {
@@ -583,6 +588,18 @@ mod tests {
         assert!(s.alive && !s.has_primary());
         let (min, max) = world.map.bases[base_side(&world, s.team).index()];
         assert!(s.pos.x > min.x - 100.0 && s.pos.x < max.x + 100.0, "in the base, not at the held FOB");
+        let ammo = s.secondary.ammo;
+        let fire = crate::Input { fire: true, ..Default::default() };
+        for _ in 0..30 {
+            world.set_input(a, fire);
+            world.step();
+        }
+        assert_eq!(world.soldier(a).unwrap().secondary.ammo, ammo, "the respawn click does not shoot");
+        world.set_input(a, crate::Input::default());
+        world.step();
+        world.set_input(a, fire);
+        world.step();
+        assert!(world.soldier(a).unwrap().secondary.ammo < ammo, "the next click does");
     }
 
     #[test]

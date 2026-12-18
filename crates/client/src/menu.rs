@@ -282,7 +282,7 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                             ("X", "PRONE"),
                             ("1 TO 5", "GUNS AND GRENADES"),
                             ("Q", "LAST GUN"),
-                            ("E", "REVIVE AND TAKE GUN"),
+                            ("E", "REVIVE, TAKE OR MAN GUN"),
                             ("1 TO 5 DOWN", "PICK RESPAWN FOB"),
                             ("R", "RELOAD"),
                             ("RUN + S", "ROLL"),
@@ -290,6 +290,8 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                             ("T", "ARTILLERY"),
                             ("TAB", "SCORES"),
                             ("M", "MUSIC"),
+                            ("N", "NEXT SONG"),
+                            ("F", "FULLSCREEN"),
                         ];
                         for (key, action) in controls {
                             p.spawn(Node { column_gap: px(8), align_items: AlignItems::Center, ..default() }).with_children(|p| {

@@ -16,6 +16,7 @@ pub enum WeaponKind {
     Ak,
     Aug,
     Vector,
+    Mortar,
 }
 
 /// Explosive round: it flies as a `Grenade` and blows up on impact.
@@ -48,7 +49,7 @@ pub struct WeaponStats {
 
 impl WeaponKind {
     /// In enum order, so `kind as usize` indexes it.
-    pub const EVERY: [WeaponKind; 16] = [
+    pub const EVERY: [WeaponKind; 17] = [
         WeaponKind::Rifle,
         WeaponKind::Smg,
         WeaponKind::Shotgun,
@@ -65,8 +66,10 @@ impl WeaponKind {
         WeaponKind::Ak,
         WeaponKind::Aug,
         WeaponKind::Vector,
+        WeaponKind::Mortar,
     ];
-    pub const PRIMARIES: [WeaponKind; 11] = [
+    /// The minigun and the mortar stand at the FOBs. Nobody carries them.
+    pub const PRIMARIES: [WeaponKind; 10] = [
         WeaponKind::Smg,
         WeaponKind::Vector,
         WeaponKind::Shotgun,
@@ -76,21 +79,20 @@ impl WeaponKind {
         WeaponKind::Dmr,
         WeaponKind::Sniper,
         WeaponKind::Lmg,
-        WeaponKind::Minigun,
         WeaponKind::GrenadeLauncher,
     ];
-    /// The rocket is a one-shot LAW: after the shot the slot holds a pistol again.
     pub const SECONDARIES: [WeaponKind; 5] = [WeaponKind::Pistol, WeaponKind::Revolver, WeaponKind::MachinePistol, WeaponKind::SawnOff, WeaponKind::Rocket];
 
     pub fn is_secondary(self) -> bool {
         Self::SECONDARIES.contains(&self)
     }
 
-    /// Spare rounds on spawn and after a resupply: three magazines, two for the grenade launcher. The LAW has one shot.
+    /// Spare rounds on spawn and after a resupply: three magazines, two for the grenade launcher.
     pub fn full_spare(self) -> u16 {
         match self {
-            WeaponKind::Rocket => 0,
             WeaponKind::GrenadeLauncher => 12,
+            WeaponKind::Minigun => 1000,
+            WeaponKind::Mortar => 100,
             _ => self.stats().mag * 3,
         }
     }
@@ -209,6 +211,20 @@ impl WeaponKind {
                 barrel: 24.0,
                 blast: Some(Blast { radius: 115.0, damage: 95.0, gravity: 1.0 }),
             },
+            WeaponKind::Mortar => WeaponStats {
+                name: "Mortar",
+                damage: 0.0,
+                pellets: 1,
+                fire_interval: 0.4,
+                automatic: false,
+                mag: 1,
+                reload: 2.6,
+                bullet_speed: 1500.0,
+                spread: 0.015,
+                kick: 0.0,
+                barrel: 0.0,
+                blast: Some(Blast { radius: 190.0, damage: 150.0, gravity: 1.0 }),
+            },
             WeaponKind::Rocket => WeaponStats {
                 name: "LAW",
                 damage: 0.0,
@@ -216,7 +232,7 @@ impl WeaponKind {
                 fire_interval: 1.0,
                 automatic: false,
                 mag: 1,
-                reload: 3.5,
+                reload: 6.0,
                 bullet_speed: 1900.0,
                 spread: 0.004,
                 kick: 0.105,
@@ -337,5 +353,8 @@ impl WeaponKind {
 pub const COOL_RATE: f32 = 0.32;
 /// The LAW fires after the trigger is held this long, so a launch is never a quick snap shot.
 pub const LAW_AIM: f32 = 1.0;
+/// The minigun fires only once its barrels are spun up. They spin down slower, so short pauses keep it ready.
+pub const SPIN_UP: f32 = 1.2;
+pub const SPIN_DOWN: f32 = 2.0;
 /// An overheated gun fires again once it is down to this.
 pub const COOLED: f32 = 0.35;

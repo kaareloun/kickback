@@ -10,7 +10,12 @@ use bevy::{
 
 use kickback_sim::{Event, PlayerId};
 
-use crate::{LocalPlayer, PrevPositions, Sim, SimEvent, graphics::Graphics, lerp_pos};
+use crate::{
+    LocalPlayer, PrevPositions, Sim, SimEvent,
+    graphics::Graphics,
+    lerp_pos,
+    progress::{Award, AwardKind},
+};
 
 const LOOK_AHEAD: f32 = 0.38;
 /// The camera never shows the ground below this height.
@@ -31,6 +36,8 @@ const ROUND_PULL: f32 = 0.45;
 /// Game speed right after the round-deciding moment. It eases back to full over `SLOW_SECONDS`.
 const SLOW_SPEED: f32 = 0.25;
 const SLOW_SECONDS: f32 = 2.2;
+/// Real seconds a kill freezes the game. Each kill in a chain adds a little.
+const HITSTOP: f32 = 0.045;
 const SCREEN_LAYER: usize = 1;
 
 #[derive(Component)]
@@ -352,17 +359,40 @@ pub(crate) fn follow(
 }
 
 /// The moment a round is decided plays in slow motion, then the game eases back to full speed.
-fn slow_motion(real: Res<Time<Real>>, mut virt: ResMut<Time<Virtual>>, mut events: MessageReader<SimEvent>, mut since: Local<Option<f32>>) {
+/// A kill of the local player's also freezes the game for a few frames, longer in a chain, so it lands with weight.
+fn slow_motion(
+    real: Res<Time<Real>>,
+    mut virt: ResMut<Time<Virtual>>,
+    mut events: MessageReader<SimEvent>,
+    mut awards: MessageReader<Award>,
+    mut since: Local<Option<f32>>,
+    mut stop: Local<f32>,
+) {
     if events.read().any(|SimEvent(e)| matches!(e, Event::RoundOver { .. })) {
         *since = Some(0.0);
     }
-    let Some(t) = since.as_mut() else { return };
-    *t += real.delta_secs();
-    let k = (*t / SLOW_SECONDS).clamp(0.0, 1.0);
-    virt.set_relative_speed(SLOW_SPEED + (1.0 - SLOW_SPEED) * k * k);
-    if k >= 1.0 {
-        *since = None;
+    for a in awards.read() {
+        if let AwardKind::Kill { chain } = a.kind {
+            *stop = stop.max(HITSTOP + 0.015 * chain.min(4) as f32);
+        }
     }
+    if since.is_none() && *stop <= 0.0 && virt.relative_speed() == 1.0 {
+        return;
+    }
+    let mut speed = 1.0;
+    if let Some(t) = since.as_mut() {
+        *t += real.delta_secs();
+        let k = (*t / SLOW_SECONDS).clamp(0.0, 1.0);
+        speed = SLOW_SPEED + (1.0 - SLOW_SPEED) * k * k;
+        if k >= 1.0 {
+            *since = None;
+        }
+    }
+    if *stop > 0.0 {
+        *stop -= real.delta_secs();
+        speed = speed.min(0.05);
+    }
+    virt.set_relative_speed(speed);
 }
 
 /// Smooth noise in -1..1 from sines: a slow sway under a fast rattle.

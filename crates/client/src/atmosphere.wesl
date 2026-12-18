@@ -6,7 +6,7 @@ struct Atmos {
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: Atmos;
-// gloom, lightning flash
+// gloom, lightning flash, how much it is day
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> weather: vec4<f32>;
 // wind, world x of the bolt, bolt seed
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> storm: vec4<f32>;
@@ -212,7 +212,9 @@ fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     let toward_sun = exp(-abs(rel.x - sun.x) / 900.0);
     // Warm dusk mist, cold and pale over snow, ochre over the steppe, grey green over the marsh.
     let mist_base = mat4x3<f32>(vec3(0.13, 0.08, 0.055), vec3(0.2, 0.19, 0.22), vec3(0.2, 0.12, 0.06), vec3(0.1, 0.105, 0.075)) * b;
-    let mist = mist_base + vec3(0.22, 0.1, 0.04) * toward_sun;
+    // By day the mist is pale and blue grey, with no warm glow toward the sun.
+    let grey = dot(mist_base, vec3(0.2126, 0.7152, 0.0722));
+    let mist = mix(mist_base + vec3(0.22, 0.1, 0.04) * toward_sun, grey * vec3(1.5, 1.75, 2.1) + 0.12, weather.z);
 
     // Far ash and paper, behind the soldiers.
     let a = ash(rel, cam, 85.0, 0.75, 1.5, 0.45, seed) * 0.45;

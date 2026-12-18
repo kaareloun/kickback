@@ -3,11 +3,17 @@ use glam::Vec2;
 use crate::{DT, Event, PlayerId, World, map::TerrainHit};
 
 /// Seconds between two strikes of one spectator.
-pub const STRIKE_EVERY: f32 = 600.0;
+pub const STRIKE_EVERY: f32 = 60.0;
 /// A new spectator waits this long for the first strike, so leaving and coming back gives no free one.
 pub const FIRST_STRIKE: f32 = 60.0;
-/// Seconds from the call to the hit. The marker and the whistle give soldiers time to run.
-pub const FALL_SECONDS: f32 = 4.0;
+/// Seconds from the call to the hit. The marker, the far guns and the whistle give soldiers time to run.
+pub const FALL_SECONDS: f32 = 6.0;
+/// Seconds a shell flies from the guns far behind the lines. Their thump is heard this long before it lands.
+pub const FLIGHT_SECONDS: f32 = 4.5;
+const SHELL_VX: f32 = 900.0;
+const SHELL_GRAVITY: f32 = 300.0;
+/// The shell leaves the guns at ground height `FLIGHT_SECONDS` before it lands.
+const SHELL_VY: f32 = 0.5 * SHELL_GRAVITY * FLIGHT_SECONDS;
 /// A strike is a barrage: this many shells over this many units each side of the call, one after another.
 pub(crate) const SHELLS: usize = 8;
 const SPREAD: f32 = 320.0;
@@ -35,6 +41,8 @@ pub struct Strike {
     pub pos: Vec2,
     /// Seconds until it hits.
     pub left: f32,
+    /// Who called it. Not sent to clients.
+    pub caller: Option<PlayerId>,
 }
 
 impl World {
@@ -69,11 +77,20 @@ pub fn call(world: &mut World, id: PlayerId, x: f32) -> bool {
         let x = (center + (world.rng.f32() * 2.0 - 1.0) * SPREAD).clamp(0.0, world.map.width);
         let ground = Vec2::new(x, world.map.ground_height(x));
         let pos = world.map.raycast(ground + Vec2::Y * 10000.0, ground - Vec2::Y * 10.0).map_or(ground, |h| h.point);
-        world.strikes.push(Strike { pos, left: FALL_SECONDS + k as f32 * SHELL_GAP * (0.6 + 0.8 * world.rng.f32()) });
+        world.strikes.push(Strike { pos, left: FALL_SECONDS + k as f32 * SHELL_GAP * (0.6 + 0.8 * world.rng.f32()), caller: Some(id) });
     }
     let ground = Vec2::new(center, world.map.ground_height(center));
     world.events.push(Event::StrikeCalled { pos: ground });
     true
+}
+
+/// Where a shell is `left` seconds before it lands at `pos`, and its velocity. It comes in on a high arc
+/// from the nearer map edge. Only drawn; the hit is decided by `Strike::left`.
+pub fn shell_flight(map_width: f32, pos: Vec2, left: f32) -> (Vec2, Vec2) {
+    let from = if pos.x < map_width * 0.5 { -1.0 } else { 1.0 };
+    let vx = -from * SHELL_VX;
+    let at = Vec2::new(pos.x - vx * left, pos.y + SHELL_VY * left - 0.5 * SHELL_GRAVITY * left * left);
+    (at, Vec2::new(vx, -SHELL_VY + SHELL_GRAVITY * left))
 }
 
 pub fn step(world: &mut World) {
@@ -86,12 +103,13 @@ pub fn step(world: &mut World) {
     let (done, live): (Vec<Strike>, Vec<Strike>) = std::mem::take(&mut world.strikes).into_iter().partition(|s| s.left <= 0.0);
     world.strikes = live;
     for s in done {
-        land(world, s.pos);
+        land(world, s.pos, s.caller);
     }
 }
 
-/// Hurts both teams. A roof or wall in between takes most of it. Nobody gets the kills.
-fn land(world: &mut World, pos: Vec2) {
+/// Hurts both teams. A roof or wall in between takes most of it. The caller gets the kills of enemies.
+fn land(world: &mut World, pos: Vec2, caller: Option<PlayerId>) {
+    let caller_team = caller.and_then(|id| world.soldier(id)).map(|s| s.team);
     world.events.push(Event::StrikeLanded { pos });
     world.events.push(Event::Explosion { owner: 0, pos });
     for i in 0..world.soldiers.len() {
@@ -105,7 +123,9 @@ fn land(world: &mut World, pos: Vec2) {
         let s = &mut world.soldiers[i];
         s.health -= DAMAGE * near * shelter;
         if s.health <= 0.0 {
-            crate::combat::kill(world, i, None, None, None, ((center - pos).normalize_or(Vec2::Y) + Vec2::Y * 0.5) * 1700.0 * near);
+            // A spectator has no team, so every kill is theirs.
+            let killer = caller.filter(|_| caller_team != Some(s.team));
+            crate::combat::kill(world, i, killer, None, None, ((center - pos).normalize_or(Vec2::Y) + Vec2::Y * 0.5) * 1700.0 * near);
         }
     }
     // It breaks what is near the hit: a shell on a roof takes the top floor, not the whole house.
@@ -133,11 +153,14 @@ mod tests {
         assert!(call(&mut w, eye, x));
         assert_eq!(w.strikes.len(), SHELLS);
         assert!(!call(&mut w, eye, x), "one strike per wait");
+        let mut credited = 0;
         for _ in 0..((FALL_SECONDS + SHELLS as f32 * SHELL_GAP * 1.4) / DT) as usize + 2 {
             w.step();
+            credited += w.events.iter().filter(|e| matches!(e, Event::Killed { killer: Some(k), .. } if *k == eye)).count();
         }
         assert!(w.strikes.is_empty());
         assert!(!w.soldier(a).unwrap().alive && !w.soldier(b).unwrap().alive);
+        assert_eq!(credited, 2, "the spectator gets both kills");
         assert!(w.spectator(eye).unwrap().strike_in > STRIKE_EVERY - 10.0);
     }
 
@@ -157,7 +180,7 @@ mod tests {
             s.health = crate::MAX_HEALTH;
             s.pos = roof + Vec2::new(0.0, dy - s.height() * 0.5);
         }
-        land(&mut w, roof);
+        land(&mut w, roof, None);
         let s = w.soldier(inside).unwrap();
         assert!(s.alive && s.health < crate::MAX_HEALTH, "under the roof: {}", s.health);
         assert!(!w.soldier(outside).unwrap().alive);

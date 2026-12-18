@@ -15,6 +15,7 @@ use kickback_sim::{
 use crate::{
     LocalPlayer, Sim, SimEvent,
     net_client::{NetStatus, ToServer},
+    progress::{self, Profile},
 };
 
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
@@ -149,7 +150,9 @@ fn setup(mut commands: Commands) {
     ));
 }
 
-/// B opens and closes it. It also opens when the player dies, and closes again when the player is back up.
+/// B opens and closes it. It also opens when the player dies, and closes again when the player is back up. On the first
+/// spawn without a primary it opens too, and closes once a primary is picked.
+#[allow(clippy::too_many_arguments)]
 fn toggle(
     keys: Res<ButtonInput<KeyCode>>,
     mut open: ResMut<ShopOpen>,
@@ -157,18 +160,33 @@ fn toggle(
     me: Res<LocalPlayer>,
     sim: Res<Sim>,
     mut opened_on_death: Local<bool>,
+    mut opened_on_spawn: Local<bool>,
+    mut greeted: Local<Option<PlayerId>>,
     cursor: Option<Single<&mut CursorOptions, With<PrimaryWindow>>>,
+    #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
 ) {
+    #[cfg(feature = "menu")]
+    let in_game = !menu.0;
+    #[cfg(not(feature = "menu"))]
+    let in_game = true;
+    let me_soldier = sim.0.soldier(me.0);
     if events.read().any(|e| matches!(e.0, Event::Killed { victim, .. } if victim == me.0)) && !open.0 {
-        (open.0, *opened_on_death) = (true, true);
-    } else if *opened_on_death && sim.0.soldier(me.0).is_some_and(|s| s.alive) {
+        (open.0, *opened_on_death, *opened_on_spawn) = (true, true, false);
+    } else if *opened_on_death && me_soldier.is_some_and(|s| s.alive) {
         (open.0, *opened_on_death) = (false, false);
+    } else if *opened_on_spawn && me_soldier.is_some_and(|s| s.has_primary()) {
+        (open.0, *opened_on_spawn) = (false, false);
+    } else if in_game && *greeted != Some(me.0) && me_soldier.is_some_and(|s| s.alive) {
+        *greeted = Some(me.0);
+        if !open.0 && me_soldier.is_some_and(|s| !s.has_primary()) {
+            (open.0, *opened_on_spawn) = (true, true);
+        }
     }
     if keys.just_pressed(KeyCode::KeyB) {
-        *opened_on_death = false;
+        (*opened_on_death, *opened_on_spawn) = (false, false);
         open.0 = !open.0;
     } else if open.0 && keys.just_pressed(KeyCode::Escape) {
-        open.0 = false;
+        (open.0, *opened_on_spawn) = (false, false);
     }
     if open.is_changed()
         && let Some(mut cursor) = cursor
@@ -308,12 +326,15 @@ struct Shown {
     primary: Option<WeaponKind>,
     secondary: WeaponKind,
     grenades: [u8; 3],
+    /// Looks unlock with the player's rank.
+    rank: u32,
 }
 
 impl Shown {
-    fn of(tab: Tab, s: &Soldier, can_buy: bool) -> Shown {
+    fn of(tab: Tab, s: &Soldier, can_buy: bool, rank: u32) -> Shown {
         Shown {
             tab,
+            rank,
             loadout: s.loadout.clone(),
             spree: s.spree,
             team: s.team,
@@ -327,9 +348,18 @@ impl Shown {
 }
 
 /// Rebuilt on change, and every frame while it slides so the fade starts from fresh colours.
-fn rebuild(mut commands: Commands, tab: Res<Tab>, sim: Res<Sim>, me: Res<LocalPlayer>, root: Single<(Entity, &ShopRoot)>, mut last: Local<Option<Shown>>) {
+#[allow(clippy::too_many_arguments)]
+fn rebuild(
+    mut commands: Commands,
+    tab: Res<Tab>,
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    profile: Res<Profile>,
+    root: Single<(Entity, &ShopRoot)>,
+    mut last: Local<Option<Shown>>,
+) {
     let Some(s) = sim.0.soldier(me.0) else { return };
-    let shown = Shown::of(*tab, s, kickback_sim::rules::can_buy(&sim.0, s));
+    let shown = Shown::of(*tab, s, kickback_sim::rules::can_buy(&sim.0, s), progress::rank(profile.xp).0);
     let (root, ShopRoot(t)) = *root;
     let sliding = *t > 0.0 && *t < 1.0;
     if *t == 0.0 || (!sliding && last.as_ref() == Some(&shown)) {
@@ -369,7 +399,7 @@ fn rebuild(mut commands: Commands, tab: Res<Tab>, sim: Res<Sim>, me: Res<LocalPl
             p.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, padding: UiRect::vertical(px(22)), ..default() })
                 .with_children(|p| match tab {
                     Tab::Weapons => weapons(p, &shown, accent),
-                    Tab::Cosmetics => cosmetics(p, &shown.loadout, accent),
+                    Tab::Cosmetics => cosmetics(p, &shown.loadout, shown.rank, accent),
                 });
 
             p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, ..default() }).with_children(|p| {
@@ -516,7 +546,7 @@ fn grenade_row(p: &mut ChildSpawnerCommands, kind: GrenadeKind, key: String, cou
     });
 }
 
-fn cosmetics(p: &mut ChildSpawnerCommands, loadout: &Loadout, accent: Color) {
+fn cosmetics(p: &mut ChildSpawnerCommands, loadout: &Loadout, rank: u32, accent: Color) {
     p.spawn(Node { column_gap: px(28), ..default() }).with_children(|p| {
         for slot in Slot::ALL {
             p.spawn(column()).with_children(|p| {
@@ -529,10 +559,17 @@ fn cosmetics(p: &mut ChildSpawnerCommands, loadout: &Loadout, accent: Color) {
                 for (style, (name, _)) in slot.styles().iter().enumerate() {
                     let cosmetic = Cosmetic { slot, style: style as u8 };
                     let worn = loadout.equipped(slot) == cosmetic;
+                    let needs = progress::unlock_rank(cosmetic);
+                    let open = needs <= rank;
                     let action = if loadout.owns(cosmetic) { Action::Equip(cosmetic) } else { Action::Wear(cosmetic) };
-                    shop_row(p, worn, (!worn).then_some(action), accent).with_children(|p| {
-                        p.spawn((Node { flex_grow: 1.0, ..default() }, text(*name, 17.0, INK)));
-                        p.spawn(caps(if worn { "WORN" } else { "WEAR" }, 11.0, if worn { INK } else { DIM }));
+                    shop_row(p, worn, (!worn && open).then_some(action), accent).with_children(|p| {
+                        p.spawn((Node { flex_grow: 1.0, ..default() }, text(*name, 17.0, if open { INK } else { DIM })));
+                        let (label, color) = match (worn, open) {
+                            (true, _) => ("WORN".to_string(), INK),
+                            (false, true) => ("WEAR".to_string(), DIM),
+                            (false, false) => (format!("RANK {needs}"), GOLD),
+                        };
+                        p.spawn(caps(label, 11.0, color));
                     });
                 }
             });

@@ -220,7 +220,7 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
         WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => 26.0,
         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => 18.0,
         WeaponKind::Shotgun | WeaponKind::SawnOff => 23.0,
-        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Rocket => 32.0,
+        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => 32.0,
     };
     let mut pts = vec![
         Pt::new(pose.head, 6.0, 1.0),
@@ -308,7 +308,7 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     let pellets = kill.hits.len();
     let close = kill.range < 220.0 || pellets >= 5;
     let throw = match kill.weapon {
-        Some(WeaponKind::Sniper | WeaponKind::Rocket | WeaponKind::GrenadeLauncher) => 420.0,
+        Some(WeaponKind::Sniper | WeaponKind::Rocket | WeaponKind::GrenadeLauncher | WeaponKind::Mortar) => 420.0,
         Some(WeaponKind::Shotgun | WeaponKind::SawnOff) => 60.0 * pellets.min(8) as f32 * if close { 1.3 } else { 0.6 },
         Some(WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun) => 130.0,
         Some(WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector) => 95.0,
