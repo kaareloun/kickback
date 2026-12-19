@@ -60,8 +60,8 @@ pub struct JoinRequest {
 /// The leaderboard panel: the rows of all tables, fetched each time the menu opens, and which table shows.
 #[derive(Resource)]
 struct Board {
-    /// (table, points, kills, name).
-    rows: Vec<(String, u32, u32, String)>,
+    /// (table, points, kills, rank, name).
+    rows: Vec<(String, u32, u32, u16, String)>,
     table: usize,
 }
 
@@ -492,8 +492,8 @@ fn fetch_board(open: Res<MenuOpen>, mut rx: Local<Option<std::sync::mpsc::Receiv
     board.rows = text
         .lines()
         .filter_map(|line| {
-            let mut f = line.splitn(4, '\t');
-            Some((f.next()?.to_string(), f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.to_string()))
+            let mut f = line.splitn(5, '\t');
+            Some((f.next()?.to_string(), f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.to_string()))
         })
         .collect();
 }
@@ -516,9 +516,14 @@ fn show_board(
         if shown.is_empty() {
             p.spawn(caps("NO SCORES YET. BOTS DO NOT COUNT.", 10.0, DIM));
         }
-        for (rank, (_, points, kills, name)) in shown.into_iter().enumerate() {
+        for (place, (_, points, kills, rank, name)) in shown.into_iter().enumerate() {
             p.spawn(Node { column_gap: px(12), align_items: AlignItems::Center, ..default() }).with_children(|p| {
-                p.spawn((Node { width: px(18), ..default() }, caps(format!("{}", rank + 1), 11.0, DIM)));
+                p.spawn((Node { width: px(18), ..default() }, caps(format!("{}", place + 1), 11.0, DIM)));
+                p.spawn(Node { width: px(30), ..default() }).with_children(|p| {
+                    if *rank > 0 {
+                        p.spawn(crate::progress::rank_badge(*rank, 10.0));
+                    }
+                });
                 p.spawn((Node { flex_grow: 1.0, ..default() }, text(name.clone(), 15.0, INK), TextLayout::no_wrap()));
                 p.spawn(caps(format!("{kills} KILLS"), 10.0, DIM));
                 p.spawn((Node { width: px(64), justify_content: JustifyContent::End, ..default() }, text(format!("{points}"), 15.0, INK)));

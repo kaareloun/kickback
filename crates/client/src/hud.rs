@@ -12,7 +12,7 @@ use kickback_sim::{
 };
 
 use crate::{
-    LocalPlayer, NearMiss, Sim, SimEvent,
+    LocalPlayer, Sim, SimEvent, Suppression,
     callout::FOB_NAMES,
     camera::{FreeLook, MainCamera},
     progress::{Award, AwardKind},
@@ -70,8 +70,6 @@ impl Plugin for HudPlugin {
 #[derive(Resource, Default)]
 struct Flash {
     hurt: f32,
-    /// Darkens the screen edges when bullets pass close.
-    suppressed: f32,
     hit: f32,
     kill: f32,
     /// The last kill was a headshot: the kill mark is bigger and gold.
@@ -588,7 +586,6 @@ fn feed_text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
 fn read_events(
     mut commands: Commands,
     mut events: MessageReader<SimEvent>,
-    mut near_misses: MessageReader<NearMiss>,
     mut flash: ResMut<Flash>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
@@ -599,10 +596,6 @@ fn read_events(
 ) {
     let dt = time.delta_secs();
     flash.hurt = (flash.hurt - dt).max(0.0);
-    flash.suppressed = (flash.suppressed - dt * 0.8).max(0.0);
-    for miss in near_misses.read() {
-        flash.suppressed = (flash.suppressed + 0.3 * miss.closeness).min(1.0);
-    }
     flash.hit = (flash.hit - dt).max(0.0);
     flash.kill = (flash.kill - dt).max(0.0);
 
@@ -1115,6 +1108,7 @@ fn strike_ready(
 }
 
 /// Damage the local player deals floats up from the hit. Hits on one soldier close together add up in one number.
+/// An enemy the local player pins down gets a SUPPRESSED tag the same way.
 #[derive(Component)]
 struct DamageNumber {
     victim: PlayerId,
@@ -1122,12 +1116,14 @@ struct DamageNumber {
     age: f32,
     damage: f32,
     head: bool,
+    pinned: bool,
 }
 
 #[allow(clippy::type_complexity)]
 fn damage_numbers(
     mut commands: Commands,
     mut events: MessageReader<SimEvent>,
+    sim: Res<Sim>,
     me: Res<LocalPlayer>,
     time: Res<Time>,
     root: Single<Entity, With<HudRoot>>,
@@ -1137,31 +1133,40 @@ fn damage_numbers(
 ) {
     let mut fresh: Vec<DamageNumber> = Vec::new();
     for SimEvent(event) in events.read() {
+        if let Event::Suppressed { by, victim } = *event
+            && by == me.0
+            && let Some(v) = sim.0.soldier(victim)
+        {
+            fresh.push(DamageNumber { victim, at: v.head_center(), age: 0.0, damage: 0.0, head: false, pinned: true });
+            continue;
+        }
         let Event::Hit { victim, attacker, pos, zone, damage, .. } = *event else { continue };
         if attacker != me.0 || victim == me.0 {
             continue;
         }
         let head = zone == HitZone::Head;
-        let open = numbers.iter_mut().map(|(_, n, ..)| n).find(|n| n.victim == victim && n.age < 0.3);
+        let open = numbers.iter_mut().map(|(_, n, ..)| n).find(|n| n.victim == victim && !n.pinned && n.age < 0.3);
         if let Some(mut n) = open {
             n.damage += damage;
             n.head |= head;
             n.at = pos;
             n.age = n.age.min(0.08);
-        } else if let Some(n) = fresh.iter_mut().find(|n| n.victim == victim) {
+        } else if let Some(n) = fresh.iter_mut().find(|n| n.victim == victim && !n.pinned) {
             n.damage += damage;
             n.head |= head;
         } else {
-            fresh.push(DamageNumber { victim, at: pos, age: 0.0, damage, head });
+            fresh.push(DamageNumber { victim, at: pos, age: 0.0, damage, head, pinned: false });
         }
     }
     for n in fresh {
-        let size = if n.head { 24.0 } else { 18.0 };
+        let size = if n.pinned { 12.0 } else if n.head { 24.0 } else { 18.0 };
+        let spacing = if n.pinned { 2.0 } else { 0.0 };
         commands.spawn((
             ChildOf(*root),
             n,
             Node { position_type: PositionType::Absolute, ..default() },
             text("", size, INK),
+            LetterSpacing::Px(spacing),
             UiTransform::default(),
         ));
     }
@@ -1177,13 +1182,14 @@ fn damage_numbers(
         let world = n.at + Vec2::new(0.0, 26.0 + 60.0 * ease(t));
         let Ok(screen) = camera.world_to_viewport(transform, world.extend(0.0)) else { continue };
         let screen = screen * scale;
-        node.left = px(screen.x - 14.0);
+        node.left = px(screen.x - if n.pinned { 40.0 } else { 14.0 });
         node.top = px(screen.y - 12.0);
-        let value = format!("{:.0}", n.damage);
+        let value = if n.pinned { "SUPPRESSED".to_string() } else { format!("{:.0}", n.damage) };
         if label.0 != value {
             label.0 = value;
         }
-        color.0 = if n.head { GOLD } else { INK }.with_alpha(((NUMBER_TIME - n.age) / 0.25).min(1.0));
+        let fade = ((NUMBER_TIME - n.age) / 0.25).min(1.0);
+        color.0 = if n.pinned { INK.with_alpha(0.75 * fade) } else if n.head { GOLD.with_alpha(fade) } else { INK.with_alpha(fade) };
         ui.scale = Vec2::splat(1.0 + 0.6 * (-n.age * 14.0).exp());
     }
 }
@@ -1216,6 +1222,7 @@ fn accents(sim: Res<Sim>, me: Res<LocalPlayer>, mut edges: Query<&mut BorderColo
 fn hide_under_screens(
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
     #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
+    #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
     mut root: Single<&mut Visibility, With<HudRoot>>,
 ) {
     #[allow(unused_mut)]
@@ -1227,6 +1234,10 @@ fn hide_under_screens(
     #[cfg(feature = "shop_ui")]
     {
         hidden |= shop.0;
+    }
+    #[cfg(feature = "scoreboard")]
+    {
+        hidden |= board.0;
     }
     root.set_if_neq(if hidden { Visibility::Hidden } else { Visibility::Inherited });
 }
@@ -1243,6 +1254,7 @@ fn overlay(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     flash: Res<Flash>,
+    sup: Res<Suppression>,
     mut vignette: Single<&mut BackgroundGradient, With<Vignette>>,
     mut shade: Single<&mut Visibility, With<DeathShade>>,
     mut white: Single<&mut BackgroundColor, With<FlashWhite>>,
@@ -1254,16 +1266,16 @@ fn overlay(
         return;
     };
     let hurt = flash.hurt / HURT_TIME;
-    // Pinned down: the dark edge closes in toward the middle, as if pressed flat behind cover.
-    let pinned = flash.suppressed;
-    let dark = pinned * 0.8;
+    // Pinned down: the edges darken a little. The screen pass blurs and drains them, so the middle stays readable.
+    let pinned = sup.level;
+    let dark = pinned * 0.45 + sup.snap * 0.15;
     let edge = Color::BLACK.mix(&BLOOD, hurt / (hurt + pinned).max(0.01));
     vignette.0 = vec![Gradient::Radial(RadialGradient::new(
         UiPosition::CENTER,
         RadialGradientShape::FarthestCorner,
         vec![
-            ColorStop::percent(edge.with_alpha(0.0), 55.0 - 30.0 * pinned),
-            ColorStop::percent(edge.with_alpha((0.28 * hurt).max(dark * 0.6)), 80.0 - 10.0 * pinned),
+            ColorStop::percent(edge.with_alpha(0.0), 55.0 - 12.0 * pinned),
+            ColorStop::percent(edge.with_alpha((0.28 * hurt).max(dark * 0.5)), 80.0 - 6.0 * pinned),
             ColorStop::percent(edge.with_alpha((0.28 * hurt).max(dark)), 100.0),
         ],
     ))];

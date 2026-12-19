@@ -12,7 +12,7 @@ use bevy::shader::ShaderRef;
 use kickback_sim::Event;
 use kickback_sim::grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS};
 
-use crate::{LocalPlayer, NearMiss, Sim, SimEvent, camera::MainCamera, graphics::Graphics, weather::Daylight};
+use crate::{LocalPlayer, Sim, SimEvent, Suppression, camera::MainCamera, graphics::Graphics, weather::Daylight};
 
 const DAMAGE_DECAY: f32 = 2.2;
 const DEATH_RATE: f32 = 6.0;
@@ -40,8 +40,6 @@ pub struct PostFx {
     pub smoke: f32,
     /// 1 at an artillery strike, fading: the screen burns out white.
     pub whiteout: f32,
-    /// 0..1, how pinned down by near misses: the colour drains and the view tunnels.
-    pub pinned: f32,
     /// Recent blasts: world position and age.
     heat: Vec<(Vec2, f32, f32)>,
 }
@@ -62,7 +60,9 @@ struct PostSettings {
     sun: Vec2,
     /// x / y of the screen.
     aspect: f32,
+    /// See `Suppression`.
     pinned: f32,
+    snap: f32,
     /// 0..1, see `Daylight`.
     day: f32,
     /// Up to four hot spots: uv, radius in uv height, strength.
@@ -98,17 +98,12 @@ impl Plugin for PostPlugin {
 fn update_fx(
     mut fx: ResMut<PostFx>,
     mut events: MessageReader<SimEvent>,
-    mut near_misses: MessageReader<NearMiss>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     time: Res<Time>,
 ) {
     let dt = time.delta_secs();
     fx.damage = (fx.damage - DAMAGE_DECAY * dt).max(0.0);
-    fx.pinned = (fx.pinned - 0.6 * dt).max(0.0);
-    for miss in near_misses.read() {
-        fx.pinned = (fx.pinned + 0.3 * miss.closeness).min(1.0);
-    }
     fx.whiteout = (fx.whiteout - dt / 1.6).max(0.0);
     for h in &mut fx.heat {
         h.1 += dt;
@@ -155,6 +150,7 @@ fn attach(mut commands: Commands, cameras: Query<Entity, (With<MainCamera>, With
 
 fn sync(
     fx: Res<PostFx>,
+    sup: Res<Suppression>,
     time: Res<Time>,
     graphics: Res<Graphics>,
     daylight: Res<Daylight>,
@@ -184,7 +180,8 @@ fn sync(
         s.low_health = fx.low_health;
         s.hit_dir = fx.hit_dir;
         s.smoke = fx.smoke;
-        s.pinned = fx.pinned;
+        s.pinned = sup.level;
+        s.snap = sup.snap;
         s.day = daylight.day;
     }
 }

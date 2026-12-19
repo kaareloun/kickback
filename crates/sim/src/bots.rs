@@ -123,6 +123,11 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
             b.burst = 0.0;
             roam(me, map, b, objective, &mut input);
             cover_fire(soldiers, map, rng, i, b, &mut input);
+            // Pinned down: duck and stay put until the fire lets up.
+            if me.pinned >= 1.0 && me.grounded {
+                input.crouch = true;
+                input.move_x = 0;
+            }
         }
     }
 
@@ -189,7 +194,10 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     let facing = if point.x < shoulder.x { -1.0 } else { 1.0 };
 
     b.seen_for += DT;
-    b.aim_error = b.aim_error * (-2.5 * DT).exp() + (rng.f32() - 0.5) * 0.004;
+    let pinned = me.pinned >= 1.0;
+    // Pinned down, the aim shakes. A shaky aim holds back the trigger of a semi-automatic.
+    let shake = if pinned { 0.03 } else { 0.004 };
+    b.aim_error = b.aim_error * (-2.5 * DT).exp() + (rng.f32() - 0.5) * shake;
     let mut angle = (point - shoulder).to_angle() + b.aim_error;
     // Pull down only once the kick is felt, and never all of it.
     if me.recoil > stats.kick * 2.5 {
@@ -212,7 +220,7 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
             b.pause = if stats.automatic { 0.2 + rng.f32() * 0.4 } else { stats.fire_interval + 0.1 + rng.f32() * 0.35 };
         }
     }
-    input.crouch = b.crouch && me.grounded;
+    input.crouch = (b.crouch || pinned) && me.grounded;
 
     let keep = match me.held().kind {
         WeaponKind::Sniper => 900.0,
@@ -387,6 +395,17 @@ mod tests {
         let e = world.soldier(enemy).unwrap();
         let off = (input.aim - b.shoulder()).angle_to(torso(e) - b.shoulder()).abs();
         assert!(off < 0.12, "aim is {off} rad off the enemy");
+    }
+
+    #[test]
+    fn pinned_bot_ducks_and_holds_its_ground() {
+        let mut world = World::new(7);
+        let bot = world.add_player("bot", true);
+        place(&mut world, bot, 600.0);
+        world.soldier_mut(bot).unwrap().pinned = 2.0;
+        think(&mut world);
+        let input = world.soldier(bot).unwrap().input;
+        assert!(input.crouch && input.move_x == 0);
     }
 
     #[test]

@@ -41,6 +41,8 @@ struct Net {
     sent: VecDeque<(u32, Input)>,
     players: Vec<PlayerInfo>,
     last_ping: f32,
+    /// The rank last told to the server.
+    rank_sent: u16,
 }
 
 impl Plugin for NetClientPlugin {
@@ -103,6 +105,7 @@ fn net_tick(
     mut prev: ResMut<PrevPositions>,
     mut events: MessageWriter<SimEvent>,
     mut outbox: MessageReader<ToServer>,
+    profile: Res<crate::progress::Profile>,
     time: Res<Time<Real>>,
     mut commands: Commands,
 ) {
@@ -168,6 +171,11 @@ fn net_tick(
     for msg in outbox.read() {
         conn.send(net::encode_client(&msg.0));
     }
+    let rank = crate::progress::rank(profile.xp).0 as u16;
+    if net.rank_sent != rank {
+        net.rank_sent = rank;
+        conn.send(net::encode_client(&ClientMsg::Rank { rank }));
+    }
     if time.elapsed_secs() - net.last_ping >= 1.0 {
         net.last_ping = time.elapsed_secs();
         conn.send(net::encode_client(&ClientMsg::Ping { t: now_ms }));
@@ -190,7 +198,7 @@ fn net_tick(
             for s in &mut world.soldiers {
                 if let Some(p) = net.players.iter().find(|p| p.id == s.id) {
                     s.name.clone_from(&p.name);
-                    (s.kills, s.deaths, s.score) = (p.kills, p.deaths, p.score);
+                    (s.kills, s.deaths, s.score, s.rank) = (p.kills, p.deaths, p.score, p.rank);
                 }
             }
             for (_, input) in net.sent.iter().filter(|(seq, _)| *seq > snap.last_input_tick_for_you) {

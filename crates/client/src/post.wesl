@@ -12,6 +12,7 @@ struct PostSettings {
     sun: vec2<f32>,
     aspect: f32,
     pinned: f32,
+    snap: f32,
     day: f32,
     heat: array<vec4<f32>, 4>,
 }
@@ -76,13 +77,27 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
-    // Three taps: red and blue pulled apart toward the edges, more on a hit.
-    let ca = c * dot(c, c) * (0.007 + settings.damage * 0.03 + settings.cinematic * 0.004);
+    // A bullet snapping past jolts the picture inward for an instant.
+    uv = 0.5 + (uv - 0.5) * (1.0 - settings.snap * 0.006);
+
+    // Three taps: red and blue pulled apart toward the edges, more on a hit or a near miss.
+    let ca = c * dot(c, c) * (0.007 + settings.damage * 0.03 + settings.snap * 0.03 + settings.cinematic * 0.004);
     var lin = vec3(
         textureSample(screen, screen_sampler, uv - ca).r,
         textureSample(screen, screen_sampler, uv).g,
         textureSample(screen, screen_sampler, uv + ca).b,
     );
+
+    // Pinned down: the edges blur, so the eye stays on the middle.
+    if settings.pinned > 0.01 {
+        let r = settings.pinned * 0.0075 * smoothstep(0.2, 0.85, edge);
+        var sum = lin;
+        for (var i = 0; i < 6; i++) {
+            let a = f32(i) * 1.047 + 0.5;
+            sum += textureSample(screen, screen_sampler, uv + vec2(cos(a), sin(a)) * r * vec2(size.y / size.x, 1.0)).rgb;
+        }
+        lin = sum / 7.0;
+    }
 
     if settings.cinematic > 0.5 {
         // Sharpen: push away from the four neighbours, so a 4K frame reads crisp.
@@ -168,7 +183,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     col = mix(col, vec3(0.45, 0.02, 0.03), min(blood + smoothstep(0.5, 1.1, edge) * settings.low_health * (0.25 + 0.35 * beat), 0.9));
 
     // Pinned down by near misses: the colour drains toward the edges.
-    col = mix(col, vec3(luma(col)), settings.pinned * (0.35 + 0.5 * smoothstep(0.2, 0.9, edge)));
+    col = mix(col, vec3(luma(col)), settings.pinned * (0.25 + 0.5 * smoothstep(0.2, 0.9, edge)));
 
     // Grain is stronger in the mid tones, like film.
     let frame = floor(settings.time * 24.0);

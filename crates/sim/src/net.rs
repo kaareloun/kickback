@@ -28,7 +28,7 @@ const RECOIL_SCALE: f32 = 256.0;
 const TIME_SCALE: f32 = 60.0;
 
 /// Goes up whenever the wire format changes. The server turns away clients with another one.
-pub const PROTOCOL: u16 = 16;
+pub const PROTOCOL: u16 = 17;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
@@ -47,6 +47,8 @@ pub enum ClientMsg {
     Strike { x: f32 },
     /// A round winner picks the team flag.
     Banner(crate::rules::Banner),
+    /// The player's rank, kept on their device. Sent after joining and on each rank up.
+    Rank { rank: u16 },
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +171,7 @@ pub struct PlayerInfo {
     pub deaths: u32,
     pub score: u32,
     pub is_bot: bool,
+    pub rank: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,6 +431,10 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             w.u8(banner.style);
             w.u8(banner.color);
         }
+        ClientMsg::Rank { rank } => {
+            w.u8(11);
+            w.u16(*rank);
+        }
     }
     w.0
 }
@@ -479,6 +486,7 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
         8 => ClientMsg::Spectate { name: r.name()?, protocol: r.u16().unwrap_or(0) },
         9 => ClientMsg::Strike { x: r.pos()?.x },
         10 => ClientMsg::Banner(crate::rules::Banner { style: r.u8()?, color: r.u8()? }),
+        11 => ClientMsg::Rank { rank: r.u16()? },
         _ => return Err(DecodeError),
     };
     r.end()?;
@@ -516,6 +524,7 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
                 w.var(p.kills);
                 w.var(p.deaths);
                 w.var(p.score);
+                w.u16(p.rank);
             }
         }
         ServerMsg::Pong { t } => {
@@ -562,6 +571,7 @@ pub fn decode_server(bytes: &[u8]) -> Res<ServerMsg> {
                     kills: r.var()?,
                     deaths: r.var()?,
                     score: r.var()?,
+                    rank: r.u16()?,
                 });
             }
             ServerMsg::PlayerList(players)
@@ -1293,6 +1303,7 @@ mod tests {
             ClientMsg::Spectate { name: "eye".into(), protocol: PROTOCOL },
             ClientMsg::Strike { x: 7200.5 },
             ClientMsg::Banner(crate::rules::Banner { style: 5, color: 2 }),
+            ClientMsg::Rank { rank: 23 },
         ];
         for m in msgs {
             assert_eq!(decode_client(&encode_client(&m)), Ok(m));
@@ -1345,8 +1356,8 @@ mod tests {
         assert!(matches!(back[4], Event::Killed { killer: Some(300), weapon: None, zone: Some(HitZone::Head), .. }));
 
         let players = vec![
-            PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, score: 20, is_bot: false },
-            PlayerInfo { id: 70000, name: "Bot 2".into(), team: Team::Red, kills: 0, deaths: 999, score: 0, is_bot: true },
+            PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, score: 20, is_bot: false, rank: 14 },
+            PlayerInfo { id: 70000, name: "Bot 2".into(), team: Team::Red, kills: 0, deaths: 999, score: 0, is_bot: true, rank: 0 },
         ];
         let ServerMsg::PlayerList(back) = server_round_trip(&ServerMsg::PlayerList(players.clone())) else { panic!() };
         assert_eq!(back, players);
@@ -1463,7 +1474,7 @@ mod tests {
             let list: Vec<PlayerInfo> = w
                 .soldiers
                 .iter()
-                .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot })
+                .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot, rank: s.rank })
                 .collect();
             bytes += encode_server(&ServerMsg::PlayerList(list)).len();
             if !w.events.is_empty() {
@@ -1503,7 +1514,7 @@ mod tests {
         let valid = [
             encode_server(&ServerMsg::Snapshot(make_snapshot(&w, 1, 0, 0))),
             encode_server(&ServerMsg::Events { tick: 1, events: w.events.clone() }),
-            encode_server(&ServerMsg::PlayerList(vec![PlayerInfo { id: 1, name: "x".into(), team: Team::Red, kills: 0, deaths: 0, score: 0, is_bot: false }])),
+            encode_server(&ServerMsg::PlayerList(vec![PlayerInfo { id: 1, name: "x".into(), team: Team::Red, kills: 0, deaths: 0, score: 0, is_bot: false, rank: 1 }])),
             encode_client(&ClientMsg::Inputs { first_tick: 1, inputs: vec![Input::default(); 3] }),
             encode_client(&ClientMsg::Join { name: "name".into(), protocol: PROTOCOL }),
         ];

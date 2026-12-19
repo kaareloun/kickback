@@ -16,6 +16,9 @@ const INK: Color = Color::srgb(0.93, 0.92, 0.88);
 const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
 const TRACK: Color = Color::srgba(0.93, 0.92, 0.88, 0.16);
 const GOLD: Color = Color::srgb(0.93, 0.74, 0.36);
+const SILVER: Color = Color::srgb(0.8, 0.84, 0.9);
+const BRONZE: Color = Color::srgb(0.82, 0.53, 0.33);
+const STEEL: Color = Color::srgb(0.55, 0.6, 0.66);
 const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
 
 /// Kills closer together than this chain into a double kill, a triple kill and so on.
@@ -242,11 +245,13 @@ pub enum AwardKind {
 
 /// XP earned this round, for the card at the round's end.
 #[derive(Resource, Default)]
-struct Round {
+pub struct Round {
     xp: u32,
     kills: u32,
     /// The card has been shown since the round ended.
     shown: bool,
+    /// 0..1, how far the XP has counted up on the card.
+    counted: f32,
 }
 
 pub struct ProgressPlugin;
@@ -257,7 +262,7 @@ impl Plugin for ProgressPlugin {
             .insert_resource(Profile::load())
             .init_resource::<Round>()
             .add_systems(Startup, setup)
-            .add_systems(Update, (award, xp_bar, rank_up, round_card).chain());
+            .add_systems(Update, (award, xp_bar, rank_up, round_card, share_rank).chain());
     }
 }
 
@@ -579,15 +584,47 @@ fn rank_up(mut commands: Commands, time: Res<Time>, mut awards: MessageReader<Aw
     }
 }
 
+/// The rank badge: the number on a plate whose colour climbs from steel to bronze, silver and gold.
+pub fn rank_badge(rank: u16, size: f32) -> impl Bundle {
+    let tier = match rank {
+        0..5 => STEEL,
+        5..10 => BRONZE,
+        10..20 => SILVER,
+        _ => GOLD,
+    };
+    (
+        Node {
+            min_width: px(size * 1.9),
+            padding: UiRect::axes(px(size * 0.35), px(1)),
+            border_radius: BorderRadius::all(px(3)),
+            justify_content: JustifyContent::Center,
+            ..default()
+        },
+        BackgroundColor(tier.with_alpha(0.22)),
+        children![text(rank.to_string(), size, tier)],
+    )
+}
+
+/// Puts the local rank on the local soldier, for the scoreboard. `net_client` sends it to the server.
+fn share_rank(profile: Res<Profile>, me: Res<LocalPlayer>, mut sim: ResMut<Sim>) {
+    let r = rank(profile.xp).0 as u16;
+    if sim.0.soldier(me.0).is_some_and(|s| s.rank != r)
+        && let Some(s) = sim.0.soldier_mut(me.0)
+    {
+        s.rank = r;
+    }
+}
+
 /// At the round's end: XP earned this round, counted up, the bar to the next rank, the next unlock and today's challenges.
+/// While the scoreboard is open the card shows inside it instead, under the teams.
 fn round_card(
     mut commands: Commands,
     sim: Res<Sim>,
     profile: Res<Profile>,
     time: Res<Time>,
+    #[cfg(feature = "scoreboard")] board: Res<crate::scoreboard::ScoreboardOpen>,
     mut round: ResMut<Round>,
     card: Single<(Entity, &mut Node), With<RoundCard>>,
-    mut counted: Local<f32>,
 ) {
     let (entity, mut node) = card.into_inner();
     let over = sim.0.round_over_in > 0.0;
@@ -600,51 +637,58 @@ fn round_card(
     }
     if !round.shown {
         round.shown = true;
-        *counted = 0.0;
+        round.counted = 0.0;
     }
-    *counted = (*counted + time.delta_secs() / 1.4).min(1.0);
-    let k = 1.0 - (1.0 - *counted).powi(3);
+    round.counted = (round.counted + time.delta_secs() / 1.4).min(1.0);
+    #[cfg(feature = "scoreboard")]
+    if board.0 {
+        node.display = Display::None;
+        return;
+    }
+    node.display = Display::Flex;
+    commands.entity(entity).despawn_children().with_children(|p| round_summary(p, &profile, &round));
+}
+
+pub fn round_summary(p: &mut ChildSpawnerCommands, profile: &Profile, round: &Round) {
+    let k = 1.0 - (1.0 - round.counted).powi(3);
     let xp = (round.xp as f32 * k).round() as u32;
     let (r, into, need) = rank(profile.xp);
     let next = UNLOCKS.iter().find(|u| u.0 > r);
-    node.display = Display::Flex;
-    commands.entity(entity).despawn_children().with_children(|p| {
-        p.spawn((
-            Node {
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                min_width: px(360),
-                padding: UiRect::new(px(32), px(32), px(12), px(14)),
-                border: UiRect::top(px(2)),
-                row_gap: px(6),
-                ..default()
-            },
-            BackgroundColor(PANEL),
-            BorderColor::all(GOLD),
-        ))
-        .with_children(|p| {
-            p.spawn(Node { column_gap: px(14), align_items: AlignItems::Center, ..default() }).with_children(|p| {
-                p.spawn((text("ROUND XP", 11.0, GOLD), LetterSpacing::Px(3.0)));
-                p.spawn(text(format!("+{xp}"), 30.0, INK));
-            });
-            p.spawn(Node { column_gap: px(10), align_items: AlignItems::Center, ..default() }).with_children(|p| {
-                p.spawn(caps(format!("RANK {r}"), 11.0, GOLD));
-                p.spawn((Node { width: px(220), height: px(4), ..default() }, BackgroundColor(TRACK)))
-                    .with_child((Node { width: percent(100.0 * into as f32 / need as f32), height: percent(100), ..default() }, BackgroundColor(GOLD)));
-                p.spawn(caps(format!("{} XP TO GO", need - into), 10.0, DIM));
-            });
-            if let Some(&(at, slot, style)) = next {
-                p.spawn(caps(format!("NEXT UNLOCK   {} AT RANK {at}", look_name(slot, style)), 10.0, DIM));
-            }
-            p.spawn((caps("DAILY CHALLENGES", 10.0, GOLD), Node { margin: UiRect::top(px(6)), ..default() }));
-            for (name, have, target) in profile.challenges() {
-                let done = have >= target;
-                p.spawn(Node { column_gap: px(12), width: percent(100), justify_content: JustifyContent::SpaceBetween, ..default() }).with_children(|p| {
-                    p.spawn(caps(name, 11.0, if done { GOLD } else { INK }));
-                    p.spawn(caps(if done { "DONE".to_string() } else { format!("{have} / {target}") }, 11.0, if done { GOLD } else { DIM }));
-                });
-            }
+    p.spawn((
+        Node {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            min_width: px(360),
+            padding: UiRect::new(px(32), px(32), px(12), px(14)),
+            border: UiRect::top(px(2)),
+            row_gap: px(6),
+            ..default()
+        },
+        BackgroundColor(PANEL),
+        BorderColor::all(GOLD),
+    ))
+    .with_children(|p| {
+        p.spawn(Node { column_gap: px(14), align_items: AlignItems::Center, ..default() }).with_children(|p| {
+            p.spawn((text("ROUND XP", 11.0, GOLD), LetterSpacing::Px(3.0)));
+            p.spawn(text(format!("+{xp}"), 30.0, INK));
         });
+        p.spawn(Node { column_gap: px(10), align_items: AlignItems::Center, ..default() }).with_children(|p| {
+            p.spawn(caps(format!("RANK {r}"), 11.0, GOLD));
+            p.spawn((Node { width: px(220), height: px(4), ..default() }, BackgroundColor(TRACK)))
+                .with_child((Node { width: percent(100.0 * into as f32 / need as f32), height: percent(100), ..default() }, BackgroundColor(GOLD)));
+            p.spawn(caps(format!("{} XP TO GO", need - into), 10.0, DIM));
+        });
+        if let Some(&(at, slot, style)) = next {
+            p.spawn(caps(format!("NEXT UNLOCK   {} AT RANK {at}", look_name(slot, style)), 10.0, DIM));
+        }
+        p.spawn((caps("DAILY CHALLENGES", 10.0, GOLD), Node { margin: UiRect::top(px(6)), ..default() }));
+        for (name, have, target) in profile.challenges() {
+            let done = have >= target;
+            p.spawn(Node { column_gap: px(12), width: percent(100), justify_content: JustifyContent::SpaceBetween, ..default() }).with_children(|p| {
+                p.spawn(caps(name, 11.0, if done { GOLD } else { INK }));
+                p.spawn(caps(if done { "DONE".to_string() } else { format!("{have} / {target}") }, 11.0, if done { GOLD } else { DIM }));
+            });
+        }
     });
 }
 

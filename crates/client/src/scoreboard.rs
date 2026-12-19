@@ -4,7 +4,10 @@ use kickback_sim::{
     rules::{self, MAX_PER_TEAM},
 };
 
-use crate::{LocalPlayer, Sim};
+use crate::{
+    LocalPlayer, Sim,
+    progress::{self, Profile, Round},
+};
 
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
 const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
@@ -17,8 +20,9 @@ const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
 const BACKDROP: Color = Color::srgba(0.02, 0.025, 0.03, 0.6);
 const SHADOW: TextShadow = TextShadow { offset: Vec2::new(0.0, 1.5), color: Color::srgba(0.0, 0.0, 0.0, 0.6) };
 
-const COLUMN_WIDTH: f32 = 470.0;
+const COLUMN_WIDTH: f32 = 510.0;
 const STAT_WIDTH: f32 = 58.0;
+const RANK_WIDTH: f32 = 34.0;
 const ROW_HEIGHT: f32 = 32.0;
 const OPEN_TIME: f32 = 0.16;
 const CLOSE_TIME: f32 = 0.12;
@@ -53,7 +57,7 @@ fn setup(mut commands: Commands) {
             flex_direction: FlexDirection::Column,
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            row_gap: px(36),
+            row_gap: px(24),
             display: Display::None,
             ..default()
         },
@@ -75,6 +79,7 @@ fn show(
     mut board_open: ResMut<ScoreboardOpen>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
+    (profile, round): (Res<Profile>, Res<Round>),
     board: Single<(Entity, &mut Board, &mut Node, &mut BackgroundColor)>,
 ) {
     let (entity, mut board, mut node, mut backdrop) = board.into_inner();
@@ -98,7 +103,7 @@ fn show(
     // Rebuilt every frame while open: a few dozen nodes, and no state to keep in sync.
     commands.entity(entity).despawn_children().with_children(|p| {
         if match_over {
-            p.spawn(UiTransform::from_translation(rise)).with_children(|p| result(p, w));
+            p.spawn((Node::default(), UiTransform::from_translation(rise))).with_children(|p| result(p, w));
         }
         p.spawn((Node { column_gap: px(40), ..default() }, UiTransform::from_translation(rise))).with_children(|p| {
             for team in [Team::Red, Team::Blue] {
@@ -112,6 +117,10 @@ fn show(
                 .with_children(|p| column(p, w, team, &players, me.0));
             }
         });
+        // The round's XP card sits under the teams, not on top of them.
+        if w.round_over_in > 0.0 {
+            p.spawn((Node::default(), UiTransform::from_translation(rise))).with_children(|p| progress::round_summary(p, &profile, &round));
+        }
     });
 }
 
@@ -134,8 +143,8 @@ fn result(p: &mut ChildSpawnerCommands, world: &kickback_sim::World) {
     let [red, blue] = world.score;
     p.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(10), ..default() }).with_children(|p| {
         p.spawn(caps("MATCH OVER", 14.0, DIM, 4.0));
-        p.spawn(caps(format!("{name} WIN"), 64.0, accent, 3.0));
-        p.spawn(text(format!("{red}  :  {blue}"), 80.0, INK));
+        p.spawn(caps(format!("{name} WIN"), 48.0, accent, 3.0));
+        p.spawn(text(format!("{red}  :  {blue}"), 56.0, INK));
         p.spawn(caps(format!("NEW MATCH IN {:.0}", world.round_over_in.ceil()), 13.0, FAINT, 2.4));
     });
 }
@@ -156,6 +165,7 @@ fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team,
             p.spawn(text(score.to_string(), 56.0, INK));
         });
     p.spawn(Node { padding: UiRect::new(px(38), px(8), px(0), px(0)), margin: UiRect::top(px(12)), ..row_node() }).with_children(|p| {
+        p.spawn((Node { width: px(RANK_WIDTH), margin: UiRect::right(px(10)), ..default() }, children![caps("RANK", 11.0, FAINT, 1.6)]));
         p.spawn((Node { flex_grow: 1.0, ..default() }, children![caps("PLAYER", 11.0, FAINT, 1.6)]));
         for label in ["SCORE", "K", "D", "PING"] {
             p.spawn(stat_cell(caps(label, 11.0, FAINT, 1.6)));
@@ -167,9 +177,14 @@ fn column(p: &mut ChildSpawnerCommands, world: &kickback_sim::World, team: Team,
         p.spawn((row_node(), BackgroundColor(if mine { accent.with_alpha(0.08) } else { stripe })))
             .with_children(|p| {
                 p.spawn((Node { width: px(2), height: percent(100), margin: UiRect::right(px(10)), ..default() }, BackgroundColor(if mine { accent } else { Color::NONE })));
-                p.spawn(Node { flex_grow: 1.0, align_items: AlignItems::Baseline, column_gap: px(10), ..default() })
+                p.spawn(Node { flex_grow: 1.0, align_items: AlignItems::Center, column_gap: px(10), ..default() })
                     .with_children(|p| {
                         p.spawn((Node { width: px(16), ..default() }, children![text((rank + 1).to_string(), 12.0, FAINT)]));
+                        p.spawn(Node { width: px(RANK_WIDTH), ..default() }).with_children(|p| {
+                            if soldier.rank > 0 {
+                                p.spawn(progress::rank_badge(soldier.rank, 11.0));
+                            }
+                        });
                         p.spawn(text(soldier.name.clone(), 17.0, INK));
                         if soldier.is_bot {
                             p.spawn(caps("BOT", 10.0, FAINT, 1.6));

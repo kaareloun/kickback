@@ -171,6 +171,35 @@ pub struct NearMiss {
     pub closeness: f32,
 }
 
+/// How pinned down the local player is by near misses. The HUD, the screen pass and the heartbeat read it.
+#[derive(Resource, Default)]
+pub struct Suppression {
+    /// 0..1, eased so a single burst builds up over a few rounds instead of in one frame.
+    pub level: f32,
+    /// Jumps on each near miss and fades in a fifth of a second: the snap of a bullet going past.
+    pub snap: f32,
+    charge: f32,
+    /// Seconds before the charge starts to fade. Each near miss starts it again.
+    hold: f32,
+}
+
+fn suppression(mut near_misses: MessageReader<NearMiss>, time: Res<Time>, mut sup: ResMut<Suppression>) {
+    let dt = time.delta_secs();
+    sup.hold -= dt;
+    if sup.hold <= 0.0 {
+        sup.charge = (sup.charge - 0.45 * dt).max(0.0);
+    }
+    sup.snap = (sup.snap - 5.0 * dt).max(0.0);
+    for miss in near_misses.read() {
+        sup.charge = (sup.charge + 0.08 + 0.17 * miss.closeness).min(1.4);
+        sup.hold = 0.8;
+        sup.snap = sup.snap.max(0.4 + 0.6 * miss.closeness);
+    }
+    let target = sup.charge.min(1.0);
+    let rate = if target > sup.level { 8.0 } else { 2.5 };
+    sup.level += (target - sup.level) * (1.0 - (-rate * dt).exp());
+}
+
 /// Follows each bullet from tick to tick, so a fast one cannot skip past the head between two ticks.
 fn near_misses(
     sim: Res<Sim>,
@@ -198,6 +227,8 @@ fn near_misses(
                 if d < NEAR_MISS {
                     let closeness = 1.0 - d / NEAR_MISS;
                     shake.trauma += 0.07 * closeness;
+                    // Flinch away from the bullet.
+                    shake.punch((ear - closest).normalize_or_zero() * 10.0 * closeness);
                     out.write(NearMiss { pos: closest, closeness });
                     None
                 } else {
@@ -269,8 +300,10 @@ fn main() {
         .insert_resource(LocalPlayer(me))
         .insert_resource(Time::<Fixed>::from_hz(TICK_HZ as f64))
         .init_resource::<PrevPositions>()
+        .init_resource::<Suppression>()
         .insert_resource(graphics::Graphics::load())
         .add_systems(FixedUpdate, near_misses.after(TickSet::Step))
+        .add_systems(Update, suppression)
         .add_message::<SimEvent>()
         .add_message::<NearMiss>()
         .add_message::<Scatter>()

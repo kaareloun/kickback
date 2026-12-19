@@ -23,6 +23,8 @@ const FIRE_RELEASE: Duration = Duration::from_millis(100);
 const STATUS_EVERY: Duration = Duration::from_secs(30);
 /// Short, so a deploy that stops the server loses at most a few seconds of points.
 const BOARD_SAVE_EVERY: Duration = Duration::from_secs(10);
+/// Ranks come from the player's own game. Higher is surely made up, and too wide for the scoreboard.
+const MAX_RANK: u16 = 999;
 /// Inputs waiting for their tick. More than this adds lag, so the oldest are dropped.
 /// The landing page. style.css is built from input.css and the classes in index.html with the Tailwind CLI:
 /// `tailwindcss -i input.css -o style.css --minify`.
@@ -354,7 +356,7 @@ async fn game_loop(mut rx: mpsc::Receiver<ToGame>, seed: u64, board_json: BoardJ
         let list: Vec<PlayerInfo> = world
             .soldiers
             .iter()
-            .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot })
+            .map(|s| PlayerInfo { id: s.id, name: s.name.clone(), team: s.team, kills: s.kills, deaths: s.deaths, score: s.score, is_bot: s.is_bot, rank: s.rank })
             .collect();
         let list_changed = list != last_list;
         let list_msg = net::encode_server(&ServerMsg::PlayerList(list.clone()));
@@ -450,6 +452,11 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
         }
         (ClientMsg::Banner(edit), Some(id)) => {
             rules::edit_banner(world, id, edit);
+        }
+        (ClientMsg::Rank { rank }, Some(id)) => {
+            if let Some(s) = world.soldier_mut(id) {
+                s.rank = rank.min(MAX_RANK);
+            }
         }
         (ClientMsg::Equip { slot, style }, Some(id)) => {
             if let Some(&slot) = shop::Slot::ALL.get(slot as usize) {

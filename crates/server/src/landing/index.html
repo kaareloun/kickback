@@ -200,12 +200,24 @@
       tab.classList.toggle("bg-rust", on);
       tab.classList.toggle("bg-surface", !on);
     });
-    rows.replaceChildren(...board[shown].map(([name, points, kills], i) => {
+    // Same colours as the rank badge in the game: steel, bronze, silver, gold.
+    const tier = (rank) => rank >= 20 ? "238 189 92" : rank >= 10 ? "204 214 230" : rank >= 5 ? "209 135 84" : "140 153 168";
+    rows.replaceChildren(...board[shown].map(([name, points, kills, rank], i) => {
       const row = document.createElement("li");
-      row.className = "flex items-baseline justify-between py-3";
+      row.className = "flex items-center justify-between py-3";
       const who = document.createElement("span");
-      who.className = "text-subtle";
-      who.textContent = `${i + 1}. ${name}`;
+      who.className = "flex items-center gap-3 text-subtle";
+      who.append(`${i + 1}.`);
+      if (rank > 0) {
+        const badge = document.createElement("span");
+        const rgb = tier(rank);
+        badge.className = "min-w-8 rounded px-1.5 text-center font-mono text-xs";
+        badge.style.cssText = `color: rgb(${rgb}); background: rgb(${rgb} / 0.18)`;
+        badge.title = `Rank ${rank}`;
+        badge.textContent = rank;
+        who.append(badge);
+      }
+      who.append(name);
       const score = document.createElement("span");
       score.className = "font-mono text-sm";
       score.textContent = `${points} pts  ${kills} kills`;

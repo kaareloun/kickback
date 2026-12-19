@@ -206,6 +206,8 @@ pub struct Soldier {
     pub deaths: u32,
     /// Points for the scoreboard: kills, FOB captures and suppressed enemies.
     pub score: u32,
+    /// The player's rank, sent by their own game. 0 for bots and unknown.
+    pub rank: u16,
     /// How pinned down by near misses this soldier is. It pays the shooter at 1, then must fall below 1 to pay again.
     pub pinned: f32,
     pub last_attacker: Option<PlayerId>,
@@ -486,6 +488,7 @@ impl World {
             kills: 0,
             deaths: 0,
             score: 0,
+            rank: 0,
             last_attacker: None,
             pinned: 0.0,
             input: Input::default(),

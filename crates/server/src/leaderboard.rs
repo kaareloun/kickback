@@ -1,4 +1,4 @@
-//! Points of human players by name and day, for the daily, weekly and all-time tables on the landing page.
+//! Points of human players by name and day, and their best rank, for the daily, weekly and all-time tables on the landing page.
 //! Kept in `leaderboard.tsv` in `$KICKBACK_DATA`, else in `$XDG_DATA_HOME/kickback` or `~/.local/share/kickback`.
 
 use std::collections::HashMap;
@@ -20,6 +20,8 @@ pub struct Tally {
 pub struct Leaderboard {
     /// (UTC day number, player name) to what they scored that day.
     days: HashMap<(u64, String), Tally>,
+    /// The best rank each name has shown.
+    ranks: HashMap<String, u16>,
     /// The score and kills each soldier had when last seen, so only new points count.
     seen: HashMap<PlayerId, (u32, u32)>,
     path: Option<PathBuf>,
@@ -40,6 +42,12 @@ impl Leaderboard {
         let mut board = Leaderboard { path, ..Default::default() };
         let Some(text) = board.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else { return board };
         for line in text.lines() {
+            if let Some((rank, name)) = line.strip_prefix("rank\t").and_then(|l| l.split_once('\t'))
+                && let Ok(rank) = rank.parse()
+            {
+                board.ranks.insert(name.to_string(), rank);
+                continue;
+            }
             let mut f = line.splitn(4, '\t');
             let (Some(day), Some(points), Some(kills), Some(name)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
             if let (Ok(day), Ok(points), Ok(kills)) = (day.parse(), points.parse(), kills.parse()) {
@@ -52,6 +60,12 @@ impl Leaderboard {
     /// Counts what humans scored since the last call. A score that went down (a new match) starts over.
     pub fn observe(&mut self, world: &World, day: u64) {
         for s in world.soldiers.iter().filter(|s| !s.is_bot) {
+            // The file keeps one row per line, fields split by tabs.
+            let name = s.name.replace(['\t', '\n', '\r'], " ");
+            if s.rank > self.ranks.get(&name).copied().unwrap_or(0) {
+                self.ranks.insert(name.clone(), s.rank);
+                self.dirty = true;
+            }
             let (score, kills) = self.seen.get(&s.id).copied().unwrap_or((0, 0));
             let since = |now: u32, before: u32| if now < before { now } else { now - before };
             let (new_points, new_kills) = (since(s.score, score), since(s.kills, kills));
@@ -59,8 +73,7 @@ impl Leaderboard {
             if new_points + new_kills == 0 {
                 continue;
             }
-            // The file keeps one row per line, fields split by tabs.
-            let t = self.days.entry((day, s.name.replace(['\t', '\n', '\r'], " "))).or_default();
+            let t = self.days.entry((day, name)).or_default();
             t.points += new_points;
             t.kills += new_kills;
             self.dirty = true;
@@ -71,7 +84,8 @@ impl Leaderboard {
     pub fn save(&mut self) {
         self.dirty = false;
         let Some(path) = &self.path else { return };
-        let text: String = self.days.iter().map(|((day, name), t)| format!("{day}\t{}\t{}\t{name}\n", t.points, t.kills)).collect();
+        let mut text: String = self.days.iter().map(|((day, name), t)| format!("{day}\t{}\t{}\t{name}\n", t.points, t.kills)).collect();
+        text.extend(self.ranks.iter().map(|(name, rank)| format!("rank\t{rank}\t{name}\n")));
         // Written beside it first, so a crash mid-write leaves the old file whole.
         let fresh = path.with_extension("tsv.new");
         if let Err(e) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&fresh, text)).and_then(|_| std::fs::rename(&fresh, path)) {
@@ -95,20 +109,25 @@ impl Leaderboard {
         rows
     }
 
-    /// `{"today":[[name,points,kills],...],"week":[...],"all":[...]}`.
+    /// The best rank seen for this name, 0 if none.
+    fn rank(&self, name: &str) -> u16 {
+        self.ranks.get(name).copied().unwrap_or(0)
+    }
+
+    /// `{"today":[[name,points,kills,rank],...],"week":[...],"all":[...]}`.
     pub fn json(&self, today: u64) -> String {
         let rows = |days| {
-            let rows: Vec<String> = self.table(today, days).iter().map(|(name, t)| format!("[{},{},{}]", quote(name), t.points, t.kills)).collect();
+            let rows: Vec<String> = self.table(today, days).iter().map(|(name, t)| format!("[{},{},{},{}]", quote(name), t.points, t.kills, self.rank(name))).collect();
             rows.join(",")
         };
         format!("{{\"today\":[{}],\"week\":[{}],\"all\":[{}]}}", rows(Some(1)), rows(Some(7)), rows(None))
     }
 
-    /// One `table\tpoints\tkills\tname` line per row, table `today`, `week` or `all`. Names hold no tabs or newlines.
+    /// One `table\tpoints\tkills\trank\tname` line per row, table `today`, `week` or `all`. Names hold no tabs or newlines.
     pub fn lines(&self, today: u64) -> String {
         [("today", Some(1)), ("week", Some(7)), ("all", None)]
             .into_iter()
-            .flat_map(|(table, days)| self.table(today, days).into_iter().map(move |(name, t)| format!("{table}\t{}\t{}\t{name}\n", t.points, t.kills)))
+            .flat_map(|(table, days)| self.table(today, days).into_iter().map(move |(name, t)| format!("{table}\t{}\t{}\t{}\t{name}\n", t.points, t.kills, self.rank(&name))))
             .collect()
     }
 }
@@ -139,7 +158,7 @@ mod tests {
         world.add_player("Bot", true);
         let mut board = Leaderboard::default();
         for s in &mut world.soldiers {
-            (s.score, s.kills) = (5, 2);
+            (s.score, s.kills, s.rank) = (5, 2, 7);
         }
         board.observe(&world, 10);
         board.observe(&world, 10);
@@ -149,8 +168,8 @@ mod tests {
         board.observe(&world, 20);
         assert_eq!(board.table(20, Some(7))[0].1.points, 3, "day 10 is out of the week");
         assert_eq!(board.table(20, None)[0].1.points, 8);
-        assert!(board.json(20).starts_with("{\"today\":[[\"Ann\",3,0]]"));
-        assert!(board.lines(20).starts_with("today\t3\t0\tAnn\nweek\t3\t0\tAnn\nall\t8\t2\tAnn\n"));
+        assert!(board.json(20).starts_with("{\"today\":[[\"Ann\",3,0,7]]"));
+        assert!(board.lines(20).starts_with("today\t3\t0\t7\tAnn\nweek\t3\t0\t7\tAnn\nall\t8\t2\t7\tAnn\n"));
     }
 
     #[test]
@@ -158,9 +177,11 @@ mod tests {
         let path = std::env::temp_dir().join(format!("kickback-board-{}.tsv", std::process::id()));
         let mut board = Leaderboard::load(Some(path.clone()));
         board.days.insert((3, "a\"b c".to_string()), Tally { points: 7, kills: 1 });
+        board.ranks.insert("a\"b c".to_string(), 12);
         board.save();
         let back = Leaderboard::load(Some(path.clone()));
         let _ = std::fs::remove_file(path);
         assert_eq!(back.table(3, None), board.table(3, None));
+        assert_eq!(back.rank("a\"b c"), 12);
     }
 }

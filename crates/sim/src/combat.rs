@@ -52,6 +52,8 @@ pub fn step(world: &mut World) {
 const PIN_REACH: f32 = 90.0;
 const PIN_PER_MISS: f32 = 0.2;
 const PIN_FADE: f32 = 0.35;
+/// A pinned soldier shoots wider, by up to this much more spread.
+const PINNED_SPREAD: f32 = 0.6;
 /// Paid to the shooter who pins an enemy down.
 pub const SUPPRESS_SCORE: u32 = 1;
 
@@ -157,7 +159,7 @@ fn fire(world: &mut World) {
             w.cooldown += stats.fire_interval;
             w.heat += w.kind.heat_per_shot();
             w.overheated = w.heat >= 1.0;
-            let spread = stats.spread * (1.0 + s.vel.length() / 300.0) * spread_mult;
+            let spread = stats.spread * (1.0 + s.vel.length() / 300.0) * spread_mult * (1.0 + PINNED_SPREAD * s.pinned.min(1.0));
             if let Some(blast) = &stats.blast {
                 let jitter = (rng.f32() * 2.0 - 1.0) * spread;
                 let (pos, vel) = if w.kind == WeaponKind::Mortar {

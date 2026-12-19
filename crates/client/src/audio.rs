@@ -7,7 +7,7 @@ use fastrand::Rng;
 use kickback_sim::{Event, HitZone, PlayerId, Vec2, WeaponKind, artillery, map::Material};
 
 use crate::{
-    LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, TickSet,
+    LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, Suppression, TickSet,
     callout::{Callout, Tone},
     camera::FreeLook,
     weather::Weather,
@@ -145,7 +145,7 @@ fn play_sounds(
     (weather, mut sky): (Res<Weather>, Local<(f32, u64, f32)>),
     time: Res<Time>,
     mut next_whiz: Local<f32>,
-    mut heartbeat: Local<i64>,
+    (mut heartbeat, sup): (Local<i64>, Res<Suppression>),
     // When the next far-off fight and the next siren are due.
     (mut next_distant, mut fired_shells): (Local<(f32, f32)>, Local<Vec<Vec2>>),
     mut seen_rubble: Local<Option<usize>>,
@@ -343,8 +343,10 @@ fn play_sounds(
     let beat_index = ((time.elapsed_secs_wrapped() * 7.5 - std::f32::consts::FRAC_PI_2) / std::f32::consts::TAU).floor() as i64;
     if beat_index != *heartbeat {
         *heartbeat = beat_index;
-        if let Some(s) = world.soldier(me.0).filter(|s| s.alive && s.health < LOW_HEALTH) {
-            play(Sfx::Heart, ear, 0.35 + 0.5 * (1.0 - s.health / LOW_HEALTH));
+        // Pinned down, the heart pounds too.
+        if let Some(s) = world.soldier(me.0).filter(|s| s.alive && (s.health < LOW_HEALTH || sup.level > 0.6)) {
+            let hurt = (1.0 - s.health / LOW_HEALTH).max(0.0);
+            play(Sfx::Heart, ear, (0.35 + 0.5 * hurt).max(0.25 + 0.3 * sup.level));
         }
     }
     // Several blocks falling at once is a building coming down.
