@@ -232,7 +232,7 @@ fn explode(world: &mut World, g: &Grenade) {
         if s.health <= 0.0 {
             // A thrower who kills himself gets no kill and no spree point.
             let killer = (s.id != g.owner).then_some(g.owner);
-            crate::combat::kill(world, i, killer, g.weapon, None, Vec2::ZERO);
+            crate::combat::kill(world, i, killer, g.weapon, None, g.weapon.is_none().then_some(crate::Cause::Grenade), Vec2::ZERO);
         }
     }
     world.map.hit(&[TerrainHit { pos: g.pos, radius: radius * CRATER_SHARE, power: BLAST_POWER }]);

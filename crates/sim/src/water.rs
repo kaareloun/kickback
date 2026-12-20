@@ -191,7 +191,7 @@ pub fn update(world: &mut World) {
         if s.under_water > BREATH {
             s.health -= DROWN_DAMAGE * DT;
             if s.health <= 0.0 {
-                crate::combat::kill(world, i, None, None, None, Vec2::ZERO);
+                crate::combat::kill(world, i, None, None, None, Some(crate::Cause::Drowned), Vec2::ZERO);
             }
         }
     }

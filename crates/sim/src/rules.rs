@@ -478,10 +478,10 @@ mod tests {
         let (mut world, a, _) = duel();
         assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Ak), Ok(()));
         let i = world.soldiers.iter().position(|s| s.id == a).unwrap();
-        crate::combat::kill(&mut world, i, None, None, None, Vec2::ZERO);
+        crate::combat::kill(&mut world, i, None, None, None, None, Vec2::ZERO);
         spawn(&mut world, i);
         assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Ak, "the dropped gun comes back");
-        crate::combat::kill(&mut world, i, None, None, None, Vec2::ZERO);
+        crate::combat::kill(&mut world, i, None, None, None, None, Vec2::ZERO);
         assert_eq!(crate::shop::buy_weapon(&mut world, a, WeaponKind::Sniper), Ok(()));
         spawn(&mut world, i);
         assert_eq!(world.soldiers[i].weapon.kind, WeaponKind::Sniper);
@@ -572,7 +572,7 @@ mod tests {
         world.territory = [1.0, 1.0, 0.0, -1.0, -1.0];
         world.soldier_mut(a).unwrap().weapon = WeaponState::new(WeaponKind::Rifle);
         let i = world.soldiers.iter().position(|s| s.id == a).unwrap();
-        crate::combat::kill(&mut world, i, Some(d), None, None, Vec2::ZERO);
+        crate::combat::kill(&mut world, i, Some(d), None, None, None, Vec2::ZERO);
         world.soldier_mut(a).unwrap().input.fire = true;
         for _ in 0..(RESPAWN_SECONDS / DT) as u32 - 1 {
             update(&mut world);
@@ -652,7 +652,7 @@ mod tests {
         (m.alive, m.new_joiner, m.pos, m.grounded) = (true, false, at + Vec2::new(20.0, 0.0), true);
         world.soldier_mut(a).unwrap().weapon = WeaponState::new(WeaponKind::Ak);
         let i = world.soldiers.iter().position(|s| s.id == a).unwrap();
-        crate::combat::kill(&mut world, i, None, None, None, Vec2::ZERO);
+        crate::combat::kill(&mut world, i, None, None, None, None, Vec2::ZERO);
         for _ in 0..30 {
             crate::drops::step(&mut world);
         }

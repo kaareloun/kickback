@@ -125,7 +125,7 @@ fn land(world: &mut World, pos: Vec2, caller: Option<PlayerId>) {
         if s.health <= 0.0 {
             // A spectator has no team, so every kill is theirs.
             let killer = caller.filter(|_| caller_team != Some(s.team));
-            crate::combat::kill(world, i, killer, None, None, ((center - pos).normalize_or(Vec2::Y) + Vec2::Y * 0.5) * 1700.0 * near);
+            crate::combat::kill(world, i, killer, None, None, Some(crate::Cause::Artillery), ((center - pos).normalize_or(Vec2::Y) + Vec2::Y * 0.5) * 1700.0 * near);
         }
     }
     // It breaks what is near the hit: a shell on a roof takes the top floor, not the whole house.

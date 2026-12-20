@@ -7,7 +7,7 @@ use bevy::{
 use std::collections::HashMap;
 
 use kickback_sim::{
-    Event, GrenadeKind, HitZone, MAX_HEALTH, PlayerId, Team, WeaponKind,
+    Cause, Event, GrenadeKind, HitZone, MAX_HEALTH, PlayerId, Team, WeaponKind,
     rules::{self, MAX_SPREE, STRIKE_COST},
 };
 
@@ -661,7 +661,7 @@ fn read_events(
                     });
                 });
             }
-            Event::Killed { victim, killer, weapon, zone, .. } => {
+            Event::Killed { victim, killer, weapon, zone, cause: died, .. } => {
                 if killer == Some(me.0) && victim != me.0 {
                     flash.kill = KILL_TIME;
                     flash.headshot = zone == Some(HitZone::Head);
@@ -670,15 +670,18 @@ fn read_events(
                 let Some((victim_name, victim_color)) = name(victim) else { continue };
                 let mine = victim == me.0 || killer == Some(me.0);
                 let killer = killer.filter(|&k| k != victim).and_then(name);
-                let cause = match weapon {
-                    Some(w) => w.stats().name.to_uppercase(),
-                    None if killer.is_some() => "ARTILLERY".to_string(),
-                    None => "BOUNDS".to_string(),
+                let cause = match (weapon, died) {
+                    (Some(w), _) => w.stats().name.to_uppercase(),
+                    (None, Some(Cause::Grenade)) => "GRENADE".to_string(),
+                    (None, Some(Cause::Artillery)) => "ARTILLERY".to_string(),
+                    (None, Some(Cause::Bleeding)) => "BLED OUT".to_string(),
+                    (None, Some(Cause::Drowned)) => "DROWNED".to_string(),
+                    (None, None) => "BOUNDS".to_string(),
                 };
                 if victim == me.0 {
                     let how = if zone == Some(HitZone::Head) { "HEADSHOT" } else { "KILLED" };
-                    // Grenades and shells carry no weapon, so they get no "WITH".
-                    let with = weapon.map_or(String::new(), |_| format!(" WITH {cause}"));
+                    let armed = weapon.is_some() || matches!(died, Some(Cause::Grenade | Cause::Artillery));
+                    let with = if armed { format!(" WITH {cause}") } else { String::new() };
                     flash.killed_by = killer.as_ref().map(|(n, c)| (format!("{how} BY {n}{with}"), *c));
                 }
                 let accent = killer.as_ref().map_or(victim_color, |k| k.1);

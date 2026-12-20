@@ -71,6 +71,15 @@ impl Team {
     }
 }
 
+/// What killed a soldier when no gun did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Grenade,
+    Artillery,
+    Bleeding,
+    Drowned,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitZone {
     Head,
@@ -321,7 +330,7 @@ pub enum Event {
     Impact { pos: Vec2, normal: Vec2, weapon: WeaponKind },
     Hit { victim: PlayerId, attacker: PlayerId, pos: Vec2, dir: Vec2, zone: HitZone, damage: f32 },
     Bleed { victim: PlayerId, pos: Vec2 },
-    Killed { victim: PlayerId, killer: Option<PlayerId>, weapon: Option<WeaponKind>, zone: Option<HitZone>, pos: Vec2, vel: Vec2 },
+    Killed { victim: PlayerId, killer: Option<PlayerId>, weapon: Option<WeaponKind>, zone: Option<HitZone>, cause: Option<Cause>, pos: Vec2, vel: Vec2 },
     Spawned { id: PlayerId, pos: Vec2 },
     ReloadStarted { id: PlayerId },
     Jumped { id: PlayerId },

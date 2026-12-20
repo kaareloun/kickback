@@ -178,7 +178,7 @@ fn spawn_ragdolls(
     let mut live: Vec<(Entity, u64)> = ragdolls.iter().map(|(e, r)| (e, r.serial)).collect();
     let mut budget = MAX_DRIPS.saturating_sub(drips.iter().len());
     for event in &events {
-        let Event::Killed { victim, killer, weapon, zone, pos, vel } = **event else { continue };
+        let Event::Killed { victim, killer, weapon, zone, pos, vel, .. } = **event else { continue };
         let Some((_, pose)) = rigs.iter().find(|(r, _)| r.id == victim) else { continue };
         let Some(soldier) = sim.0.soldier(victim) else { continue };
         if pose.facing == 0.0 {

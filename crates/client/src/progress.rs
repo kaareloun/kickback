@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use bevy::{prelude::*, text::LetterSpacing};
 use kickback_sim::{
-    Event, HitZone, MAX_HEALTH, PlayerId, WeaponKind,
+    Cause, Event, HitZone, MAX_HEALTH, PlayerId, WeaponKind,
     rules,
     shop::{Cosmetic, Slot},
 };
@@ -335,7 +335,7 @@ fn award(
     profile.roll_day();
     for SimEvent(event) in events.read() {
         match *event {
-            Event::Killed { victim, killer, weapon, zone, pos, .. } => {
+            Event::Killed { victim, killer, weapon, zone, cause, pos, .. } => {
                 let victim_streak = track.streaks.remove(&victim).unwrap_or(0);
                 if victim == me.0 {
                     track.chain = 0;
@@ -359,9 +359,9 @@ fn award(
                 track.chain = if track.chain_age < CHAIN_SECONDS { track.chain + 1 } else { 1 };
                 track.chain_age = 0.0;
                 let head = zone == Some(HitZone::Head);
-                // Only artillery kills have a killer and no weapon.
-                let label = match (weapon, head) {
-                    (None, _) => "ARTILLERY KILL",
+                let label = match (cause, head) {
+                    (Some(Cause::Artillery), _) => "ARTILLERY KILL",
+                    (Some(Cause::Grenade), _) => "GRENADE KILL",
                     (_, true) => "HEADSHOT KILL",
                     _ => "ENEMY KILLED",
                 };

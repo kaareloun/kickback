@@ -93,7 +93,7 @@ mod tests {
         world.soldier_mut(a).unwrap().weapon = WeaponState::new(WeaponKind::Sniper);
         world.soldier_mut(b).unwrap().weapon = WeaponState::new(WeaponKind::Smg);
         let i = world.soldiers.iter().position(|s| s.id == a).unwrap();
-        crate::combat::kill(&mut world, i, None, None, None, Vec2::ZERO);
+        crate::combat::kill(&mut world, i, None, None, None, None, Vec2::ZERO);
         for _ in 0..60 {
             step(&mut world);
         }

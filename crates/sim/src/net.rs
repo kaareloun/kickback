@@ -2,7 +2,7 @@
 
 use std::f32::consts::TAU;
 
-use crate::{Bounds, map::TerrainHit, Bullet, Event, Grenade, GrenadeKind, HitZone, Input, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
+use crate::{Bounds, Cause, map::TerrainHit, Bullet, Event, Grenade, GrenadeKind, HitZone, Input, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
 
 pub const MAX_SOLDIERS: usize = 64;
 pub const MAX_BULLETS: usize = 512;
@@ -28,7 +28,7 @@ const RECOIL_SCALE: f32 = 256.0;
 const TIME_SCALE: f32 = 60.0;
 
 /// Goes up whenever the wire format changes. The server turns away clients with another one.
-pub const PROTOCOL: u16 = 18;
+pub const PROTOCOL: u16 = 19;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
@@ -955,10 +955,10 @@ fn write_event(w: &mut Writer, e: &Event) {
             w.var(*victim);
             w.pos(*pos);
         }
-        Event::Killed { victim, killer, weapon, zone, pos, vel } => {
+        Event::Killed { victim, killer, weapon, zone, cause, pos, vel } => {
             w.u8(4);
             w.var(*victim);
-            w.u8(killer.is_some() as u8 | (weapon.is_some() as u8) << 1 | (zone.is_some() as u8) << 2);
+            w.u8(killer.is_some() as u8 | (weapon.is_some() as u8) << 1 | (zone.is_some() as u8) << 2 | (cause.is_some() as u8) << 3);
             if let Some(k) = killer {
                 w.var(*k);
             }
@@ -967,6 +967,9 @@ fn write_event(w: &mut Writer, e: &Event) {
             }
             if let Some(z) = zone {
                 w.u8(*z as u8);
+            }
+            if let Some(c) = cause {
+                w.u8(*c as u8);
             }
             w.pos(*pos);
             w.vel(*vel);
@@ -1076,7 +1079,7 @@ fn read_event(r: &mut Reader) -> Res<Event> {
         4 => {
             let victim = r.var()?;
             let has = r.u8()?;
-            if has > 7 {
+            if has > 15 {
                 return Err(DecodeError);
             }
             Event::Killed {
@@ -1084,6 +1087,7 @@ fn read_event(r: &mut Reader) -> Res<Event> {
                 killer: if has & 1 != 0 { Some(r.var()?) } else { None },
                 weapon: if has & 2 != 0 { Some(r.weapon()?) } else { None },
                 zone: if has & 4 != 0 { Some(r.zone()?) } else { None },
+                cause: if has & 8 != 0 { Some(r.cause()?) } else { None },
                 pos: r.pos()?,
                 vel: r.vel()?,
             }
@@ -1251,6 +1255,15 @@ impl Reader<'_> {
             _ => Err(DecodeError),
         }
     }
+    fn cause(&mut self) -> Res<Cause> {
+        match self.u8()? {
+            0 => Ok(Cause::Grenade),
+            1 => Ok(Cause::Artillery),
+            2 => Ok(Cause::Bleeding),
+            3 => Ok(Cause::Drowned),
+            _ => Err(DecodeError),
+        }
+    }
     fn zone(&mut self) -> Res<HitZone> {
         match self.u8()? {
             0 => Ok(HitZone::Head),
@@ -1338,8 +1351,8 @@ mod tests {
             Event::Impact { pos: Vec2::ZERO, normal: Vec2::Y, weapon: WeaponKind::Rifle },
             Event::Hit { victim: 1, attacker: 300, pos: Vec2::ONE, dir: Vec2::NEG_X, zone: HitZone::Legs, damage: 47.5 },
             Event::Bleed { victim: 1, pos: Vec2::ONE },
-            Event::Killed { victim: 1, killer: Some(300), weapon: None, zone: Some(HitZone::Head), pos: Vec2::ONE, vel: Vec2::new(-400.0, 250.0) },
-            Event::Killed { victim: 2, killer: None, weapon: None, zone: None, pos: Vec2::ONE, vel: Vec2::ZERO },
+            Event::Killed { victim: 1, killer: Some(300), weapon: None, zone: Some(HitZone::Head), cause: Some(Cause::Grenade), pos: Vec2::ONE, vel: Vec2::new(-400.0, 250.0) },
+            Event::Killed { victim: 2, killer: None, weapon: None, zone: None, cause: None, pos: Vec2::ONE, vel: Vec2::ZERO },
             Event::Spawned { id: 7, pos: Vec2::new(3000.0, 120.0) },
             Event::ReloadStarted { id: 7 },
             Event::Jumped { id: 7 },
@@ -1355,7 +1368,7 @@ mod tests {
         assert!(matches!(back[14], Event::Suppressed { by: 4, victim: 70001 }));
         assert!(matches!(back[11], Event::StrikeCalled { .. }));
         assert!(matches!(back[13], Event::RoundOver { winner: Team::Blue }));
-        assert!(matches!(back[4], Event::Killed { killer: Some(300), weapon: None, zone: Some(HitZone::Head), .. }));
+        assert!(matches!(back[4], Event::Killed { killer: Some(300), weapon: None, zone: Some(HitZone::Head), cause: Some(Cause::Grenade), .. }));
 
         let players = vec![
             PlayerInfo { id: 1, name: "Ann".into(), team: Team::Blue, kills: 12, deaths: 3, score: 20, is_bot: false, rank: 14 },

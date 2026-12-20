@@ -375,7 +375,7 @@ fn hit(world: &mut World, i: usize, b: &Bullet, zone: HitZone, pos: Vec2) {
     s.last_attacker = Some(b.owner);
     world.events.push(Event::Hit { victim: s.id, attacker: b.owner, pos, dir, zone, damage });
     if s.health <= 0.0 {
-        kill(world, i, Some(b.owner), Some(b.kind), Some(zone), dir * (damage * 3.0).min(500.0));
+        kill(world, i, Some(b.owner), Some(b.kind), Some(zone), None, dir * (damage * 3.0).min(500.0));
     }
 }
 
@@ -392,12 +392,12 @@ fn bleed(world: &mut World) {
         }
         if s.health <= 0.0 {
             let killer = s.last_attacker;
-            kill(world, i, killer, None, None, Vec2::ZERO);
+            kill(world, i, killer, None, None, Some(crate::Cause::Bleeding), Vec2::ZERO);
         }
     }
 }
 
-pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon: Option<WeaponKind>, zone: Option<HitZone>, push: Vec2) {
+pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon: Option<WeaponKind>, zone: Option<HitZone>, cause: Option<crate::Cause>, push: Vec2) {
     let v = &mut world.soldiers[i];
     v.alive = false;
     v.bleed = 0.0;
@@ -418,7 +418,7 @@ pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon
         k.spree = (k.spree + 1).min(crate::rules::MAX_SPREE);
     }
     crate::emplacements::leave(world, i);
-    world.events.push(Event::Killed { victim, killer, weapon, zone, pos, vel });
+    world.events.push(Event::Killed { victim, killer, weapon, zone, cause, pos, vel });
     // The body lies where teammates can reach it to revive.
     world.soldiers[i].pos = crate::rules::resting_point(&world.map, pos);
     world.soldiers[i].revive = 0.0;
