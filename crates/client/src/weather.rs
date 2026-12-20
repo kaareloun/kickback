@@ -29,10 +29,10 @@ pub struct Daylight {
     pub night: f32,
 }
 
-// Each round plays at another time of day: day, dusk, day, night, then dawn.
+// Each round plays at another time of day: night, dusk, dawn, then day. Three of four rounds are dark.
 fn time_of_day(sim: Res<Sim>, time: Res<Time>, mut light: ResMut<Daylight>, mut eased: Local<Option<Daylight>>) {
     let round = (sim.0.score[0] + sim.0.score[1]) as usize;
-    let (day, night) = [(1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 0.62), (0.4, 0.12)][round % 5];
+    let (day, night) = [(0.0, 0.62), (0.0, 0.0), (0.0, 0.28), (1.0, 0.0)][round % 4];
     let now = eased.get_or_insert(Daylight { day, night });
     now.day.smooth_nudge(&day, 0.8, time.delta_secs());
     now.night.smooth_nudge(&night, 0.8, time.delta_secs());

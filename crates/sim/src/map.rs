@@ -421,8 +421,13 @@ impl Map {
                 let (k, f) = ((x / 60.0).floor(), (x / 60.0).fract());
                 let bump = jag(k, center) + (jag(k + 1.0, center) - jag(k, center)) * f * f * (3.0 - 2.0 * f);
                 let bottom = center.y - r * 0.5 * round * (0.85 + 0.3 * bump);
+                // The floor limit curves up to each rim and rolls along the map, so overlapping craters dug down
+                // to it still leave an uneven bottom.
+                let (k, f) = ((x / 110.0).floor(), (x / 110.0).fract());
+                let roll = jag(k, Vec2::ZERO) + (jag(k + 1.0, Vec2::ZERO) - jag(k, Vec2::ZERO)) * f * f * (3.0 - 2.0 * f);
+                let floor = DIG_FLOOR + 55.0 * u * u + 60.0 * roll;
                 if *h > bottom && *h < center.y + r * round {
-                    let y = bottom.max(DIG_FLOOR).min(*h);
+                    let y = bottom.max(floor).min(*h);
                     changed |= y != *h;
                     *h = y;
                 }
