@@ -2,7 +2,7 @@
 
 use std::f32::consts::TAU;
 
-use crate::{Bounds, map::TerrainHit, Bullet, Event, GRENADE_LIMIT, Grenade, GrenadeKind, HitZone, Input, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
+use crate::{Bounds, map::TerrainHit, Bullet, Event, Grenade, GrenadeKind, HitZone, Input, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
 
 pub const MAX_SOLDIERS: usize = 64;
 pub const MAX_BULLETS: usize = 512;
@@ -28,7 +28,7 @@ const RECOIL_SCALE: f32 = 256.0;
 const TIME_SCALE: f32 = 60.0;
 
 /// Goes up whenever the wire format changes. The server turns away clients with another one.
-pub const PROTOCOL: u16 = 17;
+pub const PROTOCOL: u16 = 18;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
@@ -40,7 +40,6 @@ pub enum ClientMsg {
     Ping { t: u32 },
     /// `slot` is the `shop::Slot` index, `style` the style number in that slot.
     Equip { slot: u8, style: u8 },
-    BuyGrenade { kind: GrenadeKind },
     /// Joins as a spectator, with no soldier.
     Spectate { name: String, protocol: u16 },
     /// A spectator calls artillery on this x.
@@ -137,6 +136,7 @@ pub struct SoldierState {
     pub grenades: [u8; 3],
     /// The FOB gun this soldier mans. The weapon fields then describe that gun.
     pub mount: Option<u8>,
+    pub aiming: bool,
     pub holding: Option<GrenadeKind>,
     pub flashed: f32,
     pub recoil: f32,
@@ -225,6 +225,7 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 overheated: gun(s).overheated,
                 using_secondary: s.using_secondary && s.mount.is_none(),
                 mount: s.mount.as_ref().map(|m| m.at),
+                aiming: s.aiming,
                 secondary: s.secondary.kind,
                 revive: s.revive,
                 respawn_in: s.respawn_in,
@@ -315,6 +316,7 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.using_secondary = st.using_secondary;
         s.secondary.kind = st.secondary;
         s.revive = st.revive;
+        s.aiming = st.aiming;
         s.respawn_in = st.respawn_in;
         if let Some(kit) = st.kit {
             s.kit = kit;
@@ -388,11 +390,13 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
                 };
                 let flags = mv
                     | (i.jump as u8) << 2
+                    | (i.aim_down as u8) << 3
                     | (i.crouch as u8) << 4
                     | (i.fire as u8) << 5
-                    | (i.reload as u8) << 6;
+                    | (i.reload as u8) << 6
+                    | (i.throw as u8) << 7;
                 w.u8(flags);
-                w.u8(i.prone as u8 | (i.switch_weapon as u8) << 1 | (i.use_key as u8) << 3 | i.select.min(5) << 4);
+                w.u8(i.prone as u8 | (i.switch_weapon as u8) << 1 | (i.sprint as u8) << 2 | (i.use_key as u8) << 3 | i.select.min(5) << 4);
                 w.pos(i.aim);
             }
         }
@@ -412,10 +416,6 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             w.u8(6);
             w.u8(*slot);
             w.u8(*style);
-        }
-        ClientMsg::BuyGrenade { kind } => {
-            w.u8(7);
-            w.u8(*kind as u8);
         }
         ClientMsg::Spectate { name, protocol } => {
             w.u8(8);
@@ -456,21 +456,21 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
                     2 => -1,
                     _ => return Err(DecodeError),
                 };
-                if flags & 0x80 != 0 {
-                    return Err(DecodeError);
-                }
                 let more = r.u8()?;
-                if more & 0b1000_0100 != 0 || more >> 4 > 5 {
+                if more & 0b1000_0000 != 0 || more >> 4 > 5 {
                     return Err(DecodeError);
                 }
                 inputs.push(Input {
                     move_x,
                     jump: flags & 1 << 2 != 0,
+                    aim_down: flags & 1 << 3 != 0,
                     crouch: flags & 1 << 4 != 0,
                     fire: flags & 1 << 5 != 0,
                     reload: flags & 1 << 6 != 0,
+                    throw: flags & 1 << 7 != 0,
                     prone: more & 1 != 0,
                     switch_weapon: more & 2 != 0,
+                    sprint: more & 4 != 0,
                     select: more >> 4,
                     use_key: more & 8 != 0,
                     aim: r.pos()?,
@@ -482,7 +482,6 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
         4 => ClientMsg::BuyWeapon { weapon: r.weapon()? },
         5 => ClientMsg::Ping { t: r.u32()? },
         6 => ClientMsg::Equip { slot: r.u8()?, style: r.u8()? },
-        7 => ClientMsg::BuyGrenade { kind: r.grenade_kind()? },
         8 => ClientMsg::Spectate { name: r.name()?, protocol: r.u16().unwrap_or(0) },
         9 => ClientMsg::Strike { x: r.pos()?.x },
         10 => ClientMsg::Banner(crate::rules::Banner { style: r.u8()?, color: r.u8()? }),
@@ -591,6 +590,8 @@ const BOT: u8 = 1 << 4;
 const BLUE: u8 = 1 << 5;
 const FACING_LEFT: u8 = 1 << 6;
 const HAS_SPREE: u8 = 1 << 7;
+/// In the mount byte: aiming down the sights.
+const AIMING: u8 = 1 << 7;
 
 const PRONE: u8 = 1;
 const SECONDARY: u8 = 1 << 1;
@@ -601,7 +602,6 @@ const SECONDARY_RELOADING: u8 = 1 << 5;
 const HOT: u8 = 1 << 6;
 const OVERHEATED: u8 = 1 << 7;
 /// Each grenade count takes two bits.
-const _: () = assert!(GRENADE_LIMIT < 4);
 /// Flash time goes in fiftieths of a second, so one byte holds five seconds.
 const FLASH_SCALE: f32 = 50.0;
 
@@ -662,7 +662,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.u8(frag | flash << 2 | smoke << 4 | s.holding.map_or(0, |k| k as u8 + 1) << 6);
         w.u8((s.flashed * FLASH_SCALE).round().min(255.0) as u8);
         w.u8((ticks(s.coyote_left).min(15) | ticks(s.jump_buffer).min(15) << 4) as u8);
-        w.u8(s.mount.map_or(0, |at| at + 1));
+        w.u8(s.mount.map_or(0, |at| at + 1) | if s.aiming { AIMING } else { 0 });
         w.pos(s.pos);
         w.vel(s.vel);
         w.angle(s.aim_angle);
@@ -688,12 +688,9 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         if !s.alive {
             w.u8((s.revive * 255.0).round() as u8);
             w.var(ticks(s.respawn_in));
-            let kit = s.kit.unwrap_or(crate::Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol, grenades: [0; 3] });
+            let kit = s.kit.unwrap_or(crate::Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol });
             w.weapon(kit.primary);
             w.weapon(kit.secondary);
-            for g in kit.grenades {
-                w.u8(g);
-            }
         }
     }
     let n = w.len(snap.bullets.len(), MAX_BULLETS);
@@ -790,7 +787,9 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         let kit = r.u8()?;
         let flashed = r.u8()? as f32 / FLASH_SCALE;
         let jump = r.u8()?;
-        let mount = match r.u8()? {
+        let mount = r.u8()?;
+        let aiming = mount & AIMING != 0;
+        let mount = match mount & !AIMING {
             0 => None,
             at if (at as usize) <= crate::emplacements::COUNT => Some(at - 1),
             _ => return Err(DecodeError),
@@ -798,6 +797,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         soldiers.push(SoldierState {
             id,
             mount,
+            aiming,
             coyote_left: (jump & 15) as f32 / TIME_SCALE,
             jump_buffer: (jump >> 4) as f32 / TIME_SCALE,
             team: team(flags & BLUE != 0),
@@ -835,7 +835,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             spree: if flags & HAS_SPREE != 0 { Some(r.var()?) } else { None },
             revive: if flags & ALIVE == 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
             respawn_in: if flags & ALIVE == 0 { r.secs()? } else { 0.0 },
-            kit: if flags & ALIVE == 0 { Some(crate::Kit { primary: r.weapon()?, secondary: r.weapon()?, grenades: [r.u8()?, r.u8()?, r.u8()?] }) } else { None },
+            kit: if flags & ALIVE == 0 { Some(crate::Kit { primary: r.weapon()?, secondary: r.weapon()? }) } else { None },
         });
     }
     let n = r.len(MAX_BULLETS)?;
@@ -1052,6 +1052,11 @@ fn write_event(w: &mut Writer, e: &Event) {
             w.u8(23);
             w.var(*id);
         }
+        Event::Doused { pos, kind } => {
+            w.u8(24);
+            w.pos(*pos);
+            w.u8(*kind as u8);
+        }
     }
 }
 
@@ -1101,6 +1106,7 @@ fn read_event(r: &mut Reader) -> Res<Event> {
         21 => Event::Flashbang { pos: r.pos()? },
         22 => Event::SmokePopped { pos: r.pos()? },
         23 => Event::GunPickedUp { id: r.var()? },
+        24 => Event::Doused { pos: r.pos()?, kind: *GrenadeKind::ALL.get(r.u8()? as usize).ok_or(DecodeError)? },
         _ => return Err(DecodeError),
     })
 }
@@ -1238,9 +1244,6 @@ impl Reader<'_> {
     fn weapon(&mut self) -> Res<WeaponKind> {
         WeaponKind::EVERY.get(self.u8()? as usize).copied().ok_or(DecodeError)
     }
-    fn grenade_kind(&mut self) -> Res<GrenadeKind> {
-        GrenadeKind::ALL.get(self.u8()? as usize).copied().ok_or(DecodeError)
-    }
     fn team(&mut self) -> Res<Team> {
         match self.u8()? {
             0 => Ok(Team::Red),
@@ -1291,13 +1294,12 @@ mod tests {
 
     #[test]
     fn client_messages_round_trip() {
-        let input = Input { move_x: -1, jump: true, crouch: true, fire: true, prone: true, select: 4, use_key: true, aim: Vec2::new(1234.625, -80.5), ..Input::default() };
+        let input = Input { move_x: -1, jump: true, crouch: true, fire: true, prone: true, sprint: true, aim_down: true, select: 4, use_key: true, throw: true, aim: Vec2::new(1234.625, -80.5), ..Input::default() };
         let msgs = [
             ClientMsg::Join { name: "Kärt".into(), protocol: PROTOCOL },
             ClientMsg::Inputs { first_tick: 9001, inputs: vec![Input::default(), input, Input { move_x: 1, crouch: true, reload: true, ..input }] },
             ClientMsg::Buy { item: 513 },
             ClientMsg::BuyWeapon { weapon: WeaponKind::Sniper },
-            ClientMsg::BuyGrenade { kind: GrenadeKind::Smoke },
             ClientMsg::Ping { t: u32::MAX },
             ClientMsg::Equip { slot: 1, style: 4 },
             ClientMsg::Spectate { name: "eye".into(), protocol: PROTOCOL },

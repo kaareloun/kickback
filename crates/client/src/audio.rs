@@ -4,7 +4,7 @@ use std::f32::consts::TAU;
 use bevy::audio::{SpatialScale, Volume};
 use bevy::prelude::*;
 use fastrand::Rng;
-use kickback_sim::{Event, HitZone, PlayerId, Vec2, WeaponKind, artillery, map::Material};
+use kickback_sim::{Event, GrenadeKind, HitZone, PlayerId, Vec2, WeaponKind, artillery, map::Material};
 
 use crate::{
     LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, Suppression, TickSet,
@@ -57,7 +57,7 @@ enum Sfx {
     Blast,
     /// An artillery shell landing: a deep boom, then debris raining down.
     Strike,
-    /// An artillery shell falling, from a high whistle down to a low one.
+    /// An artillery shell falling: a rush of air that swells and stops as it lands. Generated with ElevenLabs.
     Whistle,
     /// An artillery gun firing far behind the lines: a dull thud and a long rolling echo.
     FarGun,
@@ -75,6 +75,10 @@ enum Sfx {
     Distant,
     /// An air-raid siren far off over the town, rising and falling once.
     Siren,
+    /// Heavy shells landing far off, a few in a row.
+    Barrage,
+    /// A plane passing high over the town.
+    Flyover,
     /// A bullet snapping past the head.
     Whiz,
     /// Ringing ears after a close blast.
@@ -82,7 +86,34 @@ enum Sfx {
     /// A window pane shattering.
     Glass,
     /// Leaves shot through or pushed aside.
-    Rustle,}
+    Rustle,
+    /// A low punch under your own shots, felt more than heard.
+    Thump,
+    /// Spent brass landing near the shooter.
+    Brass,
+    /// Your shot killed someone: a heavy dull knock.
+    Confirm,
+    /// The last rounds in your magazine: a small ping under each shot.
+    LowAmmo,
+    /// A grenade's pin pulled as the throw winds up.
+    Pin,
+    /// The arm swinging a heavy grenade through the air.
+    Toss,
+    /// A grenade hitting the ground: a dull heavy knock.
+    Clunk,
+    /// A frag going off under water: a deep muffled boom and the water heaving.
+    Douse,
+    /// A smoke grenade under water: a hiss of steam and bubbles.
+    Fizz,
+    /// The last seconds before a round starts: a low drum stroke per second.
+    Count,
+    /// A snare roll that swells into the round start.
+    Roll,
+    /// Your side won the round: a short brass fanfare over timpani.
+    Victory,
+    /// Your side lost the round: low brass sinking under a slow drum.
+    Defeat,
+}
 
 /// All variations of each sound.
 #[derive(Resource)]
@@ -125,6 +156,9 @@ fn load_sounds(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>)
     for (key, samples) in synth() {
         bank.entry(key).or_default().push(sources.add(AudioSource { bytes: wav(&samples).into() }));
     }
+    for bytes in [include_bytes!("../sounds/incoming_0.ogg").as_slice(), include_bytes!("../sounds/incoming_1.ogg")] {
+        bank.entry(Sfx::Whistle).or_default().push(sources.add(AudioSource { bytes: bytes.into() }));
+    }
     for (kind, takes) in RECORDED {
         for bytes in takes {
             bank.entry(Sfx::Shot(kind)).or_default().push(sources.add(AudioSource { bytes: bytes.into() }));
@@ -144,11 +178,11 @@ fn play_sounds(
     // Next rain clip, then the bolt and the time its thunder is due.
     (weather, mut sky): (Res<Weather>, Local<(f32, u64, f32)>),
     time: Res<Time>,
-    mut next_whiz: Local<f32>,
+    (mut next_whiz, mut last_freeze): (Local<f32>, Local<f32>),
     (mut heartbeat, sup): (Local<i64>, Res<Suppression>),
-    // When the next far-off fight and the next siren are due.
-    (mut next_distant, mut fired_shells): (Local<(f32, f32)>, Local<Vec<Vec2>>),
-    mut seen_rubble: Local<Option<usize>>,
+    // When the next far-off fight, siren, barrage and plane are due.
+    (mut next_distant, mut fired_shells): (Local<[f32; 4]>, Local<Vec<Vec2>>),
+    (mut seen_rubble, mut holding): (Local<Option<usize>>, Local<Vec<PlayerId>>),
     bank: Res<Bank>,
     voices: Query<(Entity, &Voice)>,
     mut tracks: Local<HashMap<PlayerId, Track>>,
@@ -182,7 +216,8 @@ fn play_sounds(
         let pan = (offset.x / 900.0).clamp(-1.0, 1.0);
         let settings = PlaybackSettings::DESPAWN
             .with_volume(Volume::Linear(volume))
-            .with_speed(0.96 + fastrand::f32() * 0.08)
+            // The whistle must end as its shell lands.
+            .with_speed(if key == Sfx::Whistle { 1.0 } else { 0.96 + fastrand::f32() * 0.08 })
             .with_spatial(true)
             .with_spatial_scale(SpatialScale::new(0.25));
         // With no SpatialListener the ears sit at x = -2 and 2. Scaled by 0.25 every emitter stays
@@ -209,21 +244,19 @@ fn play_sounds(
         let (from, _) = artillery::shell_flight(world.map.width, s.pos, artillery::FLIGHT_SECONDS);
         let side = (from.x - ear.x).signum();
         play(Sfx::FarGun, ear + Vec2::new(side * HEARING_RANGE * 0.5, 0.0), 1.6 + fastrand::f32() * 0.6);
-        play(Sfx::Whistle, ear + (s.pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 0.45);
+        play(Sfx::Whistle, ear + (s.pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 0.6);
     }
-    if time.elapsed_secs() > next_distant.0 {
-        if next_distant.0 > 0.0 {
-            let side = if fastrand::bool() { 1.0 } else { -1.0 };
-            play(Sfx::Distant, ear + Vec2::new(side * (700.0 + fastrand::f32() * 500.0), 0.0), 0.5 + fastrand::f32() * 0.5);
+    // The war goes on beyond the map: (sound, how far off, volume, shortest and longest wait).
+    let far_off = [(Sfx::Distant, 700.0, 0.5, 3.0, 10.0), (Sfx::Siren, 1200.0, 0.35, 70.0, 160.0), (Sfx::Barrage, 1000.0, 1.1, 20.0, 50.0), (Sfx::Flyover, 600.0, 0.4, 60.0, 150.0)];
+    for (due, (key, far, volume, soonest, latest)) in next_distant.iter_mut().zip(far_off) {
+        if time.elapsed_secs() <= *due {
+            continue;
         }
-        next_distant.0 = time.elapsed_secs() + 3.0 + fastrand::f32() * 7.0;
-    }
-    if time.elapsed_secs() > next_distant.1 {
-        if next_distant.1 > 0.0 {
+        if *due > 0.0 {
             let side = if fastrand::bool() { 1.0 } else { -1.0 };
-            play(Sfx::Siren, ear + Vec2::new(side * 1200.0, 0.0), 0.35);
+            play(key, ear + Vec2::new(side * far * (1.0 + fastrand::f32() * 0.4), 0.0), volume * (0.7 + fastrand::f32() * 0.6));
         }
-        next_distant.1 = time.elapsed_secs() + 70.0 + fastrand::f32() * 90.0;
+        *due = time.elapsed_secs() + soonest + fastrand::f32() * (latest - soonest);
     }
 
     let now = time.elapsed_secs();
@@ -267,13 +300,50 @@ fn play_sounds(
     let mut impacts = 0;
     // A spectator watches from the sky: the booms, without the ringing ears.
     let in_body = world.soldier(me.0).is_some_and(|s| s.alive);
+    // Two drum strokes count down the last seconds before a round, then a snare roll runs into the start.
+    let freeze = world.freeze_left;
+    for (mark, key, volume) in [(3.0, Sfx::Count, 0.5), (2.0, Sfx::Count, 0.5), (1.0, Sfx::Roll, 0.55)] {
+        if *last_freeze > mark && freeze <= mark {
+            play(key, ear, volume);
+        }
+    }
+    *last_freeze = freeze;
+    // The pin comes out as a soldier starts to wind up a throw.
+    for s in world.soldiers.iter().filter(|s| s.alive && s.holding.is_some() && !holding.contains(&s.id)) {
+        play(Sfx::Pin, s.shoulder(), if s.id == me.0 { 0.6 } else { 0.35 });
+    }
+    *holding = world.soldiers.iter().filter(|s| s.alive && s.holding.is_some()).map(|s| s.id).collect();
     for SimEvent(event) in events.read() {
         match *event {
             Event::Shot { shooter, muzzle, weapon, .. } => {
                 let volume = if shooter == me.0 { 1.0 } else { 0.75 };
                 // The minigun fires 33 shots a second, so each shot is quieter.
                 let volume = if weapon == WeaponKind::Minigun { volume * 0.55 } else { volume };
-                play(Sfx::Shot(weapon), muzzle, volume)
+                play(Sfx::Shot(weapon), muzzle, volume);
+                if shooter == me.0 {
+                    let weight = match weapon {
+                        WeaponKind::Shotgun | WeaponKind::SawnOff | WeaponKind::Sniper => 0.9,
+                        WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => 0.8,
+                        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Revolver => 0.5,
+                        WeaponKind::Minigun => 0.12,
+                        _ => 0.35,
+                    };
+                    play(Sfx::Thump, ear, weight);
+                    let gun = world.soldier(me.0).map(|s| s.held());
+                    if gun.is_some_and(|g| g.kind.stats().mag >= 8 && g.ammo < 3) {
+                        play(Sfx::LowAmmo, ear, 0.3);
+                    }
+                }
+                // Brass rings only on hard floors. On earth it lands without a sound.
+                let hard = world.map.raycast(muzzle, muzzle - Vec2::Y * 400.0).is_some_and(|h| world.map.material_at(h.point - Vec2::Y * 2.0) != Material::Earth);
+                // Only now and then, and quietly: brass is a texture under the gunfire, not a sound of its own.
+                let brass = hard
+                    && fastrand::f32() < 0.35
+                    && !matches!(weapon, WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket)
+                    && (weapon != WeaponKind::Minigun || fastrand::f32() < 0.25);
+                if brass {
+                    play(Sfx::Brass, muzzle, 0.12);
+                }
             }
             Event::Impact { pos, weapon, .. } => {
                 // A shotgun blast lands 8 pellets in one tick.
@@ -297,7 +367,12 @@ fn play_sounds(
                     play(key, pos, 0.75);
                 }
             }
-            Event::Killed { pos, .. } => play(Sfx::Death, pos, 0.8),
+            Event::Killed { pos, victim, killer, .. } => {
+                play(Sfx::Death, pos, 0.8);
+                if killer == Some(me.0) && victim != me.0 {
+                    play(Sfx::Confirm, ear, 0.7);
+                }
+            }
             Event::Explosion { pos, .. } => {
                 play(Sfx::Blast, pos, 1.0);
                 let near = 1.0 - pos.distance(ear) / RING_REACH;
@@ -313,6 +388,16 @@ fn play_sounds(
             }
             Event::Flashbang { pos } => play(Sfx::Shot(WeaponKind::Rocket), pos, 1.0),
             Event::SmokePopped { pos } => play(Sfx::Smoke, pos, 0.8),
+            Event::GrenadeThrown { id, pos } => play(Sfx::Toss, pos, if id == me.0 { 0.7 } else { 0.45 }),
+            Event::GrenadeBounced { pos, speed } => play(Sfx::Clunk, pos, (speed / 500.0).clamp(0.25, 1.0)),
+            Event::Doused { pos, kind } => match kind {
+                GrenadeKind::Frag => play(Sfx::Douse, pos, 1.0),
+                GrenadeKind::Smoke => {
+                    play(Sfx::Douse, pos, 0.6);
+                    play(Sfx::Fizz, pos, 0.7);
+                }
+                GrenadeKind::Flash => play(Sfx::Douse, pos, 0.7),
+            },
             Event::Spawned { pos, .. } => play(Sfx::Respawn, pos, 0.5),
             Event::ReloadStarted { id } => {
                 if let Some(s) = world.soldier(id) {
@@ -330,6 +415,10 @@ fn play_sounds(
                 }
             }
             Event::Vaulted { hand, .. } => play(Sfx::Jump, hand, 0.3),
+            Event::RoundOver { winner } => {
+                let won = world.soldier(me.0).is_none_or(|s| s.team == winner);
+                play(if won { Sfx::Victory } else { Sfx::Defeat }, ear, 0.9);
+            }
             Event::Landed { id, speed } => {
                 if let Some(s) = world.soldier(id) {
                     play(Sfx::Land(under(world, s)), s.pos, (speed / 900.0).clamp(0.15, 0.8));
@@ -373,11 +462,12 @@ fn play_sounds(
         }
         track.overheated = s.held().overheated;
         if s.alive && s.grounded {
-            track.stride += s.vel.x.abs() * time.delta_secs() * if s.on_stairs { 2.0 } else { 1.0 };
+            track.stride += s.vel.x.abs() * time.delta_secs() * if s.on_stairs { 1.3 } else { 1.0 };
             let (every, volume) = if s.prone { (55.0, 0.12) } else if s.crouching { (30.0, 0.14) } else { (38.0, 0.24) };
             if track.stride > every {
                 track.stride = 0.0;
                 let under = if s.on_stairs { Material::Metal } else { under(world, s) };
+                let volume = if under == Material::Metal { volume * 0.7 } else { volume };
                 play(Sfx::Step(under), s.pos, if s.id == me.0 { volume * 0.8 } else { volume });
             }
         }
@@ -736,13 +826,16 @@ fn footfall(rng: &mut Rng, m: Material, land: bool) -> Vec<f32> {
             crackle(&mut b, rng, 0.004, jitter(0.04, 0.3), 700.0, 0.9 * weight, |x| grit.run(x));
         }
         Material::Metal => {
-            thump(&mut b, 0.0, jitter(120.0, 0.1), 60.0, 0.01, weight, 0.04);
-            // Sheet metal rings at a few pitches that do not fit a scale.
-            for (f, a, d) in [(jitter(410.0, 0.1), 0.35, 0.18), (jitter(1130.0, 0.1), 0.2, 0.1), (jitter(2650.0, 0.1), 0.1, 0.05)] {
-                thump(&mut b, 0.0, f, f, 1.0, a * weight, d * (0.6 + 0.4 * weight));
+            // A boot on a steel tread: the heel's thud, a dull clank that dies at once, and the grating rattling.
+            thump(&mut b, 0.0, jitter(110.0, 0.1), 55.0, 0.01, weight, 0.035);
+            for (f, a, d) in [(230.0, 0.2, 0.07), (587.0, 0.13, 0.045), (1043.0, 0.08, 0.03), (1710.0, 0.05, 0.02), (2890.0, 0.03, 0.012)] {
+                let f = jitter(f, 0.12);
+                thump(&mut b, 0.0, f * 1.02, f, 0.01, a * weight, d);
             }
-            let mut hp = Biquad::new(Pass::High, 2500.0, 0.7);
-            noise(&mut b, rng, 0.0, 0.8 * weight, 0.0, 0.006, |x| hp.run(x));
+            let mut hit = Biquad::new(Pass::Band, jitter(1800.0, 0.2), 1.0);
+            noise(&mut b, rng, 0.0, 1.4 * weight, 0.0005, 0.012, |x| hit.run(x));
+            let mut rattle = Biquad::new(Pass::Band, jitter(3400.0, 0.2), 2.0);
+            crackle(&mut b, rng, 0.006, jitter(0.05, 0.3), 260.0, 0.6 * weight, |x| rattle.run(x));
         }
         Material::Wood => {
             thump(&mut b, 0.0, jitter(170.0, 0.15), 110.0, 0.01, weight, 0.05);
@@ -993,6 +1086,30 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         click(&mut b, rng, 0.0, 0.5, 1800.0);
         out.push((Sfx::Tick, finish(b, 0.7)));
     }
+    for _ in 0..3 {
+        let mut b = vec![0.0; idx(0.4)];
+        thump(&mut b, 0.0, jitter(90.0, 0.08), 34.0, 0.03, 1.0, 0.16);
+        let mut lp = Biquad::new(Pass::Low, 180.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.5, 0.002, 0.05, |x| lp.run(x));
+        out.push((Sfx::Thump, finish(b, 0.9)));
+
+        let mut b = vec![0.0; idx(0.8)];
+        casings(&mut b, rng, 0.05, 1);
+        out.push((Sfx::Brass, finish(b, 0.6)));
+    }
+    {
+        let mut b = vec![0.0; idx(0.35)];
+        thump(&mut b, 0.0, 120.0, 55.0, 0.02, 1.0, 0.09);
+        thump(&mut b, 0.0, 640.0, 520.0, 0.01, 0.25, 0.05);
+        click(&mut b, rng, 0.0, 0.4, 900.0);
+        out.push((Sfx::Confirm, finish(b, 0.8)));
+    }
+    {
+        let mut b = vec![0.0; idx(0.15)];
+        thump(&mut b, 0.0, 1500.0, 1500.0, 1.0, 0.6, 0.05);
+        thump(&mut b, 0.0, 2250.0, 2250.0, 1.0, 0.3, 0.03);
+        out.push((Sfx::LowAmmo, finish(b, 0.6)));
+    }
     {
         let mut b = vec![0.0; idx(0.7)];
         metal(&mut b, rng, 0.0, 0.7, 3300.0, 0.22);
@@ -1117,18 +1234,47 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
     for _ in 0..3 {
         out.push((Sfx::FarGun, finish(gun(rng, &far_gun), 0.9)));
     }
-    {
-        let fall = artillery::FLIGHT_SECONDS;
-        let mut b = vec![0.0; idx(fall)];
-        let mut phase = 0.0f32;
-        for (j, x) in b.iter_mut().enumerate() {
-            let t = j as f32 / SR / fall;
-            phase = (phase + (1700.0 - 1150.0 * t * t) / SR * TAU) % TAU;
-            *x = phase.sin() * (0.15 + 0.85 * t) * (1.0 - (t - 0.97).max(0.0) / 0.03) * 0.5;
+    // A barrage far off: a few heavy shells landing a second or two apart, each a dull boom and a long roll.
+    for _ in 0..4 {
+        let mut b = vec![0.0; idx(10.0)];
+        let shells = 3 + rng.usize(..4);
+        let mut t = 0.1;
+        for _ in 0..shells {
+            let amp = jitter(1.0, 0.3);
+            thump(&mut b, t, jitter(58.0, 0.15), 26.0, 0.05, 1.2 * amp, jitter(0.7, 0.2));
+            let mut roll = Biquad::new(Pass::Low, jitter(150.0, 0.2), 0.7);
+            noise(&mut b, rng, t, 2.6 * amp, 0.04, jitter(1.6, 0.25), |x| roll.run(x));
+            let mut thud = Biquad::new(Pass::Low, 500.0, 0.7);
+            noise(&mut b, rng, t, 1.2 * amp, 0.003, 0.12, |x| thud.run(x));
+            t += jitter(1.3, 0.5);
+            if t > 6.0 {
+                break;
+            }
         }
-        let mut air = Biquad::new(Pass::Band, 1400.0, 0.8);
-        noise(&mut b, rng, 0.0, 0.15, fall * 0.8, fall * 0.2, |x| air.run(x));
-        out.push((Sfx::Whistle, finish(b, 0.7)));
+        echo(&mut b, &[(jitter(0.7, 0.2), 0.4), (jitter(1.5, 0.2), 0.25), (jitter(2.6, 0.2), 0.15)]);
+        let (mut lp1, mut lp2) = (Biquad::new(Pass::Low, 700.0, 0.7), Biquad::new(Pass::Low, 700.0, 0.7));
+        b.iter_mut().for_each(|x| *x = lp2.run(lp1.run(*x)));
+        out.push((Sfx::Barrage, finish(b, 0.7)));
+    }
+    // A plane passing high over the town: a dull roar that swells and fades, brighter as it comes over.
+    for _ in 0..2 {
+        let len = 14.0;
+        let mut b = vec![0.0; idx(len)];
+        let mut roar = Biquad::new(Pass::Low, 300.0, 0.7);
+        let mut roar2 = Biquad::new(Pass::Low, 300.0, 0.7);
+        let (mut phase, drone) = (0.0f32, jitter(92.0, 0.15));
+        for (j, x) in b.iter_mut().enumerate() {
+            let t = j as f32 / SR / len;
+            let near = (t * std::f32::consts::PI).sin().powi(3);
+            roar.set(Pass::Low, 220.0 + 520.0 * near, 0.7);
+            roar2.set(Pass::Low, 220.0 + 520.0 * near, 0.7);
+            // The engine note drops as the plane passes over.
+            let f = drone * (1.06 - 0.12 * t);
+            phase = (phase + f / SR * TAU) % TAU;
+            let engine = phase.sin() + 0.5 * (2.0 * phase).sin() + 0.25 * (3.0 * phase).sin();
+            *x = (roar2.run(roar.run(rng.f32() * 2.0 - 1.0)) * 6.0 + engine * 0.08) * near;
+        }
+        out.push((Sfx::Flyover, finish(b, 0.6)));
     }
     {
         let mut b = vec![0.0; idx(RAIN_CLIP)];
@@ -1169,6 +1315,118 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
             *x += (hiss.run(w) * 0.5 + body.run(w) * 0.6) * env * 0.5;
         }
         out.push((Sfx::Smoke, finish(b, 0.8)));
+    }
+    {
+        // Pin: a bright tick of the ring, the pin scraping out, the spoon's spring.
+        let mut b = vec![0.0; idx(0.3)];
+        click(&mut b, rng, 0.0, 0.5, 3200.0);
+        thump(&mut b, 0.0, 4100.0, 4100.0, 1.0, 0.25, 0.04);
+        let mut hp = Biquad::new(Pass::Band, 5200.0, 2.0);
+        noise(&mut b, rng, 0.03, 0.4, 0.02, 0.05, |x| hp.run(x));
+        thump(&mut b, 0.12, 2300.0, 2300.0, 1.0, 0.18, 0.06);
+        out.push((Sfx::Pin, finish(b, 0.6)));
+    }
+    for _ in 0..2 {
+        // Toss: air torn by the arm, rising then gone, with a grunt-like low push.
+        let mut b = vec![0.0; idx(0.45)];
+        let mut bp = Biquad::new(Pass::Band, jitter(700.0, 0.15), 1.2);
+        noise(&mut b, rng, 0.0, 0.8, 0.12, 0.08, |x| bp.run(x));
+        thump(&mut b, 0.02, 140.0, 90.0, 0.08, 0.35, 0.12);
+        out.push((Sfx::Toss, finish(b, 0.6)));
+    }
+    for _ in 0..3 {
+        // Clunk: a dense lump hitting the ground, with a short dull ring of the iron body.
+        let mut b = vec![0.0; idx(0.35)];
+        thump(&mut b, 0.0, jitter(160.0, 0.1), 70.0, 0.03, 1.0, 0.07);
+        let mut lp = Biquad::new(Pass::Low, 900.0, 0.7);
+        noise(&mut b, rng, 0.0, 0.6, 0.001, 0.03, |x| lp.run(x));
+        thump(&mut b, 0.0, jitter(1250.0, 0.1), 1250.0, 1.0, 0.12, 0.05);
+        out.push((Sfx::Clunk, finish(b, 0.75)));
+    }
+    {
+        // Douse: the boom is swallowed by the water. A deep thud, the water heaving, then bubbles.
+        let mut b = vec![0.0; idx(1.8)];
+        thump(&mut b, 0.0, 70.0, 30.0, 0.2, 1.0, 0.5);
+        let mut lp = Biquad::new(Pass::Low, 260.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.2, 0.01, 0.35, |x| lp.run(x));
+        let mut bp = Biquad::new(Pass::Band, 1400.0, 0.9);
+        noise(&mut b, rng, 0.15, 0.5, 0.08, 0.4, |x| bp.run(x));
+        for k in 0..14 {
+            let f = 300.0 + rng.f32() * 500.0;
+            thump(&mut b, 0.25 + k as f32 * 0.07 + rng.f32() * 0.05, f * 1.6, f, 0.02, 0.15, 0.03);
+        }
+        out.push((Sfx::Douse, finish(b, 0.85)));
+    }
+    {
+        // Fizz: steam hissing up through the water and bubbles bursting.
+        let mut b = vec![0.0; idx(2.2)];
+        let mut hp = Biquad::new(Pass::Band, 4200.0, 0.7);
+        noise(&mut b, rng, 0.0, 0.7, 0.05, 0.8, |x| hp.run(x));
+        for k in 0..24 {
+            let f = 400.0 + rng.f32() * 700.0;
+            thump(&mut b, k as f32 * 0.07 + rng.f32() * 0.05, f * 1.5, f, 0.02, 0.12, 0.025);
+        }
+        out.push((Sfx::Fizz, finish(b, 0.7)));
+    }
+    {
+        // Count: a tight low drum with a stick click on top.
+        let mut b = vec![0.0; idx(0.6)];
+        thump(&mut b, 0.0, 170.0, 105.0, 0.03, 1.0, 0.16);
+        let mut bp = Biquad::new(Pass::Band, 900.0, 0.8);
+        noise(&mut b, rng, 0.0, 0.8, 0.001, 0.04, |x| bp.run(x));
+        click(&mut b, rng, 0.0, 0.5, 2200.0);
+        out.push((Sfx::Count, finish(b, 0.75)));
+    }
+    {
+        // Roll: snare strokes that speed up and grow louder for one second, then stop on the round start.
+        let mut b = vec![0.0; idx(1.2)];
+        let mut t = 0.0;
+        while t < 0.97 {
+            let k = t / 0.97;
+            let amp = 0.25 + 0.75 * k * k;
+            let mut bp = Biquad::new(Pass::Band, 2600.0 + rng.f32() * 600.0, 0.6);
+            noise(&mut b, rng, t, amp * 1.4, 0.0005, 0.07, |x| bp.run(x));
+            thump(&mut b, t, 230.0, 180.0, 0.01, amp * 0.5, 0.05);
+            t += 0.085 - 0.05 * k + rng.f32() * 0.006;
+        }
+        let mut lp = Biquad::new(Pass::Low, 120.0, 0.7);
+        noise(&mut b, rng, 0.2, 0.8, 0.7, 0.2, |x| lp.run(x));
+        out.push((Sfx::Roll, finish(b, 0.8)));
+    }
+    {
+        // Victory: two short brass stabs and a long open major chord, with timpani and a cymbal swell.
+        let mut b = vec![0.0; idx(4.2)];
+        for (at, notes, amp, decay) in [
+            (0.0, &[110.0, 164.8, 220.0][..], 1.0, 0.18),
+            (0.24, &[123.5, 185.0, 246.9][..], 1.0, 0.18),
+            (0.5, &[110.0, 138.6, 164.8, 220.0, 277.2, 329.6][..], 1.5, 1.4),
+        ] {
+            braam(&mut b[idx(at)..], notes, 1.0, amp, 0.012, decay, |t| 500.0 + 3000.0 * (-t * 2.0).exp());
+            thump(&mut b, at, 95.0, 55.0, 0.05, 0.9, 0.35);
+        }
+        for k in 0..10 {
+            thump(&mut b, 0.5 + k as f32 * 0.045, 90.0, 60.0, 0.04, 0.25, 0.12);
+        }
+        let mut hp = Biquad::new(Pass::High, 5000.0, 0.7);
+        noise(&mut b, rng, 0.5, 0.5, 0.01, 1.6, |x| hp.run(x));
+        echo(&mut b, &[(0.2, 0.22), (0.45, 0.12)]);
+        drive(&mut b, 1.4);
+        out.push((Sfx::Victory, finish(b, 0.9)));
+    }
+    {
+        // Defeat: a low minor chord, then a darker one that sinks and fades under two slow drum strokes.
+        let mut b = vec![0.0; idx(4.8)];
+        braam(&mut b, &[55.0, 65.4, 82.4, 110.0], 1.0, 1.3, 0.05, 0.9, |t| 250.0 + 1400.0 * (-t * 2.5).exp());
+        braam(&mut b[idx(0.9)..], &[49.0, 58.3, 73.4, 98.0], 0.93, 1.4, 0.08, 1.8, |t| 180.0 + 1100.0 * (-t * 1.2).exp());
+        for at in [0.0, 0.9] {
+            thump(&mut b, at, 80.0, 40.0, 0.08, 1.0, 0.7);
+            let mut lp = Biquad::new(Pass::Low, 140.0, 0.7);
+            noise(&mut b, rng, at, 2.0, 0.002, 0.3, |x| lp.run(x));
+        }
+        metal(&mut b, rng, 0.9, 0.18, 420.0, 1.6);
+        echo(&mut b, &[(0.3, 0.25), (0.7, 0.15)]);
+        drive(&mut b, 1.3);
+        out.push((Sfx::Defeat, finish(b, 0.85)));
     }
     {
         let mut b = vec![0.0; idx(1.6)];

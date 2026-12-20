@@ -10,6 +10,7 @@ const BARS: usize = 32;
 const STEP: f64 = SR as f64 * 60.0 / 172.0 / 4.0;
 const LEN: usize = (BARS as f64 * 16.0 * STEP) as usize;
 const TAIL: usize = 2 * SR as usize;
+const VOLUME: f32 = 0.4;
 
 pub struct MusicPlugin;
 
@@ -19,7 +20,7 @@ impl Plugin for MusicPlugin {
         let song = Song::ALL.into_iter().find(|s| saved.as_deref().is_some_and(|v| v.trim() == s.name())).unwrap_or(Song::JingleBells);
         app.insert_resource(Render { mix: Mix::new(), bar: 0, song })
             .init_resource::<Player>()
-            .add_systems(Update, (render_step.run_if(resource_exists::<Render>), toggle_mute, next_song));
+            .add_systems(Update, (render_step.run_if(resource_exists::<Render>), toggle_mute, next_song, round_duck));
     }
 }
 
@@ -91,8 +92,20 @@ fn play(commands: &mut Commands, player: &Player, handle: Handle<AudioSource>, p
     for e in playing {
         commands.entity(e).despawn();
     }
-    let settings = PlaybackSettings::LOOP.with_volume(Volume::Linear(0.4));
+    let settings = PlaybackSettings::LOOP.with_volume(Volume::Linear(VOLUME));
     commands.spawn((Music, AudioPlayer(handle), if player.muted { settings.muted() } else { settings }));
+}
+
+/// The music drops back while a round ends, so the round's fanfare carries.
+fn round_duck(sim: Option<Res<crate::Sim>>, time: Res<Time>, mut sinks: Query<&mut AudioSink, With<Music>>) {
+    let target = if sim.is_some_and(|s| s.0.round_over_in > 0.0) { VOLUME * 0.25 } else { VOLUME };
+    let k = (time.delta_secs() * 2.0).min(1.0);
+    for mut sink in &mut sinks {
+        let v = sink.volume().to_linear();
+        if (v - target).abs() > 0.001 {
+            sink.set_volume(Volume::Linear(v + (target - v) * k));
+        }
+    }
 }
 
 fn toggle_mute(keys: Res<ButtonInput<KeyCode>>, mut player: ResMut<Player>, mut sinks: Query<&mut AudioSink, With<Music>>) {

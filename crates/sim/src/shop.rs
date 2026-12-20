@@ -1,4 +1,4 @@
-use crate::{GRENADE_LIMIT, GrenadeKind, PlayerId, WeaponKind, WeaponState, World};
+use crate::{PlayerId, WeaponKind, WeaponState, World};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
@@ -116,21 +116,6 @@ pub fn buy_weapon(world: &mut World, id: PlayerId, kind: WeaponKind) -> Result<(
     Ok(())
 }
 
-pub fn buy_grenade(world: &mut World, id: PlayerId, kind: GrenadeKind) -> Result<(), BuyError> {
-    let s = world.soldier(id).ok_or(BuyError::NoPlayer)?;
-    if s.alive && !crate::rules::can_buy(world, s) {
-        return Err(BuyError::NotBuyTime);
-    }
-    let s = world.soldier_mut(id).unwrap();
-    let count = if s.alive { &mut s.grenades[kind as usize] } else { &mut s.kit.grenades[kind as usize] };
-    if *count >= GRENADE_LIMIT {
-        return Err(BuyError::AlreadyOwned);
-    }
-    *count += 1;
-    s.kit.grenades[kind as usize] = s.kit.grenades[kind as usize].max(s.grenades[kind as usize]);
-    Ok(())
-}
-
 pub fn equip(world: &mut World, id: PlayerId, cosmetic: Cosmetic) -> Result<(), BuyError> {
     let l = &mut world.soldier_mut(id).ok_or(BuyError::NoPlayer)?.loadout;
     if !l.owns(cosmetic) {
@@ -172,7 +157,5 @@ mod tests {
         world.soldier_mut(id).unwrap().spree = crate::rules::STRIKE_COST;
         assert!(crate::artillery::call(&mut world, id, 900.0));
         assert_eq!((world.soldier(id).unwrap().spree, world.strikes.len()), (0, crate::artillery::SHELLS));
-        world.soldier_mut(id).unwrap().pos = world.map.fobs[2];
-        assert_eq!(buy_grenade(&mut world, id, GrenadeKind::Smoke), Err(BuyError::NotBuyTime), "a FOB nobody holds");
     }
 }

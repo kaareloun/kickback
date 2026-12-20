@@ -147,6 +147,8 @@ struct GoreArt {
     wound: Handle<Mesh>,
     chunks: [Handle<Mesh>; 4],
     helmets: [Handle<Mesh>; 2],
+    /// A head with its helmet shot off.
+    bare_head: Handle<Mesh>,
     pool: Handle<Mesh>,
     pool_material: Handle<ColorMaterial>,
     fade_lit: Vec<Handle<ColorMaterial>>,
@@ -301,20 +303,23 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     parts.push(part(&art.guns[kill.gun as usize], BUTT, BUTT, MUZZLE, Vec2::X, false));
     parts.extend(arm(0, false));
 
-    // Velocity: the soldier's own motion plus a throw along the killing shot.
+    // Velocity: the soldier's own motion plus a push along the killing shot. A bullet does not throw a body:
+    // it knocks the chest back, so the soldier topples the way the shot went while the knees give.
     let last = kill.hits.last();
     let base = kill.vel - last.map_or(Vec2::ZERO, |h| h.dir * (h.damage * 3.0).min(500.0));
     let dir = last.map_or(vec2(-f, 0.0), |h| h.dir);
     let pellets = kill.hits.len();
     let close = kill.range < 220.0 || pellets >= 5;
     let throw = match kill.weapon {
-        Some(WeaponKind::Sniper | WeaponKind::Rocket | WeaponKind::GrenadeLauncher | WeaponKind::Mortar) => 420.0,
-        Some(WeaponKind::Shotgun | WeaponKind::SawnOff) => 60.0 * pellets.min(8) as f32 * if close { 1.3 } else { 0.6 },
-        Some(WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun) => 130.0,
-        Some(WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector) => 95.0,
+        Some(WeaponKind::Rocket | WeaponKind::GrenadeLauncher | WeaponKind::Mortar) => 420.0,
+        Some(WeaponKind::Sniper) => 120.0,
+        Some(WeaponKind::Shotgun | WeaponKind::SawnOff) => 14.0 * pellets.min(8) as f32 * if close { 1.3 } else { 0.6 },
+        Some(WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun) => 55.0,
+        Some(WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector) => 40.0,
         None => 0.0,
     };
-    let lift = if throw > 250.0 { 160.0 } else { 50.0 };
+    let blast = throw > 250.0;
+    let lift = if blast { 160.0 } else { 0.0 };
     let legs = kill.zone == Some(HitZone::Legs);
     for pt in pts.iter_mut() {
         let h = ((pt.p.y - pose.hips.y) / 14.0).clamp(-1.0, 1.2);
@@ -323,7 +328,12 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     }
     for h in &kill.hits {
         let near = (0..BODY_POINTS).min_by(|&a, &b| pts[a].p.distance(h.pos).total_cmp(&pts[b].p.distance(h.pos))).unwrap_or(HIPS);
-        pts[near].push(h.dir * (h.damage * 5.0).min(450.0));
+        pts[near].push(h.dir * if blast { (h.damage * 5.0).min(450.0) } else { (h.damage * 2.5).min(140.0) });
+    }
+    if kill.weapon.is_some() && !blast {
+        for i in 0..2 {
+            pts[KNEES[i]].push(vec2(-dir.x * 40.0, -20.0));
+        }
     }
     if kill.weapon.is_none() {
         // Bled out: the knees buckle and the body folds.
@@ -358,8 +368,15 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     if head_gib {
         gib_head(&mut rd, gore, kill.team, dir, base, &mut drips);
     } else if kill.zone == Some(HitZone::Head) {
-        rd.pts[HEAD].push(dir * 650.0 + Vec2::Y * 60.0);
-        rd.pts[NECK].push(dir * 160.0);
+        rd.pts[HEAD].push(dir * 260.0);
+        rd.pts[NECK].push(dir * 80.0);
+        // Only blue wears a helmet. Red's shemagh stays on.
+        if kill.team == Team::Blue {
+            pop_helmet(&mut rd, gore, kill.team, dir, base, 0.6);
+            if let Some(p) = rd.parts.iter_mut().find(|p| p.at == NECK && p.b == HEAD) {
+                p.mesh = gore.bare_head.clone();
+            }
+        }
         rd.bleeders.push(Bleeder { at: HEAD, from: Some(NECK), left: 3.5, rate: 22.0, speed: 50.0, pulse: false, carry: 0.0 });
         rd.pool_at = HEAD;
         rd.pool_max = 40.0;
@@ -397,7 +414,6 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
 
 fn gib_head(rd: &mut Ragdoll, gore: &GoreArt, team: Team, dir: Vec2, base: Vec2, drips: &mut Vec<(Vec2, Vec2, f32)>) {
     let head = rd.pts[HEAD].p;
-    let neck = rd.pts[NECK].p;
     rd.links.retain(|l| l.a != HEAD && l.b != HEAD);
     rd.pts[HEAD].r = 0.5;
     if let Some(p) = rd.parts.iter_mut().find(|p| p.at == NECK && p.b == HEAD) {
@@ -407,27 +423,7 @@ fn gib_head(rd: &mut Ragdoll, gore: &GoreArt, team: Team, dir: Vec2, base: Vec2,
         p.u = vec2(0.0, 1.0);
     }
     rd.pts[NECK].push(dir * 220.0);
-
-    // The helmet: two points, so it tumbles and lands on its rim.
-    let (a, b) = (rd.pts.len(), rd.pts.len() + 1);
-    let spin = if rand() < 0.5 { -1.0 } else { 1.0 };
-    let pop = base * 0.5 + dir * (260.0 + rand() * 200.0) + Vec2::Y * (380.0 + rand() * 180.0);
-    let mut pa = Pt::new(neck, 3.0, 1.0);
-    let mut pb = Pt::new(head, 4.5, 1.0);
-    pa.set_vel(pop - dir.perp() * spin * 160.0);
-    pb.set_vel(pop + dir.perp() * spin * 160.0);
-    rd.pts.extend([pa, pb]);
-    rd.links.push(Link { a, b, len: neck.distance(head), min_only: false });
-    rd.parts.push(Part {
-        entity: Entity::PLACEHOLDER,
-        mesh: gore.helmets[team.index()].clone(),
-        at: a,
-        a,
-        b,
-        u: vec2(0.6, 6.0),
-        scale: 1.0,
-        shade: false,
-    });
+    pop_helmet(rd, gore, team, dir, base, 1.0);
 
     let angle = dir.to_angle();
     for i in 0..14 + fastrand::usize(0..6) {
@@ -464,6 +460,30 @@ fn gib_head(rd: &mut Ragdoll, gore: &GoreArt, team: Team, dir: Vec2, base: Vec2,
     rd.bleeders.push(Bleeder { at: NECK, from: Some(HIPS), left: 3.0, rate: 70.0, speed: 230.0, pulse: true, carry: 0.0 });
     rd.pool_at = NECK;
     rd.pool_max = 58.0;
+}
+
+/// The helmet flies off: two points, so it tumbles and lands on its rim. `strength` scales the pop.
+fn pop_helmet(rd: &mut Ragdoll, gore: &GoreArt, team: Team, dir: Vec2, base: Vec2, strength: f32) {
+    let (head, neck) = (rd.pts[HEAD].p, rd.pts[NECK].p);
+    let (a, b) = (rd.pts.len(), rd.pts.len() + 1);
+    let spin = if rand() < 0.5 { -1.0 } else { 1.0 };
+    let pop = base * 0.5 + (dir * (260.0 + rand() * 200.0) + Vec2::Y * (380.0 + rand() * 180.0)) * strength;
+    let mut pa = Pt::new(neck, 3.0, 1.0);
+    let mut pb = Pt::new(head, 4.5, 1.0);
+    pa.set_vel(pop - dir.perp() * spin * 160.0);
+    pb.set_vel(pop + dir.perp() * spin * 160.0);
+    rd.pts.extend([pa, pb]);
+    rd.links.push(Link { a, b, len: neck.distance(head), min_only: false });
+    rd.parts.push(Part {
+        entity: Entity::PLACEHOLDER,
+        mesh: gore.helmets[team.index()].clone(),
+        at: a,
+        a,
+        b,
+        u: vec2(0.6, 6.0),
+        scale: 1.0,
+        shade: false,
+    });
 }
 
 /// Tears the limb off at `joint`: the piece from `joint` to `child` gets its own copy of the joint.
@@ -871,6 +891,19 @@ fn make_art(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materi
         add(s)
     });
 
+    let mut bare_head = Shape::default();
+    bare_head.fill(&[vec2(-2.3, -1.9), vec2(2.5, -1.9), vec2(2.5, 3.2), vec2(-2.3, 3.2)], |_| ink);
+    bare_head.fill(&[vec2(-1.8, -1.5), vec2(2.0, -1.5), vec2(2.0, 3.2), vec2(-1.8, 3.2)], |_| rgb(0.45, 0.33, 0.26));
+    let mut face = arc(vec2(0.6, 5.6), 5.3, -0.17, 4.0, 14);
+    face.extend([vec2(1.6, 0.0), vec2(4.3, 0.4), vec2(6.1, 2.4)]);
+    bare_head.fill(&face, |_| ink);
+    let mut face = arc(vec2(0.6, 5.6), 4.8, -0.17, 4.0, 14);
+    face.extend([vec2(1.6, 0.5), vec2(4.0, 0.9), vec2(5.6, 2.6)]);
+    bare_head.fill(&face, move |p| skin.mix(&rgb(0.5, 0.36, 0.28), (1.0 - p.y / 9.0).clamp(0.0, 1.0)));
+    // Short dark hair over the crown and the back of the head.
+    bare_head.fill(&arc(vec2(0.2, 6.4), 5.0, 0.35, PI + 0.55, 14), |_| rgb(0.11, 0.08, 0.06));
+    bare_head.fill(&arc(vec2(4.4, 5.6), 0.55, 0.0, TAU, 8), |_| ink);
+
     let mut pool = Shape::default();
     let edge = LinearRgba::new(0.16, 0.004, 0.008, 0.9);
     let middle = LinearRgba::new(0.3, 0.012, 0.02, 0.97);
@@ -889,6 +922,7 @@ fn make_art(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materi
         wound: add(wound),
         chunks,
         helmets,
+        bare_head: add(bare_head),
         pool: add(pool),
         pool_material: materials.add(ColorMaterial { alpha_mode: AlphaMode2d::Blend, ..default() }),
         fade_lit: fade(&mut materials, Color::WHITE),

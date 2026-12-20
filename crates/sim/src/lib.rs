@@ -36,10 +36,17 @@ pub struct Input {
     pub fire: bool,
     pub reload: bool,
     pub prone: bool,
+    /// Shift held: run a little faster.
+    pub sprint: bool,
+    /// Right mouse held: aim down the sights. Tighter shots, a slow walk.
+    pub aim_down: bool,
     /// Q: back to the last gun, or between primary and pistol. Acts on the press.
     pub switch_weapon: bool,
     /// Number key held: 1 primary, 2 pistol, 3 frag, 4 flashbang, 5 smoke. 0 for none. Acts on the press.
+    /// A grenade key picks what Space throws.
     pub select: u8,
+    /// Space held: wind up a grenade. Release throws it.
+    pub throw: bool,
     /// E: hold next to a fallen teammate to revive, or press to take a gun from the ground.
     pub use_key: bool,
     /// World point the player aims at.
@@ -104,8 +111,6 @@ pub const CROUCH_HEIGHT: f32 = 30.0;
 pub const BODY_RADIUS: f32 = 9.0;
 pub const HEAD_RADIUS: f32 = 7.0;
 pub const PRONE_HEIGHT: f32 = 14.0;
-/// Most grenades of each kind a soldier can carry.
-pub const GRENADE_LIMIT: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GrenadeKind {
@@ -153,6 +158,8 @@ pub struct Soldier {
     pub roll_cooldown: f32,
     /// On the stairs along a back wall: no gravity and no walls, the feet follow the steps.
     pub on_stairs: bool,
+    /// Aiming down the sights this tick. See `Input::aim_down`.
+    pub aiming: bool,
     /// Seconds left of a vault over a low obstacle. 0 = not vaulting.
     pub vault_left: f32,
     /// Seconds left in which a jump still works after leaving the ground.
@@ -181,13 +188,15 @@ pub struct Soldier {
     pub using_secondary: bool,
     /// The FOB gun this soldier mans. It stands in for the guns carried until the soldier leaves it.
     pub mount: Option<emplacements::Mount>,
-    /// A grenade in hand in place of a gun. Fire winds it up, release throws it.
+    /// A grenade in hand in place of a gun, while Space winds it up.
     pub holding: Option<GrenadeKind>,
+    /// The grenade Space throws, while the soldier has one.
+    pub nade: GrenadeKind,
     /// Grenades carried, indexed by `GrenadeKind as usize`.
     pub grenades: [u8; 3],
     /// The free gear the player last picked. Every spawn hands it out again.
     pub kit: Kit,
-    /// Seconds fire has been held with a grenade in hand, up to `grenades::WINDUP_SECONDS`.
+    /// Seconds Space has been held, up to `grenades::WINDUP_SECONDS`.
     pub grenade_charge: f32,
     /// Seconds the trigger has been held crouched with the LAW up. It fires at `weapons::LAW_AIM`.
     pub law_aim: f32,
@@ -273,7 +282,6 @@ impl Soldier {
 pub struct Kit {
     pub primary: WeaponKind,
     pub secondary: WeaponKind,
-    pub grenades: [u8; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -327,6 +335,8 @@ pub enum Event {
     Explosion { owner: PlayerId, pos: Vec2 },
     Flashbang { pos: Vec2 },
     SmokePopped { pos: Vec2 },
+    /// A hand grenade went off under water: no blast, no flash, no cloud, only water thrown up.
+    Doused { pos: Vec2, kind: GrenadeKind },
     GunPickedUp { id: PlayerId },
     /// A team took a FOB.
     Captured { fob: u8, team: Team },
@@ -459,6 +469,7 @@ impl World {
             roll_left: 0.0,
             roll_cooldown: 0.0,
             on_stairs: false,
+            aiming: false,
             vault_left: 0.0,
             coyote_left: 0.0,
             jump_buffer: 0.0,
@@ -475,8 +486,9 @@ impl World {
             using_secondary: true,
             mount: None,
             holding: None,
+            nade: GrenadeKind::Frag,
             grenades: [0; 3],
-            kit: Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol, grenades: [0; 3] },
+            kit: Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol },
             grenade_charge: 0.0,
             law_aim: 0.0,
             flashed: 0.0,

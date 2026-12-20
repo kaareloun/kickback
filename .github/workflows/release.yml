@@ -1,6 +1,7 @@
 name: Release
 
 # A tag like v0.1.0 builds the game for Linux, Windows and macOS and puts the archives on its GitHub release.
+# It also adds kickback-web.zip: the browser build for game portals, with index.html at the top.
 # The landing page links to releases/latest/download/<file>, so the file names must not change.
 on:
   push:
@@ -84,8 +85,24 @@ jobs:
           name: macos
           path: dist/kickback-macos.zip
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - run: bash web/build.sh
+      - run: cd dist && zip ../kickback-web.zip index.html kickback.js kickback_bg.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: kickback-web.zip
+
   release:
-    needs: [linux, windows, macos]
+    needs: [linux, windows, macos, web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

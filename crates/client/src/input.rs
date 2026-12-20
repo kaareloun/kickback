@@ -67,10 +67,13 @@ fn send_input(
         fire: mouse.pressed(MouseButton::Left) && !overlay,
         reload: keys.pressed(KeyCode::KeyR),
         prone: keys.pressed(KeyCode::KeyX),
+        sprint: any(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+        aim_down: mouse.pressed(MouseButton::Right) && !overlay,
         switch_weapon: keys.pressed(KeyCode::KeyQ),
         // The buy menu uses the number keys itself.
         select: if overlay { 0 } else { number },
         use_key: keys.pressed(KeyCode::KeyE),
+        throw: keys.pressed(KeyCode::Space) && !overlay,
         aim: cursor.0,
     };
     sim.0.set_input(me.0, input);

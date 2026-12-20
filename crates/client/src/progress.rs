@@ -27,6 +27,12 @@ const CHALLENGE_XP: u32 = 750;
 const FIRST_WIN_XP: u32 = 1000;
 /// A kill from farther than this is a longshot, from closer than POINT_BLANK a point-blank kill.
 const LONGSHOT: f32 = 1000.0;
+/// Kills with one gun that reach the next mastery level, and the XP each level pays.
+const MASTERY: [u32; 6] = [10, 25, 50, 100, 250, 500];
+const ROMAN: [&str; 6] = ["I", "II", "III", "IV", "V", "VI"];
+const MASTERY_XP: u32 = 250;
+/// A soldier is about 1.8 m tall.
+const UNITS_PER_METRE: f32 = kickback_sim::STAND_HEIGHT / 1.8;
 const POINT_BLANK: f32 = 90.0;
 const RANK_UP_SECONDS: f32 = 3.4;
 /// The XP bar stays bright this long after XP comes in.
@@ -60,7 +66,8 @@ fn look_name(slot: Slot, style: u8) -> String {
 
 /// XP from one rank to the next. Each rank takes 250 more than the one before.
 fn step(rank: u32) -> u64 {
-    1000 + 250 * (rank as u64 - 1)
+    // The first ranks come fast, so a new player ranks up in the first match.
+    (300 * rank as u64).min(1000 + 250 * (rank as u64 - 1))
 }
 
 /// The rank for this much XP, the XP into it, and the XP it takes.
@@ -111,6 +118,12 @@ fn challenges(day: u32) -> [usize; 3] {
 pub struct Profile {
     pub xp: u64,
     pub best_streak: u32,
+    /// Most kills in one match.
+    best_kills: u32,
+    /// Longest kill in metres.
+    longest: u32,
+    /// Kills per gun, by the gun's name.
+    mastery: HashMap<String, u32>,
     /// The day the challenge progress is for, in days since 1970.
     day: u32,
     progress: [u32; 3],
@@ -127,6 +140,13 @@ impl Profile {
             match key.trim() {
                 "xp" => p.xp = n(value),
                 "best_streak" => p.best_streak = n(value) as u32,
+                "best_kills" => p.best_kills = n(value) as u32,
+                "longest" => p.longest = n(value) as u32,
+                "mastery" => {
+                    for (gun, kills) in value.split(',').filter_map(|g| g.split_once(':')) {
+                        p.mastery.insert(gun.trim().to_string(), n(kills) as u32);
+                    }
+                }
                 "day" => p.day = n(value) as u32,
                 "won_on" => p.won_on = n(value) as u32,
                 "progress" => {
@@ -143,7 +163,17 @@ impl Profile {
 
     fn save(&self) {
         let [a, b, c] = self.progress;
-        write(&format!("xp={}\nbest_streak={}\nday={}\nwon_on={}\nprogress={a},{b},{c}\n", self.xp, self.best_streak, self.day, self.won_on));
+        let mastery: Vec<String> = self.mastery.iter().map(|(gun, kills)| format!("{gun}:{kills}")).collect();
+        write(&format!(
+            "xp={}\nbest_streak={}\nbest_kills={}\nlongest={}\nmastery={}\nday={}\nwon_on={}\nprogress={a},{b},{c}\n",
+            self.xp,
+            self.best_streak,
+            self.best_kills,
+            self.longest,
+            mastery.join(","),
+            self.day,
+            self.won_on
+        ));
     }
 
     /// New challenges each day.
@@ -279,6 +309,8 @@ struct Track {
     blood: bool,
     /// The best streak was beaten this life and called out.
     best_told: bool,
+    /// The match's kill record was called out.
+    kills_told: bool,
     /// An artillery strike could be called last frame.
     strike_ready: bool,
 }
@@ -368,6 +400,32 @@ fn award(
                 }
                 if s.health < MAX_HEALTH * 0.25 {
                     add(75, "CLOSE CALL", AwardKind::Medal);
+                }
+                if let Some(kind) = weapon {
+                    let gun = kind.stats().name;
+                    let kills = profile.mastery.entry(gun.to_string()).or_default();
+                    *kills += 1;
+                    if let Some(level) = MASTERY.iter().position(|&m| m == *kills) {
+                        add(MASTERY_XP * (level as u32 + 1), &format!("{} MASTERY {}", gun.to_uppercase(), ROMAN[level]), AwardKind::Medal);
+                    }
+                }
+                // A record only counts once there is one to beat, so the first kills do not all call out.
+                if s.kills <= 1 {
+                    track.kills_told = false;
+                }
+                if s.kills > profile.best_kills {
+                    if profile.best_kills >= 3 && !track.kills_told {
+                        track.kills_told = true;
+                        add(200, "NEW BEST: MOST KILLS IN A MATCH", AwardKind::Medal);
+                    }
+                    profile.best_kills = s.kills;
+                }
+                let metres = (far / UNITS_PER_METRE) as u32;
+                if weapon.is_some() && metres > profile.longest {
+                    if profile.longest >= 20 {
+                        add(150, &format!("NEW LONGEST KILL {metres} M"), AwardKind::Medal);
+                    }
+                    profile.longest = metres;
                 }
                 if streak > profile.best_streak && streak >= 3 && !track.best_told {
                     track.best_told = true;
@@ -649,6 +707,27 @@ fn round_card(
     commands.entity(entity).despawn_children().with_children(|p| round_summary(p, &profile, &round));
 }
 
+/// What the player is close to, for the screen while dead: the next rank, the nearest daily challenge,
+/// and the next mastery level of the gun.
+pub fn goals(profile: &Profile, gun: WeaponKind) -> String {
+    let (r, into, need) = rank(profile.xp);
+    let mut next = format!("{} XP TO RANK {}", need - into, r + 1);
+    if let Some(&(_, slot, style)) = UNLOCKS.iter().find(|u| u.0 == r + 1) {
+        next += &format!("   UNLOCKS {}", look_name(slot, style));
+    }
+    let mut lines = vec![next];
+    let share = |c: &(&str, u32, u32)| c.1 as f32 / c.2 as f32;
+    if let Some((name, have, target)) = profile.challenges().into_iter().filter(|c| c.1 < c.2).max_by(|a, b| share(a).total_cmp(&share(b))) {
+        lines.push(format!("{name}   {have} / {target}"));
+    }
+    let name = gun.stats().name;
+    let kills = profile.mastery.get(name).copied().unwrap_or(0);
+    if let Some(level) = MASTERY.iter().position(|&m| m > kills) {
+        lines.push(format!("{}   {kills} / {} KILLS TO MASTERY {}", name.to_uppercase(), MASTERY[level], ROMAN[level]));
+    }
+    lines.join("\n")
+}
+
 pub fn round_summary(p: &mut ChildSpawnerCommands, profile: &Profile, round: &Round) {
     let k = 1.0 - (1.0 - round.counted).powi(3);
     let xp = (round.xp as f32 * k).round() as u32;
@@ -698,9 +777,10 @@ mod tests {
 
     #[test]
     fn ranks_take_more_xp_each_time_and_unlocks_climb() {
-        assert_eq!(rank(0), (1, 0, 1000));
-        assert_eq!(rank(1000), (2, 0, 1250));
-        assert_eq!(rank(2249), (2, 1249, 1250));
+        assert_eq!(rank(0), (1, 0, 300));
+        assert_eq!(rank(300), (2, 0, 600));
+        assert_eq!(rank(899), (2, 599, 600));
+        assert_eq!(rank(1_000_000).2, 1000 + 250 * (rank(1_000_000).0 as u64 - 1));
         assert!(UNLOCKS.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(UNLOCKS.len(), Slot::ALL.iter().map(|s| s.styles().len() - 1).sum::<usize>());
     }

@@ -75,6 +75,8 @@ struct Flash {
     /// The last kill was a headshot: the kill mark is bigger and gold.
     headshot: bool,
     round_winner: Option<Team>,
+    /// Who killed the local player last, in their team colour. Shown while dead.
+    killed_by: Option<(String, Color)>,
 }
 
 /// Points and feats of the local player, newest on top, under the middle of the screen.
@@ -170,8 +172,13 @@ struct FlashWhite;
 struct SlotsRow;
 #[derive(Component)]
 struct RespawnText;
+/// What the player is close to, shown while dead.
+#[derive(Component)]
+struct RespawnGoals;
 #[derive(Component)]
 struct RespawnLabel;
+#[derive(Component)]
+struct RespawnKiller;
 #[derive(Component)]
 struct RoundBanner;
 /// The thin lines above and below the round banner.
@@ -279,8 +286,10 @@ fn setup(mut commands: Commands) {
             Visibility::Hidden,
         ))
         .with_children(|p| {
+            p.spawn((RespawnKiller, caps("", 20.0, INK), Node { margin: UiRect::bottom(px(6)), ..default() }));
             p.spawn((RespawnLabel, caps("", 13.0, DIM)));
             p.spawn((RespawnText, text("", 44.0, INK)));
+            p.spawn((RespawnGoals, caps("", 12.0, GOLD), TextLayout::justify(Justify::Center), Node { margin: UiRect::top(px(18)), ..default() }));
         });
 
     commands
@@ -313,7 +322,18 @@ fn setup(mut commands: Commands) {
     commands.spawn((
         ChildOf(root),
         MvpCard(0.0),
-        Node { position_type: PositionType::Absolute, top: percent(37), width: percent(100), justify_content: JustifyContent::Center, display: Display::None, ..default() },
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(33),
+            // The highlights sit at the bottom, under the round's XP card.
+            bottom: px(180),
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::SpaceBetween,
+            display: Display::None,
+            ..default()
+        },
     ));
 
     // Health left of the centre line, the gun right of it, the weapon slots above both.
@@ -655,6 +675,12 @@ fn read_events(
                     None if killer.is_some() => "ARTILLERY".to_string(),
                     None => "BOUNDS".to_string(),
                 };
+                if victim == me.0 {
+                    let how = if zone == Some(HitZone::Head) { "HEADSHOT" } else { "KILLED" };
+                    // Grenades and shells carry no weapon, so they get no "WITH".
+                    let with = weapon.map_or(String::new(), |_| format!(" WITH {cause}"));
+                    flash.killed_by = killer.as_ref().map(|(n, c)| (format!("{how} BY {n}{with}"), *c));
+                }
                 let accent = killer.as_ref().map_or(victim_color, |k| k.1);
                 commands.entity(*feed).with_children(|p| {
                     feed_row(p, accent, mine, |p| {
@@ -714,7 +740,7 @@ fn weapon(
     let Some(s) = sim.0.soldier(me.0) else { return };
     if let Some(kind) = s.holding {
         writer.text(*ammo, 0).set_if_neq(format!("{}", s.grenades[kind as usize]));
-        writer.text(*ammo, 1).set_if_neq(format!(" / {}", kickback_sim::GRENADE_LIMIT));
+        writer.text(*ammo, 1).set_if_neq(String::new());
         writer.color(*ammo, 0).set_if_neq(TextColor(INK));
         writer.text(*name, 0).set_if_neq(kind.name().to_uppercase());
         reload.set_if_neq(Visibility::Hidden);
@@ -745,7 +771,8 @@ fn weapon(
     reload_fill.width = percent(100.0 * if reloading { 1.0 - held.reload_left / stats.reload } else { held.heat.min(1.0) });
 }
 
-/// Rebuilt when the carried weapons or the one in hand change. Keys as in the sim: 1 primary, 2 sidearm, 3 to 5 grenades.
+/// Rebuilt when the carried weapons or the one in hand change. Keys as in the sim: 1 primary, 2 sidearm, 3 to 5 pick
+/// the grenade Space throws. That one shows SPACE as its key.
 fn slots(mut commands: Commands, sim: Res<Sim>, me: Res<LocalPlayer>, row: Single<Entity, With<SlotsRow>>, mut last: Local<Vec<(String, String, bool)>>) {
     let Some(s) = sim.0.soldier(me.0) else { return };
     // At a FOB gun no carried gun is in hand.
@@ -755,10 +782,12 @@ fn slots(mut commands: Commands, sim: Res<Sim>, me: Res<LocalPlayer>, row: Singl
         now.push(("1".to_string(), s.weapon.kind.stats().name.to_uppercase(), gun_out && !s.using_secondary));
     }
     now.push(("2".to_string(), s.secondary.kind.stats().name.to_uppercase(), gun_out && s.using_secondary));
+    let next = kickback_sim::grenades::next_nade(s);
     for (i, kind) in GrenadeKind::ALL.into_iter().enumerate() {
         let n = s.grenades[i];
         if n > 0 {
-            now.push(((i + 3).to_string(), format!("{} x{n}", short(kind)), s.holding == Some(kind)));
+            let key = if next == Some(kind) { "SPACE".to_string() } else { (i + 3).to_string() };
+            now.push((key, format!("{} x{n}", short(kind)), s.holding == Some(kind)));
         }
     }
     if *last == now {
@@ -942,6 +971,9 @@ fn crosshair(
     }
     if !s.grounded {
         spread *= 3.0;
+    }
+    if s.aiming {
+        spread *= kickback_sim::combat::AIM_SPREAD;
     }
     // Online the server times the LAW and the minigun spin, so the bar times the held trigger here.
     use kickback_sim::weapons::{LAW_AIM, SPIN_DOWN, SPIN_UP};
@@ -1260,6 +1292,9 @@ fn overlay(
     mut white: Single<&mut BackgroundColor, With<FlashWhite>>,
     mut respawn: Single<&mut Text, With<RespawnText>>,
     mut label: Single<&mut Text, (With<RespawnLabel>, Without<RespawnText>)>,
+    mut goals: Single<&mut Text, (With<RespawnGoals>, Without<RespawnText>, Without<RespawnLabel>)>,
+    mut killer: Single<(&mut Text, &mut TextColor), (With<RespawnKiller>, Without<RespawnText>, Without<RespawnLabel>, Without<RespawnGoals>)>,
+    profile: Res<crate::progress::Profile>,
 ) {
     let Some(s) = sim.0.soldier(me.0) else {
         shade.set_if_neq(Visibility::Hidden);
@@ -1291,6 +1326,15 @@ fn overlay(
     };
     label.set_if_neq(Text::new(top));
     respawn.set_if_neq(Text::new(big));
+    let (by, color) = match &flash.killed_by {
+        Some((by, color)) if w.round_over_in <= 0.0 => (by.clone(), *color),
+        _ => (String::new(), INK),
+    };
+    killer.0.set_if_neq(Text::new(by));
+    killer.1.set_if_neq(TextColor(color));
+    if !s.alive {
+        goals.set_if_neq(Text::new(crate::progress::goals(&profile, s.weapon.kind)));
+    }
 }
 
 fn short(kind: GrenadeKind) -> &'static str {
@@ -1387,6 +1431,8 @@ struct Mvp {
     deaths: u32,
     score: u32,
     color: Color,
+    /// Who was best at what this round, under the card.
+    highlights: Vec<crate::highlights::Highlight>,
 }
 
 /// Rebuilt every frame while it shows, so it can fade as a whole.
@@ -1395,6 +1441,7 @@ fn mvp(
     sim: Res<Sim>,
     flash: Res<Flash>,
     time: Res<Time>,
+    highlights: Res<crate::highlights::Highlights>,
     card: Single<(Entity, &mut MvpCard, &mut Node)>,
     mut best: Local<Option<Mvp>>,
 ) {
@@ -1402,7 +1449,8 @@ fn mvp(
     let winner = flash.round_winner.filter(|_| w.round_over_in > 0.0 && !rules::match_decided(w));
     let now = winner.and_then(|team| w.soldiers.iter().filter(|s| s.team == team).max_by_key(|s| (s.score, s.kills)));
     if let Some(s) = now {
-        *best = Some(Mvp { name: s.name.clone(), kills: s.kills, deaths: s.deaths, score: s.score, color: team_color(w, s.team) });
+        let highlights = crate::highlights::best(w, &highlights, false, |t| team_color(w, t));
+        *best = Some(Mvp { name: s.name.clone(), kills: s.kills, deaths: s.deaths, score: s.score, color: team_color(w, s.team), highlights });
     }
     let (entity, mut card, mut node) = card.into_inner();
     approach(&mut card.0, now.is_some(), time.delta_secs(), if now.is_some() { 0.35 } else { 0.45 });
@@ -1439,6 +1487,7 @@ fn mvp(
                 }
             });
         });
+        p.spawn((Node::default(), UiTransform::from_translation(Val2::px(0.0, rise * 1.6)))).with_children(|p| crate::highlights::cards(p, &mvp.highlights));
     });
 }
 

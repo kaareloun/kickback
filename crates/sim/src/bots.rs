@@ -5,6 +5,8 @@ use crate::{Bounds, DT, Input, PlayerId, Soldier, WeaponKind, World, rules};
 
 const SCAN_TICKS: u64 = 12;
 const SIGHT_RANGE: f32 = 1500.0;
+/// Players up to this rank count as new. See `scan`.
+const ROOKIE_RANKS: std::ops::RangeInclusive<u16> = 1..=3;
 
 /// What one bot remembers between ticks.
 #[derive(Clone, Debug, Default)]
@@ -93,8 +95,11 @@ fn scan(soldiers: &[Soldier], map: &Map, smokes: &[crate::Smoke], rng: &mut fast
             if b.target != Some(id) {
                 b.target = Some(id);
                 b.seen_for = 0.0;
-                b.reaction = 0.25 + rng.f32() * 0.2;
-                b.aim_error = (0.04 + rng.f32() * 0.1) * if rng.bool() { 1.0 } else { -1.0 };
+                // New players get a slower, looser bot, so their first fights can be won.
+                let rookie = soldiers.iter().find(|s| s.id == id).is_some_and(|s| !s.is_bot && ROOKIE_RANKS.contains(&s.rank));
+                let (slow, loose) = if rookie { (0.3, 2.0) } else { (0.0, 1.0) };
+                b.reaction = 0.25 + rng.f32() * 0.2 + slow;
+                b.aim_error = (0.04 + rng.f32() * 0.1) * loose * if rng.bool() { 1.0 } else { -1.0 };
                 b.recoil_control = 0.4 + rng.f32() * 0.4;
                 b.aim_head = rng.f32() < 0.25;
             }

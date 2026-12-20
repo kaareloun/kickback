@@ -25,7 +25,7 @@ impl Plugin for SoldierViewPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "soldier.wesl");
         app.add_plugins(Material2dPlugin::<SoldierMaterial>::default())
-            .add_systems(Startup, make_art).add_systems(Update, ((sync_rigs, animate).chain(), draw_drops, soak));
+            .add_systems(Startup, make_art).add_systems(Update, ((sync_rigs, animate, dirty).chain(), draw_drops, soak, thrown));
     }
 }
 
@@ -35,7 +35,8 @@ pub struct SoldierMaterial {
     /// rgb multiplies the colours, alpha scales the rim.
     #[uniform(0)]
     tint: LinearRgba,
-    /// x: how wet the soldiers are, from the rain.
+    /// x: how wet the soldiers are, from the rain. y: world height of the mud on the uniform, z: of the wet cloth,
+    /// w: how wet that cloth still is.
     #[uniform(1)]
     wet: Vec4,
 }
@@ -67,6 +68,8 @@ pub struct SoldierRig {
     air: f32,
     reload: f32,
     kick: f32,
+    /// 0..1, aiming down the sights: the gun up at the cheek, the head down on the stock.
+    ads: f32,
     squash: f32,
     /// What the squash springs toward: set by a jump or a landing, then it fades.
     squash_goal: f32,
@@ -192,6 +195,7 @@ fn sync_rigs(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     art: Res<SoldierArt>,
+    mut materials: ResMut<Assets<SoldierMaterial>>,
     rigs: Query<(Entity, &SoldierRig)>,
 ) {
     let soldiers = &sim.0.soldiers;
@@ -205,7 +209,61 @@ fn sync_rigs(
         }
     }
     for s in soldiers.iter().filter(|s| !have.contains(&s.id)) {
-        spawn_rig(&mut commands, &art, s, role(&sim.0, s), wants_tag(s));
+        spawn_rig(&mut commands, &art, &mut materials, s, role(&sim.0, s), wants_tag(s));
+    }
+}
+
+/// Mud and water a soldier has been in, as heights up the body from the feet. They stay on the uniform after.
+#[derive(Component)]
+struct Dirt {
+    mud: f32,
+    soak: f32,
+    /// 1 fresh out of the water, 0 dry.
+    wet: f32,
+    /// This soldier's own copies of the lit and shaded materials.
+    paint: [Handle<SoldierMaterial>; 2],
+}
+
+/// Seconds wet cloth takes to dry, and how fast caked mud flakes off, in px per second.
+const DRY_SECONDS: f32 = 40.0;
+const FLAKE: f32 = 0.15;
+
+/// Marks what a soldier wades through on the uniform: mud up to where it reached, dark wet cloth up to the water line.
+/// Lying down in either covers the whole body. Water slowly washes the mud off. A new life starts clean.
+fn dirty(time: Res<Time>, sim: Res<Sim>, mut rigs: Query<(&SoldierRig, &mut Dirt)>, mut materials: ResMut<Assets<SoldierMaterial>>) {
+    let dt = time.delta_secs();
+    let world = &sim.0;
+    for (rig, mut dirt) in &mut rigs {
+        let Some(s) = world.soldier(rig.id) else { continue };
+        if !s.alive {
+            (dirt.mud, dirt.soak, dirt.wet) = (0.0, 0.0, 0.0);
+            continue;
+        }
+        let whole = kickback_sim::STAND_HEIGHT + 12.0;
+        let sink = kickback_sim::movement::in_mud(&world.map, s) * kickback_sim::map::MUD_DEPTH;
+        if sink > 0.5 {
+            dirt.mud = dirt.mud.max(if s.prone { whole } else { sink * 1.5 });
+        }
+        let depth = kickback_sim::water::water_at(&world.map, &world.water, s.pos.x).map_or(0.0, |level| level - s.pos.y);
+        if depth > 1.0 {
+            dirt.soak = dirt.soak.max(if s.prone { whole } else { depth });
+            dirt.wet = 1.0;
+            if depth > dirt.mud {
+                dirt.mud = (dirt.mud - dt * 6.0).max(0.0);
+            }
+        }
+        dirt.wet = (dirt.wet - dt / DRY_SECONDS).max(0.0);
+        if dirt.wet == 0.0 {
+            dirt.soak = 0.0;
+        }
+        dirt.mud = (dirt.mud - dt * FLAKE).max(0.0);
+        for handle in &dirt.paint {
+            if let Some(mut m) = materials.get_mut(handle) {
+                m.wet.y = if dirt.mud > 0.0 { s.pos.y + dirt.mud } else { -1e6 };
+                m.wet.z = if dirt.soak > 0.0 { s.pos.y + dirt.soak } else { -1e6 };
+                m.wet.w = dirt.wet;
+            }
+        }
     }
 }
 
@@ -225,8 +283,49 @@ fn role(world: &kickback_sim::World, s: &Soldier) -> usize {
     (s.team != world.attackers) as usize
 }
 
-fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize, tagged: bool) {
+/// A hand grenade in flight, drawn with the same art as the one in the hand.
+#[derive(Component)]
+struct Thrown(u32);
+
+/// Shows each thrown grenade where the sim has it, tumbling end over end as it flies. Heavy, so it turns slowly.
+fn thrown(
+    mut commands: Commands,
+    sim: Res<Sim>,
+    art: Res<SoldierArt>,
+    fixed: Res<Time<Fixed>>,
+    time: Res<Time>,
+    mut shown: Query<(Entity, &Thrown, &mut Transform)>,
+) {
+    let alpha = fixed.overstep_fraction();
+    let dt = time.delta_secs();
+    let mut have = Vec::new();
+    for (e, t, mut tf) in &mut shown {
+        let Some(g) = sim.0.grenades.iter().find(|g| g.id == t.0) else {
+            commands.entity(e).despawn();
+            continue;
+        };
+        let pos = g.pos - g.vel * kickback_sim::DT * (1.0 - alpha);
+        tf.translation = pos.extend(z::SOLDIERS + 2.0);
+        tf.rotate_z(-g.vel.x * 0.014 * dt);
+        have.push(t.0);
+    }
+    for g in sim.0.grenades.iter().filter(|g| g.weapon.is_none() && !have.contains(&g.id)) {
+        commands.spawn((
+            Thrown(g.id),
+            Mesh2d(art.in_hand[g.kind as usize].clone()),
+            MeshMaterial2d(art.lit.clone()),
+            Transform::from_translation(g.pos.extend(z::SOLDIERS + 2.0)).with_scale(Vec3::splat(1.15)),
+        ));
+    }
+}
+
+fn spawn_rig(commands: &mut Commands, art: &SoldierArt, materials: &mut Assets<SoldierMaterial>, s: &Soldier, role: usize, tagged: bool) {
     let team = &art.teams[role];
+    let mut own = |h: &Handle<SoldierMaterial>| {
+        let m = materials.get(h).expect("made at startup").clone();
+        materials.add(m)
+    };
+    let paint = [own(&art.lit), own(&art.shade)];
     let root = commands.spawn((Transform::default(), Visibility::Hidden, SoldierPose::default())).id();
     let parts = std::array::from_fn(|i| {
         let mesh = match i {
@@ -248,9 +347,9 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
             ChildOf(root),
         ));
         match i {
-            BACK_THIGH | BACK_SHIN | BACK_BOOT | BACK_UPPER | BACK_FORE | BACK_HAND => part.insert(MeshMaterial2d(art.shade.clone())),
+            BACK_THIGH | BACK_SHIN | BACK_BOOT | BACK_UPPER | BACK_FORE | BACK_HAND => part.insert(MeshMaterial2d(paint[1].clone())),
             SHADOW => part.insert(MeshMaterial2d(art.shadow_material.clone())),
-            _ => part.insert(MeshMaterial2d(art.lit.clone())),
+            _ => part.insert(MeshMaterial2d(paint[0].clone())),
         };
         part.id()
     });
@@ -265,6 +364,7 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
             ))
             .id()
     });
+    commands.entity(root).insert(Dirt { mud: 0.0, soak: 0.0, wet: 0.0, paint: paint.clone() });
     commands.entity(root).insert(SoldierRig {
         id: s.id,
         role,
@@ -280,6 +380,7 @@ fn spawn_rig(commands: &mut Commands, art: &SoldierArt, s: &Soldier, role: usize
         air: 0.0,
         reload: 0.0,
         kick: 0.0,
+        ads: 0.0,
         squash: 0.0,
         squash_goal: 0.0,
         tuck: 0.0,
@@ -335,10 +436,10 @@ fn draw_drops(mut commands: Commands, sim: Res<Sim>, art: Res<SoldierArt>, mut v
 /// Then recoil distance and recoil time.
 fn gun_spec(kind: WeaponKind) -> (Vec2, Vec2, f32, f32) {
     match kind {
-        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (vec2(8.2, -4.2), vec2(18.5, -1.8), 2.2, 0.08),
+        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (vec2(8.2, -4.2), vec2(18.5, -1.8), 2.8, 0.09),
         WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (vec2(7.0, -4.2), vec2(11.2, -5.6), 1.6, 0.06),
-        WeaponKind::Shotgun | WeaponKind::SawnOff => (vec2(5.2, -1.8), vec2(16.5, -1.8), 4.5, 0.22),
-        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => (vec2(9.2, -4.2), vec2(19.5, -1.6), 5.0, 0.3),
+        WeaponKind::Shotgun | WeaponKind::SawnOff => (vec2(5.2, -1.8), vec2(16.5, -1.8), 6.5, 0.26),
+        WeaponKind::Sniper | WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => (vec2(9.2, -4.2), vec2(19.5, -1.6), 7.5, 0.34),
     }
 }
 
@@ -426,9 +527,10 @@ fn animate(
         ease(&mut rig.prone, s.prone as u8 as f32, if s.prone && !s.grounded { 20.0 } else { 9.0 });
         ease(&mut rig.air, !s.grounded as u8 as f32, if s.grounded { 20.0 } else { 7.0 });
         ease(&mut rig.reload, (s.held().reload_left > 0.0) as u8 as f32, 12.0);
+        ease(&mut rig.ads, (s.aiming && s.held().reload_left <= 0.0) as u8 as f32, 12.0);
         ease(&mut rig.kneel, work.is_some() as u8 as f32, 8.0);
         // Grenade: fire held with a grenade out draws the hand back, letting go throws.
-        ease(&mut rig.windup, (s.input.fire && s.holding.is_some() && !throws.contains(&s.id)) as u8 as f32, 10.0);
+        ease(&mut rig.windup, (s.input.throw && s.holding.is_some() && !throws.contains(&s.id)) as u8 as f32, 10.0);
         rig.throw = if throws.contains(&s.id) { 1.0 } else { (rig.throw - dt / THROW_SECONDS).max(0.0) };
         rig.kick = if shots.contains(&s.id) { 1.0 } else { (rig.kick - dt / kick_time).max(0.0) };
         // Squash on landing, stretch (below 0) on takeoff.
@@ -567,8 +669,10 @@ fn animate(
         let ankles = [0, 1].map(|i| reach_to(hips[i], ankles[i], THIGH + SHIN));
         let knees = [0, 1].map(|i| ik(hips[i], ankles[i], THIGH, SHIN, 1.0));
 
+        // Aiming down the sights: the chest leans in, the gun comes up to the cheek and the head drops onto the stock.
+        let ads = rig.ads * (1.0 - p) * (1.0 - rig.tuck);
         // Upper body leans with the aim, the run and the crouch.
-        let lean = aim * 0.22 - rig.run * (0.1 + 0.12 * speed) * (1.0 - rig.air) - c * 0.5 + c * aim * 0.15
+        let lean = -ads * 0.12 + aim * 0.22 - rig.run * (0.1 + 0.12 * speed) * (1.0 - rig.air) - c * 0.5 + c * aim * 0.15
             + kick * 0.06
             + flinch * 0.22
             - surge * 0.16
@@ -581,20 +685,20 @@ fn animate(
         let rot = Vec2::from_angle(lean);
         // Recoil pushes the shoulder back, not just the gun.
         let shoulder = hip + rot.rotate(vec2(-0.5 - 1.2 * kick, 8.0)) + vec2(0.0, 0.25 * breath);
-        let neck = hip + rot.rotate(vec2(0.0, 10.5)) + vec2(0.0, 0.25 * breath);
+        let neck = hip + rot.rotate(vec2(0.0, 10.5)) + vec2(0.0, 0.25 * breath) + vec2(1.2, -1.0) * ads;
         let head_angle = lerp(lerp(lean * 0.4 + aim.clamp(-0.8, 0.8) * 0.5, -0.9, rig.tuck), -1.1 + aim.clamp(-0.4, 0.8) * 0.4, p) + 0.35 * glance - 0.2 * inspect;
         let head_angle = lerp(lerp(head_angle, land.head + aim * 0.3, land_w), throw.head + aim * 0.3, throw_w);
-        let head_angle = body_f(head_angle, |p| p.head) + flinch * 0.45 + kick * 0.05;
+        let head_angle = body_f(head_angle, |p| p.head) + flinch * 0.45 + kick * 0.05 - ads * 0.3;
 
         let progress = 1.0 - s.held().reload_left / s.held().kind.stats().reload;
         let reload = reload_clip(s.held().kind).sample(progress);
         let gun_angle = lerp(aim, reload.gun_angle + aim * 0.3, rig.reload)
             + kick * 0.08
-            + (rig.phase * TAU * 2.0).sin() * 0.03 * rig.run * (1.0 - rig.air);
+            + (rig.phase * TAU * 2.0).sin() * 0.03 * rig.run * (1.0 - rig.air) * (1.0 - ads);
         let gun_angle = lerp(lerp(gun_angle, -2.4, rig.tuck), 0.75 + 0.12 * (idle_time * 2.6).sin(), inspect) - 1.2 * smooth(rig.switch);
         let gun_angle = body_f(lerp(gun_angle, throw.gun_angle, throw_w), |p| p.gun_angle);
         let gun_dir = Vec2::from_angle(gun_angle);
-        let gun = vec2(-3.0, 2.0) * rig.tuck + shoulder + vec2(2.0, -1.0).lerp(reload.gun, rig.reload) - gun_dir * kick_dist * kick;
+        let gun = vec2(-3.0, 2.0) * rig.tuck + vec2(-1.0, 2.4) * ads + shoulder + vec2(2.0, -1.0).lerp(reload.gun, rig.reload) - gun_dir * kick_dist * kick;
         let gun = shoulder + body((gun - shoulder).lerp(throw.gun, throw_w), |p| p.gun);
         let on_gun = |v: Vec2| gun + gun_dir.rotate(v);
         let off_hand = on_gun(fore).lerp(shoulder + reload.hands[1], rig.reload);
@@ -1167,12 +1271,26 @@ fn make_art(
     let nade = |body: LinearRgba, band: LinearRgba, round: bool| {
         let mut n = Shape::default();
         if round {
-            let egg: Vec<Vec2> = arc(Vec2::ZERO, 1.0, 0.0, TAU, 14).iter().map(|p| *p * vec2(2.4, 2.9)).collect();
+            // A cast iron egg cut into a grid of squares, with a glint up top.
+            let egg: Vec<Vec2> = arc(Vec2::ZERO, 1.0, 0.0, TAU, 18).iter().map(|p| *p * vec2(2.4, 2.9)).collect();
             n.inked(&egg, side(body, 2.4));
-            n.fill(&rrect(-2.3, -0.3, 2.3, 0.3, 0.1), flat(tone(body, 0.7)));
+            for y in [-1.5, 0.0, 1.5] {
+                let half = 2.4 * (1.0 - (y / 2.9f32).powi(2)).sqrt() - 0.25;
+                n.fill(&rrect(-half, y - 0.14, half, y + 0.14, 0.05), flat(tone(body, 0.55)));
+            }
+            for x in [-1.1, 1.1] {
+                let half = 2.9 * (1.0 - (x / 2.4f32).powi(2)).sqrt() - 0.3;
+                n.fill(&rrect(x - 0.13, -half, x + 0.13, half, 0.05), flat(tone(body, 0.6)));
+            }
+            n.fill(&arc(vec2(-0.9, 1.3), 0.55, 0.0, TAU, 8), flat(tone(body, 1.9)));
         } else {
+            // A sheet steel can: a lit side, the colour band, and vent holes in the lid.
             n.inked(&rrect(-1.9, -2.8, 1.9, 2.6, 0.6), side(body, 1.9));
+            n.fill(&rrect(-1.5, -2.4, -0.9, 2.2, 0.3), flat(tone(body, 1.35)));
             n.fill(&rrect(-1.9, 0.2, 1.9, 1.2, 0.1), flat(band));
+            for x in [-0.9, 0.0, 0.9] {
+                n.fill(&arc(vec2(x, -2.1), 0.28, 0.0, TAU, 6), flat(tone(body, 0.4)));
+            }
         }
         n.inked(&rrect(-1.0, 2.4, 1.0, 3.8, 0.3), flat(metal));
         n.fill(&poly(&[(0.8, 3.6), (1.8, 3.4), (2.6, -1.4), (2.0, -1.6)]), flat(tone(metal, 1.8)));
@@ -1224,8 +1342,8 @@ fn make_art(
             // At the mortar the soldier holds the next round.
             round,
         ],
-        lit: soldier_materials.add(SoldierMaterial { tint: LinearRgba::WHITE, wet: Vec4::ZERO }),
-        shade: soldier_materials.add(SoldierMaterial { tint: Color::srgba(0.6, 0.6, 0.65, 0.5).into(), wet: Vec4::ZERO }),
+        lit: soldier_materials.add(SoldierMaterial { tint: LinearRgba::WHITE, wet: Vec4::new(0.0, -1e6, -1e6, 0.0) }),
+        shade: soldier_materials.add(SoldierMaterial { tint: Color::srgba(0.6, 0.6, 0.65, 0.5).into(), wet: Vec4::new(0.0, -1e6, -1e6, 0.0) }),
         shadow_material: materials.add(ColorMaterial::default()),
     };
     commands.insert_resource(art);

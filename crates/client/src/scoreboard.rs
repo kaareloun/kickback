@@ -79,7 +79,7 @@ fn show(
     mut board_open: ResMut<ScoreboardOpen>,
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
-    (profile, round): (Res<Profile>, Res<Round>),
+    (profile, round, highlights): (Res<Profile>, Res<Round>, Res<crate::highlights::Highlights>),
     board: Single<(Entity, &mut Board, &mut Node, &mut BackgroundColor)>,
 ) {
     let (entity, mut board, mut node, mut backdrop) = board.into_inner();
@@ -104,6 +104,8 @@ fn show(
     commands.entity(entity).despawn_children().with_children(|p| {
         if match_over {
             p.spawn((Node::default(), UiTransform::from_translation(rise))).with_children(|p| result(p, w));
+            let best = crate::highlights::best(w, &highlights, true, |t| role(w, t).0);
+            p.spawn((Node::default(), UiTransform::from_translation(rise))).with_children(|p| crate::highlights::cards(p, &best));
         }
         p.spawn((Node { column_gap: px(40), ..default() }, UiTransform::from_translation(rise))).with_children(|p| {
             for team in [Team::Red, Team::Blue] {

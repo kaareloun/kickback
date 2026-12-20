@@ -88,6 +88,13 @@ fn pools(map: &Map, depth: f32) -> Vec<Pool> {
 pub fn initial_depth(map: &Map) -> Vec<f32> {
     let mut depth = vec![0.0; map.ground.len()];
     for p in pools(map, DEPTH) {
+        // Trenches start dry, with mud on the floor.
+        let trench = map.mud.iter().enumerate().any(|(i, &m)| m > 0.0 && map.ground[i] < p.level && (p.x0..p.x1).contains(&(i as f32 * map.ground_step)));
+        let under_roof = (0..map.ground.len()).map(|i| i as f32 * map.ground_step).any(|x| (p.x0..p.x1).contains(&x) && map.indoors(x));
+        let yard = map.fobs.iter().any(|f| f.x > p.x0 - 150.0 && f.x < p.x1 + 150.0);
+        if trench || under_roof || yard {
+            continue;
+        }
         for (i, d) in depth.iter_mut().enumerate() {
             let x = i as f32 * map.ground_step;
             if x > p.x0 && x < p.x1 {
@@ -139,10 +146,21 @@ pub fn step(ground: &[f32], depth: &mut [f32], rain: impl Fn(usize) -> f32, dt: 
     }
 }
 
-/// The water line at `x`, where the water is deep enough to splash in.
+/// The water line at `x`, where the water is deep enough to splash in. None over ice.
 pub fn water_at(map: &Map, depth: &[f32], x: f32) -> Option<f32> {
     let i = ((x / map.ground_step).round() as usize).min(depth.len() - 1);
-    (depth[i] > 2.0).then(|| map.ground[i] + depth[i])
+    (depth[i] > 2.0 && !frozen(map, x)).then(|| map.ground[i] + depth[i])
+}
+
+/// Water deep in the winter band is frozen over. Where winter blends into a rainy band it stays open water.
+pub fn frozen(map: &Map, x: f32) -> bool {
+    crate::biome::weights(map, x)[crate::biome::Biome::Winter as usize] > 0.9
+}
+
+/// The top of the ice at `x`: a floor that soldiers and grenades stop on.
+pub fn ice_at(map: &Map, depth: &[f32], x: f32) -> Option<f32> {
+    let i = ((x / map.ground_step).round() as usize).min(depth.len() - 1);
+    (depth[i] > 2.0 && frozen(map, x)).then(|| map.ground[i] + depth[i])
 }
 
 
@@ -153,6 +171,15 @@ pub fn update(world: &mut World) {
     let map = &world.map;
     let rain_at = |i: usize| crate::biome::band_weights(map, i as f32 * map.ground_step).iter().zip(rain).map(|(k, r)| k * r).sum();
     step(&map.ground, &mut world.water, rain_at, DT);
+    // Water that runs in under a roof soaks into the floor. Mud drinks rain and ground water, so trenches stay
+    // muddy, not flooded.
+    for (i, d) in world.water.iter_mut().enumerate() {
+        if map.indoors(i as f32 * map.ground_step) {
+            *d = 0.0;
+        } else if map.mud[i] > 0.0 {
+            *d = (*d - (SOAK_THIN + SEEP) * DT).max(0.0);
+        }
+    }
     for i in 0..world.soldiers.len() {
         let s = &mut world.soldiers[i];
         if !s.alive {
@@ -183,6 +210,10 @@ mod tests {
             } else if x > 1200.0 {
                 *h = 300.0 + (x - 1200.0) * 0.3;
             }
+        }
+        // FOB yards start dry. Keep the FOBs clear of the ditch.
+        for f in &mut map.fobs {
+            f.x = 1900.0;
         }
         map
     }
@@ -231,10 +262,10 @@ mod tests {
 
     #[test]
     fn a_soldier_lying_in_a_flooded_ditch_drowns_and_one_standing_in_it_does_not() {
-        let mut world = World::new(3);
+        let deepest = |w: &World| (0..w.water.len()).max_by(|&i, &j| w.water[i].total_cmp(&w.water[j])).unwrap();
+        let mut world = (0..20).map(World::new).find(|w| w.water[deepest(w)] > 20.0).expect("a map with a flooded ditch");
         let (a, b) = (world.add_player("a", true), world.add_player("b", true));
-        let i = (0..world.water.len()).max_by(|&i, &j| world.water[i].total_cmp(&world.water[j])).unwrap();
-        assert!(world.water[i] > 20.0, "the map has a flooded ditch");
+        let i = deepest(&world);
         let x = i as f32 * world.map.ground_step;
         let floor = Vec2::new(x, world.map.ground[i]);
         for (id, prone) in [(a, true), (b, false)] {

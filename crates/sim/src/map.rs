@@ -20,6 +20,10 @@ const EARTH_GIVE: f32 = 1.1;
 const BLOCK: f32 = 40.0;
 /// Base building: inner wall x, slab and wall thickness, door height.
 const BASE_W: f32 = 460.0;
+/// The deepest mud. Up to the shins of a standing soldier.
+pub const MUD_DEPTH: f32 = 10.0;
+/// Floor of a roofed trench under the field, deep enough to stand up in under the roof.
+const DUGOUT_DEPTH: f32 = 80.0;
 const WALL: f32 = 20.0;
 const SLAB: f32 = 16.0;
 const DOOR: f32 = 100.0;
@@ -156,6 +160,10 @@ pub struct Map {
     pub stairs: Vec<Stair>,
     /// Every hit on the terrain so far, in order. Clients replay them on the generated map.
     pub hits: Vec<TerrainHit>,
+    /// Depth of soft mud on each ground column, up to `MUD_DEPTH`. Feet sink into it and it slows the run.
+    pub mud: Vec<f32>,
+    /// The covered part of each roofed trench, from its floor to the underside of its roof: (min, max).
+    pub tunnels: Vec<(Vec2, Vec2)>,
     /// Goes up whenever the solid shapes change, so the client knows to redraw them.
     pub revision: u32,
     /// Segment indices per `CELL` wide x column.
@@ -237,6 +245,36 @@ impl Half {
     }
 }
 
+/// Mud on the floor of every roofed trench, and patches out in the open: more of them in low ground, none
+/// in standing water, the bases, the houses or at the FOB flags. The map is mirrored, so the mud is too.
+/// Mud on the ground. `trenches` are trench floors with their own mud depth.
+fn mud_patches(map: &Map, trenches: &[(f32, f32, f32)]) -> Vec<f32> {
+    let s = (map.seed % 977) as f32;
+    let n = map.ground.len();
+    let water = crate::water::initial_depth(map);
+    (0..n)
+        .map(|i| {
+            let x = i as f32 * map.ground_step;
+            if let Some(&(_, _, mud)) = trenches.iter().find(|&&(a, b, _)| x > a - 10.0 && x < b + 10.0) {
+                return mud;
+            }
+            if (i.saturating_sub(4)..(i + 5).min(n)).any(|k| water[k] > 0.0) {
+                return 0.0;
+            }
+            let m = x.min(map.width - x);
+            let indoors = map.backdrops.iter().any(|(lo, hi)| x > lo.x - 40.0 && x < hi.x + 40.0);
+            let flag = map.fobs.iter().any(|f| (f.x - x).abs() < 160.0);
+            if m < BASE_W + 300.0 || indoors || flag {
+                return 0.0;
+            }
+            let around = (i.saturating_sub(6)..(i + 7).min(n)).map(|k| map.ground[k]).sum::<f32>() / (i + 7).min(n).saturating_sub(i.saturating_sub(6)) as f32;
+            let low = ((around - map.ground[i]) / 30.0).clamp(0.0, 1.0);
+            let patch = (m * 0.0041 + s).sin() + (m * 0.0107 + s * 1.3).sin() * 0.7;
+            ((patch + low * 0.8 - 0.9) * 12.0).clamp(0.0, MUD_DEPTH)
+        })
+        .collect()
+}
+
 impl Map {
     pub fn generate(seed: u64) -> Map {
         let mut rng = fastrand::Rng::with_seed(seed);
@@ -266,14 +304,39 @@ impl Map {
             (ruin - 90.0, MID),
         ];
         let mut x = BASE_W + 260.0;
+        // Trenches dug deeper than a ditch, with a timber roof over the middle: a short tunnel under the field.
+        let mut trenches = Vec::new();
+        let mut tunnels = Vec::new();
+        let mut roof = true;
         while x < MID {
             x += range(&mut rng, 120.0, 300.0);
             let (w, depth) = if rng.f32() < 0.45 { (range(&mut rng, 150.0, 260.0), range(&mut rng, 46.0, 62.0)) } else { (range(&mut rng, 50.0, 80.0), range(&mut rng, 28.0, 40.0)) };
-            if let Some(&(_, end)) = keep_flat.iter().find(|&&(a, b)| x + w + 40.0 > a && x - 40.0 < b) {
+            let clash = |w: f32| keep_flat.iter().find(|&&(a, b)| x + w + 40.0 > a && x - 40.0 < b).copied();
+            // Every other ditch is roofed over, if the longer dugout fits between the flat yards.
+            let long = range(&mut rng, 360.0, 480.0);
+            let dugout = roof && clash(long).is_none();
+            let (w, depth) = if dugout { (long, DUGOUT_DEPTH) } else { (w, depth) };
+            if let Some((_, end)) = clash(w) {
                 x = end;
                 continue;
             }
+            let top = surface[(x / GROUND_STEP) as usize];
             ditch(&mut surface, x, w, depth);
+            roof = !dugout;
+            // Trench floors never hold water: most are deep mud, the rest a damp skin of it.
+            let deep = ((x * 0.0173).sin() * 43758.5).fract().abs() < 0.65;
+            let mud = if dugout { MUD_DEPTH * 0.8 } else if deep { MUD_DEPTH * (0.5 + 0.4 * ((x * 0.031).sin() * 0.5 + 0.5)) } else { MUD_DEPTH * 0.15 };
+            if !dugout {
+                trenches.push((x + w * 0.15, x + w * 0.85, mud));
+            }
+            if dugout {
+                let side = (depth * 0.8).min(w * 0.3);
+                // Logs under a thick layer of earth, so the field runs on over the dugout.
+                let (x0, x1) = (x + side + 10.0, x + w - side - 10.0);
+                half.platforms.push(Platform::new(vec![Vec2::new(x0, top - 20.0), Vec2::new(x1, top - 20.0), Vec2::new(x1 - 6.0, top + 3.0), Vec2::new(x0 + 6.0, top + 3.0)], Material::Earth));
+                trenches.push((x + side, x + w - side, mud));
+                tunnels.push((Vec2::new(x0, top - depth), Vec2::new(x1, top - 20.0)));
+            }
             // Sandbags on the lip that faces the enemy.
             if w > 120.0 && rng.bool() {
                 let lip = x + w + 6.0;
@@ -323,6 +386,8 @@ impl Map {
         let base_box = (Vec2::new(0.0, SURFACE), Vec2::new(BASE_W, floors[1] + STOREY));
         let mut map = Map {
             seed,
+            mud: Vec::new(),
+            tunnels: Vec::new(),
             width: WIDTH,
             ground,
             ground_step: GROUND_STEP,
@@ -354,6 +419,9 @@ impl Map {
             map.platforms.push(p);
         }
         map.build_segments();
+        let floors: Vec<(f32, f32, f32)> = trenches.iter().flat_map(|&(a, b, m)| [(a, b, m), (WIDTH - b, WIDTH - a, m)]).collect();
+        map.mud = mud_patches(&map, &floors);
+        map.tunnels = tunnels.iter().flat_map(|&(lo, hi): &(Vec2, Vec2)| [(lo, hi), (Vec2::new(WIDTH - hi.x, lo.y), Vec2::new(WIDTH - lo.x, hi.y))]).collect();
         map
     }
 
@@ -363,6 +431,8 @@ impl Map {
             seed: 0,
             width,
             ground: vec![height; (width / GROUND_STEP) as usize + 1],
+            mud: vec![0.0; (width / GROUND_STEP) as usize + 1],
+            tunnels: Vec::new(),
             ground_step: GROUND_STEP,
             ground_bottom: height - 400.0,
             platforms: Vec::new(),
@@ -557,6 +627,14 @@ impl Map {
         ((x / CELL).floor() as isize).clamp(0, self.grid.len() as isize - 1) as usize
     }
 
+    /// Mud depth at `x` on the ground.
+    pub fn mud_at(&self, x: f32) -> f32 {
+        let f = (x / self.ground_step).clamp(0.0, (self.mud.len() - 1) as f32);
+        let i = (f as usize).min(self.mud.len() - 2);
+        let t = f - i as f32;
+        self.mud[i] * (1.0 - t) + self.mud[i + 1] * t
+    }
+
     pub fn ground_height(&self, x: f32) -> f32 {
         let f = (x / self.ground_step).clamp(0.0, (self.ground.len() - 1) as f32);
         let i = (f as usize).min(self.ground.len() - 2);
@@ -594,6 +672,11 @@ impl Map {
             }
             c = if last > first { c + 1 } else { c - 1 };
         }
+    }
+
+    /// Under a building or a base, where no rain falls and no water stands.
+    pub fn indoors(&self, x: f32) -> bool {
+        self.backdrops.iter().chain(&self.bases).any(|(lo, hi)| x > lo.x - 20.0 && x < hi.x + 20.0)
     }
 
     /// What a point inside the terrain is made of. Covers count as wood, open ground as earth.
@@ -898,6 +981,14 @@ mod tests {
     }
 
     #[test]
+    fn every_map_has_a_dugout_on_each_side() {
+        for seed in 0..40 {
+            let map = Map::generate(seed);
+            assert!(map.tunnels.len() >= 2, "seed {seed}");
+        }
+    }
+
+    #[test]
     fn ray_from_above_stops_at_or_above_ground() {
         let map = Map::generate(3);
         for i in 0..64 {
@@ -958,8 +1049,10 @@ mod tests {
 
     #[test]
     fn a_crate_falls_when_a_bullet_breaks_the_crate_under_it() {
-        let mut map = (0..20).map(Map::generate).find(|m| m.platforms.iter().filter(|p| p.material == Material::Wood).any(|p| p.bounds().0.y > m.ground_height(p.bounds().0.x) + 20.0)).unwrap();
-        let wood = |m: &Map| m.platforms.iter().filter(|p| p.material == Material::Wood).map(Platform::bounds).collect::<Vec<_>>();
+        // Crates only: a dugout roof is wood above the ground too.
+        let crates = |m: &Map| m.platforms.iter().filter(|p| p.material == Material::Wood).map(Platform::bounds).filter(|(lo, hi)| hi.x - lo.x < 100.0).collect::<Vec<_>>();
+        let mut map = (0..20).map(Map::generate).find(|m| crates(m).iter().any(|(lo, _)| lo.y > m.ground_height(lo.x) + 20.0)).unwrap();
+        let wood = crates;
         let (top_lo, _) = *wood(&map).iter().find(|(lo, _)| lo.y > map.ground_height(lo.x) + 20.0).unwrap();
         let (lo, hi) = *wood(&map).iter().find(|(lo, hi)| (hi.y - top_lo.y).abs() < 0.5 && lo.x <= top_lo.x && hi.x >= top_lo.x).unwrap();
         map.hit(&[TerrainHit { pos: (lo + hi) * 0.5, radius: 4.0, power: 70.0 }]);

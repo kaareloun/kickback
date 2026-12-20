@@ -18,6 +18,9 @@ use crate::{
 };
 
 const LOOK_AHEAD: f32 = 0.38;
+/// Extra look-ahead and zoom while aiming down the sights.
+const AIM_LOOK: f32 = 0.22;
+const AIM_ZOOM: f32 = 0.08;
 /// The camera never shows the ground below this height.
 const LOWEST_VIEW: f32 = 60.0;
 /// The followed soldier stands this share of the view height under the centre: more battlefield, less earth.
@@ -29,8 +32,13 @@ const SHAKE_ANGLE: f32 = 0.035;
 const SWITCH_SECS: f32 = 1.5;
 /// How much wider the view gets at the height of an artillery strike.
 const BLAST_PULL: f32 = 0.9;
-/// Seconds the camera stays on your killer before it moves to a teammate.
+/// Seconds the camera stays where you died, before it moves to your killer or a teammate.
+const DEATH_HOLD: f32 = 1.6;
+/// Seconds the camera then stays on your killer before it moves to a teammate.
 const KILL_CAM: f32 = 3.0;
+/// While dead, the camera glides to a new target this slowly instead of jumping.
+const GLIDE_RATE: f32 = 2.2;
+const GLIDE_SECS: f32 = 1.4;
 /// How much wider the view gets in the break after a round.
 const ROUND_PULL: f32 = 0.45;
 /// Game speed right after the round-deciding moment. It eases back to full over `SLOW_SECONDS`.
@@ -276,10 +284,13 @@ pub(crate) fn follow(
     mut events: MessageReader<SimEvent>,
     mut aim: Local<(Option<Vec2>, Vec2)>,
     mut width: Local<Option<f32>>,
-    mut drama: Local<(Option<(PlayerId, f32)>, f32)>,
+    mut drama: Local<Drama>,
 ) {
     let (focus, look) = &mut *aim;
-    let (killer, round_pull) = &mut *drama;
+    let Drama { killer, round_pull, dead_for, watching, glide, ads } = &mut *drama;
+    // Aiming down the sights leans the view out toward the cursor and closes in a little.
+    let aiming = sim.0.soldier(me.0).is_some_and(|s| s.alive && s.aiming);
+    ads.smooth_nudge(&if aiming { 1.0 } else { 0.0 }, 8.0, time.delta_secs());
     for SimEvent(event) in events.read() {
         if let Event::Killed { victim, killer: Some(by), .. } = *event
             && victim == me.0
@@ -289,8 +300,10 @@ pub(crate) fn follow(
         }
     }
     *killer = killer.map(|(id, t)| (id, t + time.delta_secs())).filter(|&(id, t)| {
-        t < KILL_CAM && sim.0.soldier(me.0).is_some_and(|s| !s.alive) && sim.0.soldier(id).is_some_and(|s| s.alive)
+        t < DEATH_HOLD + KILL_CAM && sim.0.soldier(me.0).is_some_and(|s| !s.alive) && sim.0.soldier(id).is_some_and(|s| s.alive)
     });
+    let dead = sim.0.soldier(me.0).is_some_and(|s| !s.alive);
+    *dead_for = if dead { *dead_for + time.delta_secs() } else { 0.0 };
     let width = width.get_or_insert(view.0);
     width.smooth_nudge(&view.0, 10.0, time.delta_secs());
     let width = *width;
@@ -301,24 +314,30 @@ pub(crate) fn follow(
     {
         let half = window.size() / 2.0;
         let offset = (px - half) * (width / window.width());
-        look.smooth_nudge(&(Vec2::new(offset.x, -offset.y) * LOOK_AHEAD), 8.0, time.delta_secs());
+        look.smooth_nudge(&(Vec2::new(offset.x, -offset.y) * (LOOK_AHEAD + AIM_LOOK * *ads)), 8.0, time.delta_secs());
     }
 
     let id = action.and_then(|a| a.target).unwrap_or(me.0);
-    // The dead watch a living teammate until the next round.
-    // The dead first see who got them, then a living teammate.
+    // The dead first stay where they fell, then see who got them, then a living teammate.
     let watched = sim.0.soldier(id).and_then(|me| {
         Some(me)
-            .filter(|s| s.alive)
+            .filter(|s| s.alive || *dead_for < DEATH_HOLD)
             .or_else(|| killer.and_then(|(k, _)| sim.0.soldier(k)))
             .or_else(|| sim.0.soldiers.iter().find(|s| s.alive && s.team == me.team))
     });
+    let now_watching = watched.map(|s| s.id);
+    if dead && watching.is_some() && now_watching != *watching {
+        *glide = GLIDE_SECS;
+    }
+    *watching = now_watching;
+    *glide = if dead { (*glide - time.delta_secs()).max(0.0) } else { 0.0 };
+    let rate = if *glide > 0.0 { GLIDE_RATE } else { FOLLOW_RATE };
     let aspect = window.as_ref().map_or(16.0 / 9.0, |w| w.width() / w.height());
     let spectating = sim.0.spectator(me.0).and(free.0);
     let watched = watched.map(|s| lerp_pos(&prev, s.id, s.pos, fixed.overstep_fraction()) + *look + Vec2::Y * FRAME_UP * width / aspect);
     if let Some(target) = spectating.or(watched) {
         match focus.as_mut() {
-            Some(f) => f.smooth_nudge(&target, FOLLOW_RATE, time.delta_secs()),
+            Some(f) => f.smooth_nudge(&target, rate, time.delta_secs()),
             None => *focus = Some(target),
         }
     }
@@ -338,8 +357,8 @@ pub(crate) fn follow(
     }
     round_pull.smooth_nudge(&if sim.0.round_over_in > 0.0 { 1.0 } else { 0.0 }, 1.5, time.delta_secs());
     // The kill cam leans in on the killer.
-    let kill_cam = if killer.is_some() { -0.15 } else { 0.0 };
-    let scale = 1.0 + BLAST_PULL * pull + ROUND_PULL * *round_pull + kill_cam;
+    let kill_cam = if killer.is_some() && *dead_for >= DEATH_HOLD { -0.15 } else { 0.0 };
+    let scale = 1.0 + BLAST_PULL * pull + ROUND_PULL * *round_pull + kill_cam - AIM_ZOOM * *ads;
     if let Projection::Orthographic(o) = &mut **projection {
         o.scale = scale;
         o.scaling_mode = ScalingMode::FixedHorizontal { viewport_width: width };
@@ -393,6 +412,20 @@ fn slow_motion(
         speed = speed.min(0.05);
     }
     virt.set_relative_speed(speed);
+}
+
+/// What the camera watches around a death and a round's end.
+#[derive(Default)]
+pub(crate) struct Drama {
+    /// Who killed the local player, and seconds since.
+    killer: Option<(PlayerId, f32)>,
+    round_pull: f32,
+    dead_for: f32,
+    watching: Option<PlayerId>,
+    /// Seconds left of a slow glide to a new target.
+    glide: f32,
+    /// 0..1, how far into aiming down the sights the view is.
+    ads: f32,
 }
 
 /// Smooth noise in -1..1 from sines: a slow sway under a fast rattle.

@@ -15,13 +15,19 @@ pub const SMOKE_RADIUS: f32 = 170.0;
 /// Seconds a new cloud takes to reach full size.
 pub const SMOKE_GROW_SECONDS: f32 = 1.2;
 const MIN_THROW_SPEED: f32 = 220.0;
-const MAX_THROW_SPEED: f32 = 950.0;
+const MAX_THROW_SPEED: f32 = 1000.0;
 pub const WINDUP_SECONDS: f32 = 1.0;
 const INHERITED_VEL: f32 = 0.5;
-pub const GRAVITY: f32 = 900.0;
-const BOUNCE: f32 = 0.45;
-const BOUNCE_FRICTION: f32 = 0.7;
+pub const GRAVITY: f32 = 1000.0;
+/// A heavy lump of iron: it thuds down and rolls a little, it does not bounce like a ball.
+const BOUNCE: f32 = 0.3;
+const BOUNCE_FRICTION: f32 = 0.6;
 const ROLL_DECEL: f32 = 600.0;
+/// On ice it slides on much further.
+const ICE_DECEL: f32 = 120.0;
+/// Water slows a grenade and lets it sink slowly.
+const WATER_DRAG: f32 = 4.0;
+const WATER_SINK: f32 = 0.25;
 const HARD_BOUNCE_SPEED: f32 = 150.0;
 const REST_SPEED: f32 = 15.0;
 const BLAST_RADIUS: f32 = 180.0;
@@ -46,6 +52,11 @@ pub fn step(world: &mut World) {
     let (done, live): (Vec<Grenade>, Vec<Grenade>) = std::mem::take(&mut world.grenades).into_iter().partition(|g| g.fuse <= 0.0);
     world.grenades = live;
     for g in &done {
+        let wet = g.weapon.is_none() && crate::water::water_at(&world.map, &world.water, g.pos.x).is_some_and(|l| g.pos.y < l - 1.0);
+        if wet {
+            world.events.push(Event::Doused { pos: g.pos, kind: g.kind });
+            continue;
+        }
         match g.kind {
             GrenadeKind::Frag => explode(world, g),
             GrenadeKind::Flash => flash(world, g.pos),
@@ -81,28 +92,36 @@ fn flash(world: &mut World, pos: Vec2) {
     }
 }
 
+/// What Space throws: the picked grenade, else the first kind the soldier still has.
+pub fn next_nade(s: &Soldier) -> Option<GrenadeKind> {
+    let have = |k: &GrenadeKind| s.grenades[*k as usize] > 0;
+    Some(s.nade).filter(have).or_else(|| GrenadeKind::ALL.into_iter().find(have))
+}
+
 fn throw(world: &mut World) {
     let World { soldiers, grenades, events, next_id, .. } = world;
     for s in soldiers.iter_mut() {
-        let Some(kind) = s.holding.filter(|_| s.alive) else {
+        if !s.alive || s.mount.is_some() {
+            s.holding = None;
             s.grenade_charge = 0.0;
             continue;
-        };
-        if s.input.fire {
+        }
+        if s.input.throw {
+            if s.holding.is_none() && !s.prev_input.throw {
+                s.holding = next_nade(s);
+                s.grenade_charge = 0.0;
+            }
             s.grenade_charge = (s.grenade_charge + DT).min(WINDUP_SECONDS);
             continue;
         }
-        if !s.prev_input.fire {
+        let Some(kind) = s.holding.take() else {
+            s.grenade_charge = 0.0;
             continue;
-        }
+        };
         let from = s.shoulder();
         let vel = launch_vel(s);
         s.grenade_charge = 0.0;
-        let count = &mut s.grenades[kind as usize];
-        *count -= 1;
-        if *count == 0 {
-            s.holding = None;
-        }
+        s.grenades[kind as usize] -= 1;
         grenades.push(Grenade {
             id: *next_id,
             owner: s.id,
@@ -132,7 +151,7 @@ fn launch_vel(s: &Soldier) -> Vec2 {
 }
 
 /// Bounces off the terrain. Returns the speed into the surface when the hit is hard enough to hear.
-fn bounce(pos: &mut Vec2, vel: &mut Vec2, hit: &RayHit) -> Option<f32> {
+fn bounce(pos: &mut Vec2, vel: &mut Vec2, hit: &RayHit, decel: f32) -> Option<f32> {
     let n = hit.normal;
     let into = -vel.dot(n);
     let mut along = *vel + n * into;
@@ -140,7 +159,7 @@ fn bounce(pos: &mut Vec2, vel: &mut Vec2, hit: &RayHit) -> Option<f32> {
     if hard {
         along *= BOUNCE_FRICTION;
     } else {
-        along = along.clamp_length_max((along.length() - ROLL_DECEL * DT).max(0.0));
+        along = along.clamp_length_max((along.length() - decel * DT).max(0.0));
     }
     *vel = along + n * into * BOUNCE;
     if vel.length() < REST_SPEED {
@@ -151,13 +170,25 @@ fn bounce(pos: &mut Vec2, vel: &mut Vec2, hit: &RayHit) -> Option<f32> {
 }
 
 fn fly(world: &mut World) {
-    let World { map, grenades, events, soldiers, .. } = world;
+    let World { map, grenades, events, soldiers, water, .. } = world;
     for g in grenades.iter_mut() {
         g.fuse -= DT;
         let blast = g.weapon.and_then(|k| k.stats().blast);
-        g.vel.y -= GRAVITY * blast.as_ref().map_or(1.0, |b| b.gravity) * DT;
+        let wet = crate::water::water_at(map, water, g.pos.x).is_some_and(|l| g.pos.y < l);
+        let sink = if wet && blast.is_none() { WATER_SINK } else { 1.0 };
+        g.vel.y -= GRAVITY * blast.as_ref().map_or(1.0, |b| b.gravity) * sink * DT;
+        if sink < 1.0 {
+            g.vel *= (1.0 - WATER_DRAG * DT).max(0.0);
+        }
         let to = g.pos + g.vel * DT;
-        let hit = map.raycast(g.pos, to);
+        let ice = crate::water::ice_at(map, water, to.x).filter(|&l| g.pos.y >= l && to.y < l);
+        let hit = match (map.raycast(g.pos, to), ice) {
+            (h, Some(l)) if h.is_none_or(|h| h.point.y < l) => {
+                let t = (g.pos.y - l) / (g.pos.y - to.y);
+                Some(RayHit { point: Vec2::new(g.pos.x + (to.x - g.pos.x) * t, l), normal: Vec2::Y, t })
+            }
+            (h, _) => h,
+        };
         if blast.is_some() {
             let enemy = soldiers.iter().any(|s| s.alive && s.team != g.team && (s.pos + Vec2::Y * s.height() * 0.5).distance(to) < 18.0);
             if hit.is_some() || enemy {
@@ -170,7 +201,8 @@ fn fly(world: &mut World) {
             g.pos = to;
             continue;
         };
-        if let Some(speed) = bounce(&mut g.pos, &mut g.vel, &hit) {
+        let decel = if ice.is_some() { ICE_DECEL } else { ROLL_DECEL };
+        if let Some(speed) = bounce(&mut g.pos, &mut g.vel, &hit, decel) {
             events.push(Event::GrenadeBounced { pos: hit.point, speed });
         }
     }
@@ -222,6 +254,7 @@ mod tests {
     fn explodes_after_fuse_and_hurts_everyone_in_view() {
         let mut w = World::new(1);
         w.map = crate::Map::flat(w.map.width, 0.0);
+        w.water = vec![0.0; w.map.ground.len()];
         let thrower = w.add_player("thrower", false);
         let enemy = w.add_player("enemy", false);
         let mate = w.add_player("mate", false);
@@ -252,6 +285,25 @@ mod tests {
     }
 
     #[test]
+    fn a_frag_under_water_throws_water_and_hurts_no_one() {
+        let mut w = World::new(1);
+        w.map = crate::Map::flat(w.map.width, 0.0);
+        let x = (0..20).map(|k| 400.0 + k as f32 * 600.0).find(|&x| !crate::water::frozen(&w.map, x)).unwrap();
+        w.water = vec![40.0; w.map.ground.len()];
+        let thrower = w.add_player("thrower", false);
+        let enemy = w.add_player("enemy", false);
+        place(&mut w, thrower, 0.0);
+        place(&mut w, enemy, x + 60.0);
+        let team = w.soldier(thrower).unwrap().team;
+        w.grenades.push(Grenade { id: 99, owner: thrower, team, pos: Vec2::new(x, 5.0), vel: Vec2::ZERO, fuse: 0.05, weapon: None, kind: GrenadeKind::Frag });
+        for _ in 0..10 {
+            step(&mut w);
+        }
+        assert_eq!(w.soldier(enemy).unwrap().health, 100.0);
+        assert!(w.events.iter().any(|e| matches!(e, Event::Doused { kind: GrenadeKind::Frag, .. })));
+    }
+
+    #[test]
     fn longer_windup_throws_faster() {
         let mut speeds = Vec::new();
         for hold in [6, 60] {
@@ -259,15 +311,15 @@ mod tests {
             let id = w.add_player("a", false);
             place(&mut w, id, 1000.0);
             let s = w.soldier_mut(id).unwrap();
-            s.grenades = [1, 0, 0];
-            s.holding = Some(GrenadeKind::Frag);
+            s.grenades = [0, 1, 0];
             s.input.aim = s.pos + Vec2::new(300.0, 100.0);
             for tick in 0..=hold {
                 let s = w.soldier_mut(id).unwrap();
                 s.prev_input = s.input;
-                s.input.fire = tick < hold;
+                s.input.throw = tick < hold;
                 throw(&mut w);
             }
+            assert_eq!(w.grenades[0].kind, GrenadeKind::Flash, "Space throws what the soldier has when the pick is used up");
             speeds.push(w.grenades[0].vel.length());
         }
         assert!(speeds[1] > speeds[0] * 2.0, "{speeds:?}");

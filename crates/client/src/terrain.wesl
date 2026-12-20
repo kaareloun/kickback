@@ -357,7 +357,28 @@ fn interior_color(p: vec2<f32>, d: f32, lx: f32) -> vec3<f32> {
 
 fn wood_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
     let plank = fract(p.y / 9.0) * 9.0;
-    var col = vec3<f32>(0.13, 0.082, 0.045) * (0.7 + 0.35 * noise(vec2<f32>(p.x * 0.05, floor(p.y / 9.0) * 7.0)));
+    let row = floor(p.y / 9.0);
+    // Each plank its own length, tone and grain. The grain runs along it and bends round knots.
+    let joint_every = 70.0 + 50.0 * hash12(vec2<f32>(row, 2.0));
+    let along = p.x + hash12(vec2<f32>(row, 8.0)) * 200.0;
+    let piece = floor(along / joint_every);
+    let tone = 0.7 + 0.45 * hash12(vec2<f32>(piece, row));
+    let knot = voronoi(vec2<f32>(along * 0.05, p.y * 0.25 + row * 3.0));
+    let bend = (1.0 - smoothstep(0.0, 0.5, knot.x)) * 2.5 * step(knot.y, 0.25);
+    let grain = noise(vec2<f32>(along * 0.04, (p.y + bend) * 1.6 + row * 11.0));
+    var col = vec3<f32>(0.13, 0.082, 0.045) * tone * (0.78 + 0.3 * grain);
+    if knot.y < 0.25 && knot.x < 0.12 {
+        col *= 0.4;
+    }
+    // Butt joints between planks, with a nail on each side.
+    let jx = fract(along / joint_every) * joint_every;
+    col *= mix(0.4, 1.0, smoothstep(0.2, 1.0, min(jx, joint_every - jx)));
+    let nail = length(vec2<f32>(min(jx, joint_every - jx) - 3.0, plank - 4.5));
+    if nail < 0.8 {
+        col = vec3<f32>(0.05, 0.045, 0.04) + RIM * 0.03;
+    }
+    // Weathered silver-grey on the upper side of each board.
+    col = mix(col, vec3<f32>(0.085, 0.08, 0.072) * tone, 0.25 * smoothstep(5.0, 9.0, plank) * noise(p * vec2<f32>(0.03, 0.4)));
     col *= mix(0.45, 1.0, smoothstep(0.3, 1.2, min(plank, 9.0 - plank)));
     // Dark frame round the edge.
     if e < 4.0 {

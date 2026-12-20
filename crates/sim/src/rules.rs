@@ -12,9 +12,9 @@ pub const FREEZE_SECONDS: f32 = 7.0;
 pub const ROUND_SECONDS: f32 = 480.0;
 /// Round points that win the round. A team gains one a second for each FOB it holds more than the enemy.
 pub const ROUND_POINTS: f32 = 250.0;
-pub const ROUND_OVER_SECONDS: f32 = 9.0;
+pub const ROUND_OVER_SECONDS: f32 = 15.0;
 /// Longer breaks so everyone can read the scores and see the side switch.
-pub const HALF_TIME_SECONDS: f32 = 14.0;
+pub const HALF_TIME_SECONDS: f32 = 18.0;
 pub const MATCH_OVER_SECONDS: f32 = 20.0;
 pub const ROUNDS_TO_WIN: u32 = 2;
 /// Teams swap sides after this many rounds.
@@ -426,9 +426,10 @@ fn spawn(world: &mut World, i: usize) {
         if kit.secondary != s.secondary.kind {
             s.secondary = WeaponState::new(kit.secondary);
         }
-        for (have, want) in s.grenades.iter_mut().zip(kit.grenades) {
-            *have = (*have).max(want);
-        }
+    }
+    // Everyone gets one grenade of each kind. They are not bought.
+    for n in &mut s.grenades {
+        *n = (*n).max(1);
     }
     s.using_secondary = !s.has_primary();
     world.events.push(Event::Spawned { id: s.id, pos: s.pos });

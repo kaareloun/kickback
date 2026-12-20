@@ -52,6 +52,8 @@ pub fn step(world: &mut World) {
 const PIN_REACH: f32 = 90.0;
 const PIN_PER_MISS: f32 = 0.2;
 const PIN_FADE: f32 = 0.35;
+/// Aiming down the sights multiplies the spread by this.
+pub const AIM_SPREAD: f32 = 0.5;
 /// A pinned soldier shoots wider, by up to this much more spread.
 const PINNED_SPREAD: f32 = 0.6;
 /// Paid to the shooter who pins an enemy down.
@@ -133,6 +135,8 @@ fn fire(world: &mut World) {
         } else {
             (1.0, 1.0)
         };
+        // Aiming down the sights halves the spread and takes some of the kick.
+        let (spread_mult, kick_mult) = if s.aiming { (spread_mult * AIM_SPREAD, kick_mult * 0.75) } else { (spread_mult, kick_mult) };
         let muzzle = s.muzzle();
         let dir = s.aim_dir();
         let (w, stats) = match (s.mount.as_mut(), manned.as_ref()) {
@@ -200,7 +204,7 @@ fn fire(world: &mut World) {
 }
 
 /// A high lob that lands near the aim point's x, a little off by `jitter` in -1..1. Ignores height differences.
-/// Number keys pick a gun or a grenade. Q goes back to the gun from a grenade, else swaps primary and pistol.
+/// Number keys pick a gun, or the grenade Space throws. Q goes back to the gun from a grenade, else swaps primary and pistol.
 fn select(s: &mut Soldier, events: &mut Vec<Event>) {
     let gun = |s: &mut Soldier, secondary: bool, events: &mut Vec<Event>| {
         if s.holding.is_none() && s.using_secondary == secondary {
@@ -217,12 +221,7 @@ fn select(s: &mut Soldier, events: &mut Vec<Event>) {
         match key {
             1 if s.has_primary() => gun(s, false, events),
             2 => gun(s, true, events),
-            3..=5 => {
-                let kind = crate::GrenadeKind::ALL[key as usize - 3];
-                if s.grenades[kind as usize] > 0 {
-                    s.holding = Some(kind);
-                }
-            }
+            3..=5 => s.nade = crate::GrenadeKind::ALL[key as usize - 3],
             _ => {}
         }
     }

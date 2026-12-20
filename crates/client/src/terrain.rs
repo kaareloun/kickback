@@ -258,8 +258,7 @@ fn front_mesh(map: &Map) -> Mesh {
     mesh
 }
 
-/// Cover crates, painted with vertex colours: half are wooden crates, half olive ammo crates,
-/// each with a frame, boards, a brace, metal fittings, wear and a contact shadow.
+/// Cover crates, painted with vertex colours: half are wooden crates, half olive ammo crates.
 fn crate_mesh(map: &Map) -> Mesh {
     let mut pos: Vec<[f32; 3]> = Vec::new();
     let mut col: Vec<[f32; 4]> = Vec::new();
@@ -269,81 +268,86 @@ fn crate_mesh(map: &Map) -> Mesh {
             col.push(c[i].to_array());
         }
     };
-    let rect = |min: Vec2, max: Vec2, bottom: Vec4, top: Vec4| ([min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)], [bottom, bottom, top, top]);
-    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
     for &(min, max) in &map.covers {
         let seed = (min.x.to_bits() ^ min.y.to_bits().rotate_left(7)).wrapping_mul(2654435761);
-        let mut rng = fastrand::Rng::with_seed(seed as u64);
-        let size = max - min;
-        let ammo = seed & 1 == 0;
-        let (body, frame, line) = if ammo {
-            (srgb(0.27, 0.29, 0.18), srgb(0.19, 0.2, 0.13), srgb(0.15, 0.16, 0.1))
-        } else {
-            (srgb(0.46, 0.33, 0.2), srgb(0.3, 0.2, 0.12), srgb(0.22, 0.15, 0.09))
-        };
-        let shade = |c: Vec4, k: f32| (c.truncate() * k).extend(1.0);
-        let (p, c) = rect(min + Vec2::new(-5.0, -2.0), Vec2::new(max.x + 5.0, min.y + 3.0), Vec4::new(0.0, 0.0, 0.0, 0.45), Vec4::new(0.0, 0.0, 0.0, 0.0));
-        quad(p, c);
-        let (p, c) = rect(min, max, shade(frame, 0.8), shade(frame, 1.15));
-        quad(p, c);
-        let inner = (min + Vec2::splat(4.0), max - Vec2::splat(4.0));
-        let (p, c) = rect(inner.0, inner.1, shade(body, 0.78), shade(body, 1.12));
-        quad(p, c);
-        // Boards, each a touch different.
-        let boards = ((inner.1.y - inner.0.y) / 8.0).round().max(2.0) as usize;
-        let h = (inner.1.y - inner.0.y) / boards as f32;
-        for b in 0..boards {
-            let y = inner.0.y + b as f32 * h;
-            let k = 0.9 + rng.f32() * 0.2;
-            let (p, c) = rect(Vec2::new(inner.0.x, y), Vec2::new(inner.1.x, y + h), shade(body, 0.8 * k), shade(body, 1.05 * k));
-            quad(p, c);
-            let (p, c) = rect(Vec2::new(inner.0.x, y + h - 1.0), Vec2::new(inner.1.x, y + h), line, line);
-            quad(p, c);
-        }
-        if ammo {
-            // Stencil blocks and two latches.
-            let c = (inner.0 + inner.1) * 0.5;
-            let paint = srgb(0.78, 0.7, 0.35) * Vec4::new(1.0, 1.0, 1.0, 0.0) + Vec4::new(0.0, 0.0, 0.0, 0.75);
-            for i in 0..5 {
-                let x = c.x - 14.0 + i as f32 * 6.0;
-                let (p, c) = rect(Vec2::new(x, c.y + 1.0), Vec2::new(x + 4.0, c.y + 5.0), paint, paint);
-                quad(p, c);
-            }
-            let (p, c) = rect(Vec2::new(c.x - 14.0, c.y - 4.0), Vec2::new(c.x + 14.0, c.y - 2.5), paint, paint);
-            quad(p, c);
-            for x in [inner.0.x + 6.0, inner.1.x - 12.0] {
-                let (p, c) = rect(Vec2::new(x, max.y - 9.0), Vec2::new(x + 6.0, max.y - 2.0), srgb(0.2, 0.2, 0.2), srgb(0.42, 0.42, 0.4));
-                quad(p, c);
-            }
-        } else {
-            // A diagonal brace across the boards.
-            let (a, b) = (inner.0, inner.1);
-            let w = 3.5;
-            let brace = [Vec2::new(a.x, a.y), Vec2::new(a.x + w * 1.6, a.y), Vec2::new(b.x, b.y - w * 0.0), Vec2::new(b.x - w * 1.6, b.y)];
-            quad(brace, [shade(frame, 0.9), shade(frame, 0.9), shade(frame, 1.2), shade(frame, 1.2)]);
-        }
-        // Metal corner fittings with a lit top edge.
-        for (cx, cy) in [(min.x, min.y), (max.x - 6.0, min.y), (min.x, max.y - 6.0), (max.x - 6.0, max.y - 6.0)] {
-            let (p, c) = rect(Vec2::new(cx, cy), Vec2::new(cx + 6.0, cy + 6.0), srgb(0.16, 0.16, 0.16), srgb(0.36, 0.36, 0.34));
-            quad(p, c);
-            let (p, c) = rect(Vec2::new(cx + 2.4, cy + 2.4), Vec2::new(cx + 3.6, cy + 3.6), srgb(0.5, 0.5, 0.48), srgb(0.5, 0.5, 0.48));
-            quad(p, c);
-        }
-        let (p, c) = rect(Vec2::new(min.x, max.y - 1.0), max, shade(frame, 1.6), shade(frame, 1.6));
-        quad(p, c);
-        // Scuffs.
-        for _ in 0..(size.x / 14.0) as usize {
-            let p = Vec2::new(rng.f32() * (size.x - 12.0), rng.f32() * (size.y - 6.0)) + min + Vec2::splat(4.0);
-            let scuff = shade(body, 1.35).with_w(0.5);
-            let (p, c) = rect(p, p + Vec2::new(3.0 + rng.f32() * 7.0, 0.8), scuff, scuff);
-            quad(p, c);
-        }
+        paint_crate(min, max, seed & 1 == 0, seed, &mut quad);
     }
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col);
     mesh.asset_usage = RenderAssetUsages::default();
     mesh
+}
+
+/// One crate with a frame, boards, a brace or stencils, metal fittings, wear and a contact shadow.
+/// The FOB supply crates use it too, so they match the cover crates.
+pub(crate) fn paint_crate(min: Vec2, max: Vec2, ammo: bool, seed: u32, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
+    let mut rng = fastrand::Rng::with_seed(seed as u64);
+    let rect = |min: Vec2, max: Vec2, bottom: Vec4, top: Vec4| ([min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)], [bottom, bottom, top, top]);
+    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
+    let size = max - min;
+    let (body, frame, line) = if ammo {
+        (srgb(0.27, 0.29, 0.18), srgb(0.19, 0.2, 0.13), srgb(0.15, 0.16, 0.1))
+    } else {
+        (srgb(0.46, 0.33, 0.2), srgb(0.3, 0.2, 0.12), srgb(0.22, 0.15, 0.09))
+    };
+    let shade = |c: Vec4, k: f32| (c.truncate() * k).extend(1.0);
+    let (p, c) = rect(min + Vec2::new(-5.0, -2.0), Vec2::new(max.x + 5.0, min.y + 3.0), Vec4::new(0.0, 0.0, 0.0, 0.45), Vec4::new(0.0, 0.0, 0.0, 0.0));
+    quad(p, c);
+    let (p, c) = rect(min, max, shade(frame, 0.8), shade(frame, 1.15));
+    quad(p, c);
+    let inner = (min + Vec2::splat(4.0), max - Vec2::splat(4.0));
+    let (p, c) = rect(inner.0, inner.1, shade(body, 0.78), shade(body, 1.12));
+    quad(p, c);
+    // Boards, each a touch different.
+    let boards = ((inner.1.y - inner.0.y) / 8.0).round().max(2.0) as usize;
+    let h = (inner.1.y - inner.0.y) / boards as f32;
+    for b in 0..boards {
+        let y = inner.0.y + b as f32 * h;
+        let k = 0.9 + rng.f32() * 0.2;
+        let (p, c) = rect(Vec2::new(inner.0.x, y), Vec2::new(inner.1.x, y + h), shade(body, 0.8 * k), shade(body, 1.05 * k));
+        quad(p, c);
+        let (p, c) = rect(Vec2::new(inner.0.x, y + h - 1.0), Vec2::new(inner.1.x, y + h), line, line);
+        quad(p, c);
+    }
+    if ammo {
+        // Stencil blocks and two latches.
+        let c = (inner.0 + inner.1) * 0.5;
+        let paint = srgb(0.78, 0.7, 0.35) * Vec4::new(1.0, 1.0, 1.0, 0.0) + Vec4::new(0.0, 0.0, 0.0, 0.75);
+        for i in 0..5 {
+            let x = c.x - 14.0 + i as f32 * 6.0;
+            let (p, c) = rect(Vec2::new(x, c.y + 1.0), Vec2::new(x + 4.0, c.y + 5.0), paint, paint);
+            quad(p, c);
+        }
+        let (p, c) = rect(Vec2::new(c.x - 14.0, c.y - 4.0), Vec2::new(c.x + 14.0, c.y - 2.5), paint, paint);
+        quad(p, c);
+        for x in [inner.0.x + 6.0, inner.1.x - 12.0] {
+            let (p, c) = rect(Vec2::new(x, max.y - 9.0), Vec2::new(x + 6.0, max.y - 2.0), srgb(0.2, 0.2, 0.2), srgb(0.42, 0.42, 0.4));
+            quad(p, c);
+        }
+    } else {
+        // A diagonal brace across the boards.
+        let (a, b) = (inner.0, inner.1);
+        let w = 3.5;
+        let brace = [Vec2::new(a.x, a.y), Vec2::new(a.x + w * 1.6, a.y), Vec2::new(b.x, b.y - w * 0.0), Vec2::new(b.x - w * 1.6, b.y)];
+        quad(brace, [shade(frame, 0.9), shade(frame, 0.9), shade(frame, 1.2), shade(frame, 1.2)]);
+    }
+    // Metal corner fittings with a lit top edge.
+    for (cx, cy) in [(min.x, min.y), (max.x - 6.0, min.y), (min.x, max.y - 6.0), (max.x - 6.0, max.y - 6.0)] {
+        let (p, c) = rect(Vec2::new(cx, cy), Vec2::new(cx + 6.0, cy + 6.0), srgb(0.16, 0.16, 0.16), srgb(0.36, 0.36, 0.34));
+        quad(p, c);
+        let (p, c) = rect(Vec2::new(cx + 2.4, cy + 2.4), Vec2::new(cx + 3.6, cy + 3.6), srgb(0.5, 0.5, 0.48), srgb(0.5, 0.5, 0.48));
+        quad(p, c);
+    }
+    let (p, c) = rect(Vec2::new(min.x, max.y - 1.0), max, shade(frame, 1.6), shade(frame, 1.6));
+    quad(p, c);
+    // Scuffs.
+    for _ in 0..(size.x / 14.0) as usize {
+        let p = Vec2::new(rng.f32() * (size.x - 12.0), rng.f32() * (size.y - 6.0)) + min + Vec2::splat(4.0);
+        let scuff = shade(body, 1.35).with_w(0.5);
+        let (p, c) = rect(p, p + Vec2::new(3.0 + rng.f32() * 7.0, 0.8), scuff, scuff);
+        quad(p, c);
+    }
 }
 
 /// Soot round the holes in the inner walls, then steel stairs on the back wall: a stringer, open treads, and a
@@ -454,7 +458,7 @@ fn terrain_mesh(map: &Map) -> Mesh {
         column(x0, h0, x1, h1, bottom, !dug && !covered(mid.x));
     }
 
-    let mut poly = |pts: &[Vec2], wood: f32| {
+    let mut poly = |pts: &[Vec2], wood: f32, earth: bool| {
         let n = pts.len();
         let center = pts.iter().copied().sum::<Vec2>() / n as f32;
         let top_y = pts.iter().fold(f32::MIN, |m, p| m.max(p.y));
@@ -473,6 +477,21 @@ fn terrain_mesh(map: &Map) -> Mesh {
             let t = top_at(q.x);
             (if t == f32::MIN { top_y } else { t }) - q.y
         };
+        // Earth heaped on a dugout roof is shaded like the ground, with its own grass or snow on top.
+        if earth {
+            for i in 0..n {
+                let (a, b) = (pts[i], pts[(i + 1) % n]);
+                tri([(center, Vec2::new(depth(center), -1.0)), (a, Vec2::new(depth(a), -1.0)), (b, Vec2::new(depth(b), -1.0))]);
+                if b.x < a.x {
+                    let lift = Vec2::Y * GRASS_OVERHANG;
+                    let top = |p: Vec2| (p + lift, Vec2::new(-GRASS_OVERHANG, -1.0));
+                    let low = |p: Vec2| (p, Vec2::new(0.0, -1.0));
+                    tri([low(a), top(a), top(b)]);
+                    tri([low(a), top(b), low(b)]);
+                }
+            }
+            return;
+        }
         for i in 0..n {
             let (a, b) = (pts[i], pts[(i + 1) % n]);
             let edge_normal = (b - a).perp().normalize();
@@ -492,7 +511,7 @@ fn terrain_mesh(map: &Map) -> Mesh {
             m if p.hp.is_finite() => ((1.0 - p.hp / m.hp()) * 4.0).ceil().clamp(0.0, 3.0) * BATTERED,
             _ => 0.0,
         };
-        poly(&p.points, tag);
+        poly(&p.points, tag, p.material == Material::Earth);
     }
     // Rubble that lands on the same spot piles up, so a fallen house leaves a heap. Same order on every client.
     let mut heap: std::collections::HashMap<i32, f32> = std::collections::HashMap::new();
@@ -518,7 +537,7 @@ fn terrain_mesh(map: &Map) -> Mesh {
             *pile = (*pile + size.y * 0.3).min(70.0);
             let rot = Vec2::from_angle(angle);
             let corners = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)].map(|c| center + rot.rotate(c * size * 0.5));
-            poly(&corners, if r.material == Material::Wood { WOOD } else { 0.0 });
+            poly(&corners, if r.material == Material::Wood { WOOD } else { 0.0 }, false);
         }
     }
 

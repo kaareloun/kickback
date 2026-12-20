@@ -444,9 +444,6 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
         (ClientMsg::BuyWeapon { weapon }, Some(id)) => {
             let _ = shop::buy_weapon(world, id, weapon);
         }
-        (ClientMsg::BuyGrenade { kind }, Some(id)) => {
-            let _ = shop::buy_grenade(world, id, kind);
-        }
         (ClientMsg::Strike { x }, Some(id)) => {
             artillery::call(world, id, x);
         }

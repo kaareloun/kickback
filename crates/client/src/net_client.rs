@@ -383,10 +383,14 @@ mod transport {
         Some((params.get("connect")?, params.get("name").unwrap_or_default()))
     }
 
-    /// The server that serves the page also runs the game, on the same host and port.
+    /// A game server serves the page at /play/ and runs the game on the same host and port.
+    /// Served from anywhere else (a game portal), the page plays on the live server.
     #[cfg(feature = "menu")]
     pub fn server_url() -> String {
         let location = web_sys::window().expect("browser window").location();
+        if !location.pathname().is_ok_and(|p| p.starts_with("/play")) {
+            return "wss://kickback.kaarel.dev/ws".into();
+        }
         let scheme = if location.protocol().is_ok_and(|p| p == "https:") { "wss" } else { "ws" };
         format!("{scheme}://{}/ws", location.host().unwrap_or_default())
     }

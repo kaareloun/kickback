@@ -5,7 +5,7 @@ use bevy::{
     window::{CursorOptions, PrimaryWindow},
 };
 use kickback_sim::{
-    Event, GRENADE_LIMIT, GrenadeKind, PlayerId, Soldier, Team, WeaponKind, World,
+    Event, PlayerId, Soldier, Team, WeaponKind, World,
     net::ClientMsg,
     rules::{MAX_SPREE, STRIKE_COST},
     shop::{self, Cosmetic, Loadout, Slot},
@@ -68,7 +68,6 @@ enum Action {
     /// Unlocks a look and puts it on.
     Wear(Cosmetic),
     BuyWeapon(WeaponKind),
-    BuyGrenade(GrenadeKind),
     Equip(Cosmetic),
 }
 
@@ -92,7 +91,6 @@ fn act(world: &mut World, me: PlayerId, action: Action) {
     let _ = match action {
         Action::Wear(item) => shop::buy(world, me, item).and_then(|_| shop::equip(world, me, item)),
         Action::BuyWeapon(kind) => shop::buy_weapon(world, me, kind),
-        Action::BuyGrenade(kind) => shop::buy_grenade(world, me, kind),
         Action::Equip(cosmetic) => shop::equip(world, me, cosmetic),
     };
 }
@@ -105,7 +103,6 @@ fn client_msgs(action: Action) -> Vec<ClientMsg> {
             vec![ClientMsg::Buy { item: index as u16 }, equip(item)]
         }
         Action::BuyWeapon(weapon) => vec![ClientMsg::BuyWeapon { weapon }],
-        Action::BuyGrenade(kind) => vec![ClientMsg::BuyGrenade { kind }],
         Action::Equip(cosmetic) => vec![equip(cosmetic)],
     }
 }
@@ -120,8 +117,6 @@ fn demo(mut open: ResMut<ShopOpen>, mut tab: ResMut<Tab>, mut sim: ResMut<Sim>, 
     s.alive = true;
     act(&mut sim.0, me.0, Action::Wear(Cosmetic { slot: Slot::Camo, style: 1 }));
     act(&mut sim.0, me.0, Action::BuyWeapon(WeaponKind::Rifle));
-    act(&mut sim.0, me.0, Action::BuyGrenade(GrenadeKind::Frag));
-    act(&mut sim.0, me.0, Action::BuyGrenade(GrenadeKind::Smoke));
 }
 
 fn backdrop(alpha: f32) -> BackgroundGradient {
@@ -269,8 +264,7 @@ const PICK_KEYS: [(KeyCode, &str); 11] = [
     (KeyCode::Minus, "-"),
 ];
 
-/// Left and right arrows switch tabs. On the weapons tab 1 to 0 and minus pick a primary, Shift with a number a sidearm
-/// or grenade.
+/// Left and right arrows switch tabs. On the weapons tab 1 to 0 and minus pick a primary, Shift with a number a sidearm.
 fn keys_pick(
     keys: Res<ButtonInput<KeyCode>>,
     open: Res<ShopOpen>,
@@ -293,11 +287,7 @@ fn keys_pick(
     }
     let Some(n) = PICK_KEYS.iter().position(|&(k, _)| keys.just_pressed(k)) else { return };
     let action = if keys.pressed(KeyCode::ShiftLeft) {
-        let sidearms = WeaponKind::SECONDARIES;
-        match sidearms.get(n) {
-            Some(&kind) => Some(Action::BuyWeapon(kind)),
-            None => GrenadeKind::ALL.get(n - sidearms.len()).map(|&kind| Action::BuyGrenade(kind)),
-        }
+        WeaponKind::SECONDARIES.get(n).map(|&kind| Action::BuyWeapon(kind))
     } else {
         WeaponKind::PRIMARIES.get(n).map(|&kind| Action::BuyWeapon(kind))
     };
@@ -325,7 +315,6 @@ struct Shown {
     can_pick: bool,
     primary: Option<WeaponKind>,
     secondary: WeaponKind,
-    grenades: [u8; 3],
     /// Looks unlock with the player's rank.
     rank: u32,
 }
@@ -342,7 +331,6 @@ impl Shown {
             // A dead soldier sees the gear of the next spawn.
             primary: if s.alive { s.has_primary().then_some(s.weapon.kind) } else { (s.kit.primary != WeaponKind::Pistol).then_some(s.kit.primary) },
             secondary: if s.alive { s.secondary.kind } else { s.kit.secondary },
-            grenades: if s.alive { s.grenades } else { s.kit.grenades },
         }
     }
 }
@@ -450,11 +438,6 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
                 let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
                 weapon_row(p, kind, format!("S{}", n + 1), owned(kind), pick, "FREE".into(), accent, top);
             }
-            for (i, kind) in GrenadeKind::ALL.into_iter().enumerate() {
-                let count = shown.grenades[i];
-                let pick = (shown.can_pick && count < GRENADE_LIMIT).then_some(Action::BuyGrenade(kind));
-                grenade_row(p, kind, format!("S{}", sidearms.len() + i + 1), count, pick);
-            }
             p.spawn(Node { height: px(22), ..default() });
             section_head(p, "SPREE REWARD", "KILLS AND CAPTURES EARN POINTS", GOLD, false);
             let ready = shown.spree >= STRIKE_COST;
@@ -529,20 +512,6 @@ fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, key: String, owned
                 BackgroundColor(if owned { accent } else { ink.with_alpha(0.75) }),
             ));
         }
-    });
-}
-
-fn grenade_row(p: &mut ChildSpawnerCommands, kind: GrenadeKind, key: String, count: u8, pick: Option<Action>) {
-    let ink = if pick.is_some() { INK } else { DIM };
-    shop_row(p, false, pick, INK).with_children(|p| {
-        p.spawn((Node { width: px(28), ..default() }, children![keycap(&key, DIM)]));
-        p.spawn((Node { flex_grow: 1.0, ..default() }, text(kind.name(), 17.0, ink), TextLayout::no_wrap()));
-        p.spawn((Node { width: px(64), ..default() }, caps("FREE", 11.0, DIM)));
-        p.spawn(Node { width: px(184), column_gap: px(3), align_items: AlignItems::Center, ..default() }).with_children(|p| {
-            for i in 0..GRENADE_LIMIT {
-                p.spawn((Node { width: px(10), height: px(10), border: px(1).all(), ..default() }, BorderColor::all(ink), BackgroundColor(if i < count { ink } else { Color::NONE })));
-            }
-        });
     });
 }
 
