@@ -1,23 +1,25 @@
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
-use bevy::audio::{SpatialScale, Volume};
+use bevy::audio::{AddAudioSource, SpatialScale, Volume};
 use bevy::prelude::*;
 use fastrand::Rng;
-use kickback_sim::{Event, GrenadeKind, HitZone, PlayerId, Vec2, WeaponKind, artillery, map::Material};
+use kickback_sim::{Event, GrenadeKind, HitZone, Map, PlayerId, Vec2, WeaponKind, artillery, biome, map::Material};
 
 use crate::{
     LocalPlayer, NearMiss, Scatter, ScatterKind, Sim, SimEvent, Suppression, TickSet,
     callout::{Callout, Tone},
-    camera::FreeLook,
-    weather::Weather,
+    camera::{FreeLook, MainCamera},
+    settings::Settings,
+    voice::{EARS, Heard, Space},
+    weather::{Daylight, FarShell, Weather},
 };
 
 pub struct AudioPlugin;
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load_sounds).add_systems(FixedUpdate, play_sounds.after(TickSet::Step)).add_systems(Update, play_callouts);
+        app.add_audio_source::<Heard>().add_systems(Startup, load_sounds).add_systems(FixedUpdate, (play_sounds, shouts).after(TickSet::Step)).init_resource::<Scene>().add_systems(Update, (play_callouts, beds));
     }
 }
 
@@ -25,19 +27,34 @@ const RATE: u32 = 44100;
 const SR: f32 = RATE as f32;
 /// Seconds in one rain clip.
 const RAIN_CLIP: f32 = 2.4;
-const MAX_VOICES: usize = 24;
+const MAX_VOICES: usize = 40;
+/// After this long only the echo of a voice is left, so a new sound may take its place.
+const FAINT_AFTER: f32 = 0.5;
+/// Seconds until the ears are clear again after a blast right next to them.
+const DEAF_SECONDS: f32 = 3.0;
 const HEARING_RANGE: f32 = 2000.0;
 /// Blasts closer than this leave the ears ringing.
 const RING_REACH: f32 = 260.0;
 /// The heartbeat starts under this health.
 const LOW_HEALTH: f32 = kickback_sim::MAX_HEALTH * 0.35;
 
+/// What teammates shout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Say {
+    FragOut,
+    Reloading,
+    ManDown,
+    Grenade,
+    Contact,
+    TakingFire,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Sfx {
     Shot(WeaponKind),
     Reload(WeaponKind),
-    Dirt,
-    Ricochet,
+    /// A bullet striking a surface.
+    Impact(Material),
     Flesh,
     Head,
     Death,
@@ -48,10 +65,6 @@ enum Sfx {
     /// A big callout going up: a trailer-style hit for good news, a darker falling one for bad, a bell for a warning.
     Callout(Tone),
     Step(Material),
-    /// Your bullet hit someone.
-    Tick,
-    /// Your bullet hit someone in the head: a helmet ring over a dull crack.
-    Headshot,
     Heart,
     Switch,
     Blast,
@@ -75,12 +88,18 @@ enum Sfx {
     Distant,
     /// An air-raid siren far off over the town, rising and falling once.
     Siren,
-    /// Heavy shells landing far off, a few in a row.
-    Barrage,
     /// A plane passing high over the town.
     Flyover,
-    /// A bullet snapping past the head.
-    Whiz,
+    /// A crow calling. Made with ElevenLabs, like the next one.
+    Crow,
+    /// A flock of crows leaving a roof.
+    Flock,
+    /// A teammate shouting. Two voices made with ElevenLabs.
+    Shout(Say),
+    /// A bullet breaking the air right at the head.
+    Snap,
+    /// A bullet rushing by farther out.
+    Flyby,
     /// Ringing ears after a close blast.
     Ring,
     /// A window pane shattering.
@@ -93,8 +112,6 @@ enum Sfx {
     Brass,
     /// Your shot killed someone: a heavy dull knock.
     Confirm,
-    /// The last rounds in your magazine: a small ping under each shot.
-    LowAmmo,
     /// A grenade's pin pulled as the throw winds up.
     Pin,
     /// The arm swinging a heavy grenade through the air.
@@ -115,13 +132,39 @@ enum Sfx {
     Defeat,
 }
 
+/// Sounds that never stop: wind, crickets, frogs, fire, the battle beyond the hills and the tension under a fight.
+/// They swell and fade with where you are. All but the last are made with ElevenLabs.
+const BEDS: [&[u8]; 6] = [
+    include_bytes!("../sounds/bed_wind.ogg"),
+    include_bytes!("../sounds/bed_night.ogg"),
+    include_bytes!("../sounds/bed_marsh.ogg"),
+    include_bytes!("../sounds/bed_fire.ogg"),
+    include_bytes!("../sounds/bed_battle.ogg"),
+    include_bytes!("../sounds/bed_tension.ogg"),
+];
+const TENSION: usize = 5;
+
+/// Index into `BEDS`, and its volume now.
+#[derive(Component)]
+struct Bed(usize, f32);
+
+/// What the place around you is like.
+#[derive(Resource, Default)]
+struct Scene {
+    /// 1 right after shots near you, 0 after a quiet while. Frogs and crickets fall silent.
+    hush: f32,
+    deaf: f32,
+    /// Ruins that still burn: where, seconds left.
+    fires: Vec<(Vec2, f32)>,
+}
+
 /// All variations of each sound.
 #[derive(Resource)]
-struct Bank(HashMap<Sfx, Vec<Handle<AudioSource>>>);
+struct Bank(HashMap<Sfx, Vec<AudioSource>>);
 
-/// A playing sound and its start volume, for the voice cap.
+/// A playing sound, for the voice cap: its start volume, and when only its echo is left.
 #[derive(Component)]
-struct Voice(f32);
+struct Voice(f32, f32);
 
 /// Soldier state from the last tick, for sounds that have no sim event.
 #[derive(Default)]
@@ -133,7 +176,8 @@ struct Track {
     overheated: bool,
 }
 
-/// Gunshots recorded on a range. From The Free Firearm Sound Library (CC0) on OpenGameArt.
+/// Gunshots recorded on a range, with a low punch and a tail mixed under them. From The Free Firearm Sound Library (CC0)
+/// on OpenGameArt.
 const RECORDED: [(WeaponKind, [&[u8]; 3]); 14] = [
     (WeaponKind::Rifle, [include_bytes!("../sounds/rifle_0.ogg"), include_bytes!("../sounds/rifle_1.ogg"), include_bytes!("../sounds/rifle_2.ogg")]),
     (WeaponKind::Dmr, [include_bytes!("../sounds/dmr_0.ogg"), include_bytes!("../sounds/dmr_1.ogg"), include_bytes!("../sounds/dmr_2.ogg")]),
@@ -151,20 +195,90 @@ const RECORDED: [(WeaponKind, [&[u8]; 3]); 14] = [
     (WeaponKind::Minigun, [include_bytes!("../sounds/minigun_0.ogg"), include_bytes!("../sounds/minigun_1.ogg"), include_bytes!("../sounds/minigun_2.ogg")]),
 ];
 
-fn load_sounds(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>) {
-    let mut bank: HashMap<Sfx, Vec<Handle<AudioSource>>> = HashMap::new();
+const BLASTS: [&[u8]; 4] = [include_bytes!("../sounds/blast_0.ogg"), include_bytes!("../sounds/blast_1.ogg"), include_bytes!("../sounds/blast_2.ogg"), include_bytes!("../sounds/blast_3.ogg")];
+const SNAPS: [&[u8]; 4] = [include_bytes!("../sounds/snap_0.ogg"), include_bytes!("../sounds/snap_1.ogg"), include_bytes!("../sounds/snap_2.ogg"), include_bytes!("../sounds/snap_3.ogg")];
+const FLYBYS: [&[u8]; 3] = [include_bytes!("../sounds/flyby_0.ogg"), include_bytes!("../sounds/flyby_1.ogg"), include_bytes!("../sounds/flyby_2.ogg")];
+
+fn load_sounds(mut commands: Commands, mut heard: ResMut<Assets<Heard>>) {
+    let mut bank: HashMap<Sfx, Vec<AudioSource>> = HashMap::new();
     for (key, samples) in synth() {
-        bank.entry(key).or_default().push(sources.add(AudioSource { bytes: wav(&samples).into() }));
+        bank.entry(key).or_default().push(AudioSource { bytes: wav(&samples).into() });
     }
     for bytes in [include_bytes!("../sounds/incoming_0.ogg").as_slice(), include_bytes!("../sounds/incoming_1.ogg")] {
-        bank.entry(Sfx::Whistle).or_default().push(sources.add(AudioSource { bytes: bytes.into() }));
+        bank.entry(Sfx::Whistle).or_default().push(AudioSource { bytes: bytes.into() });
     }
     for (kind, takes) in RECORDED {
         for bytes in takes {
-            bank.entry(Sfx::Shot(kind)).or_default().push(sources.add(AudioSource { bytes: bytes.into() }));
+            bank.entry(Sfx::Shot(kind)).or_default().push(AudioSource { bytes: bytes.into() });
         }
     }
+    for (key, takes) in [(Sfx::Blast, BLASTS.as_slice()), (Sfx::Snap, &SNAPS), (Sfx::Flyby, &FLYBYS)] {
+        bank.insert(key, takes.iter().map(|&bytes| AudioSource { bytes: bytes.into() }).collect());
+    }
+    bank.insert(Sfx::Crow, vec![AudioSource { bytes: include_bytes!("../sounds/crow_0.ogg").as_slice().into() }]);
+    bank.insert(Sfx::Flock, vec![AudioSource { bytes: include_bytes!("../sounds/crow_1.ogg").as_slice().into() }]);
+    for (say, takes) in SHOUTS {
+        bank.insert(Sfx::Shout(say), takes.map(|bytes| AudioSource { bytes: bytes.into() }).to_vec());
+    }
     commands.insert_resource(Bank(bank));
+    for (i, bytes) in BEDS.into_iter().enumerate() {
+        let space = Space { inner: i == TENSION, looped: true, ..Space::CLEAR };
+        let bed = heard.add(Heard { source: AudioSource { bytes: bytes.into() }, space });
+        commands.spawn((Bed(i, 0.0), AudioPlayer(bed), PlaybackSettings::ONCE.with_volume(Volume::SILENT)));
+    }
+}
+
+/// True inside the walls of a house.
+fn indoors(map: &Map, p: Vec2) -> bool {
+    map.backdrops.iter().any(|(lo, hi)| p.cmpge(*lo).all() && p.cmple(*hi).all())
+}
+
+/// Moves each bed toward how loud it is here and now, and the ears back from deafness.
+fn beds(
+    sim: Res<Sim>,
+    (me, sup): (Res<LocalPlayer>, Res<Suppression>),
+    #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
+    camera: Single<&Transform, With<MainCamera>>,
+    (weather, daylight): (Res<Weather>, Res<Daylight>),
+    settings: Res<Settings>,
+    time: Res<Time<Real>>,
+    mut scene: ResMut<Scene>,
+    mut beds: Query<(&mut Bed, &mut AudioSink)>,
+) {
+    let dt = time.delta_secs();
+    let map = &sim.0.map;
+    let ear = camera.translation.truncate();
+    let scene = &mut *scene;
+    scene.hush = (scene.hush - dt / 9.0).max(0.0);
+    scene.deaf = (scene.deaf - dt / DEAF_SECONDS).max(0.0);
+    EARS.set(settings.sound, scene.deaf);
+    scene.fires.retain_mut(|f| {
+        f.1 -= dt;
+        f.1 > 0.0
+    });
+    let [autumn, winter, steppe, marsh] = biome::weights(map, ear.x);
+    let dark = (1.0 - daylight.day - 0.5 * daylight.dawn).clamp(0.15, 1.0);
+    let calm = (1.0 - 0.85 * scene.hush) * (1.0 - weather.rain);
+    let fire = scene.fires.iter().map(|(p, left)| (1.0 - p.distance(ear) / 1100.0).max(0.0) * (left / 8.0).min(1.0)).fold(0.0, f32::max);
+    let open = if indoors(map, ear) { 0.4 } else { 1.0 };
+    #[cfg(feature = "menu")]
+    let fighting = !menu.0;
+    #[cfg(not(feature = "menu"))]
+    let fighting = true;
+    let hurt = sim.0.soldier(me.0).filter(|s| s.alive).map_or(0.0, |s| (1.0 - s.health / kickback_sim::MAX_HEALTH).max(0.0));
+    let danger = (0.5 * scene.hush + 0.5 * sup.level + 0.4 * hurt).min(1.0);
+    let goal = [
+        (0.1 + 0.3 * winter + 0.26 * steppe + 0.25 * weather.wind) * open,
+        (0.8 * autumn + steppe) * dark * calm * 0.2 * open,
+        marsh * (0.4 + 0.6 * dark) * calm * 0.32 * open,
+        fire * 0.7,
+        if fighting { 0.3 * open } else { 0.0 },
+        if fighting { (0.05 + 0.3 * danger) * settings.music } else { 0.0 },
+    ];
+    for (mut bed, mut sink) in &mut beds {
+        bed.1 += (goal[bed.0] - bed.1) * (dt * 1.2).min(1.0);
+        sink.set_volume(Volume::Linear(bed.1));
+    }
 }
 
 fn play_sounds(
@@ -172,16 +286,15 @@ fn play_sounds(
     mut events: MessageReader<SimEvent>,
     mut near_misses: MessageReader<NearMiss>,
     mut scatters: MessageReader<Scatter>,
-    sim: Res<Sim>,
-    me: Res<LocalPlayer>,
-    free: Res<FreeLook>,
+    (sim, me, free): (Res<Sim>, Res<LocalPlayer>, Res<FreeLook>),
     // Next rain clip, then the bolt and the time its thunder is due.
     (weather, mut sky): (Res<Weather>, Local<(f32, u64, f32)>),
     time: Res<Time>,
-    (mut next_whiz, mut last_freeze): (Local<f32>, Local<f32>),
+    (mut next_miss, mut last_freeze): (Local<f32>, Local<f32>),
     (mut heartbeat, sup): (Local<i64>, Res<Suppression>),
-    // When the next far-off fight, siren, barrage and plane are due.
-    (mut next_distant, mut fired_shells): (Local<[f32; 4]>, Local<Vec<Vec2>>),
+    // When the next far-off fight, siren, plane and crow are due, and the far shells on their way: (due, side, power).
+    (mut next_distant, mut fired_shells, far_shell, mut booms): (Local<[f32; 4]>, Local<Vec<Vec2>>, Res<FarShell>, Local<Vec<(f32, f32, f32)>>),
+    (mut scene, mut heard): (ResMut<Scene>, ResMut<Assets<Heard>>),
     (mut seen_rubble, mut holding): (Local<Option<usize>>, Local<Vec<PlayerId>>),
     bank: Res<Bank>,
     voices: Query<(Entity, &Voice)>,
@@ -195,7 +308,9 @@ fn play_sounds(
         scatters.clear();
         return;
     };
-    let mut playing: Vec<(Entity, f32)> = voices.iter().map(|(e, v)| (e, v.0)).collect();
+    let clock = time.elapsed_secs();
+    let mut playing: Vec<(Entity, f32)> = voices.iter().map(|(e, v)| (e, if clock > v.1 { v.0 * 0.15 } else { v.0 })).collect();
+    let ear_indoors = indoors(&world.map, ear);
     let mut play = |key: Sfx, pos: Vec2, volume: f32| {
         let offset = pos - ear;
         let falloff = (1.0 - offset.length() / HEARING_RANGE).max(0.0);
@@ -212,7 +327,10 @@ fn play_sounds(
             commands.entity(quietest).despawn();
             playing.swap_remove(i);
         }
-        let handles = &bank.0[&key];
+        let takes = &bank.0[&key];
+        let source = takes[fastrand::usize(..takes.len())].clone();
+        let space = place(key, &world.map, ear, pos, ear_indoors);
+        let faint = clock + space.delay + FAINT_AFTER;
         let pan = (offset.x / 900.0).clamp(-1.0, 1.0);
         let settings = PlaybackSettings::DESPAWN
             .with_volume(Volume::Linear(volume))
@@ -225,10 +343,10 @@ fn play_sounds(
         // far ear louder, so x is mirrored.
         let entity = commands
             .spawn((
-                AudioPlayer::new(handles[fastrand::usize(..handles.len())].clone()),
+                AudioPlayer(heard.add(Heard { source, space })),
                 settings,
                 Transform::from_xyz(-2.0 * pan, 0.0, 0.0),
-                Voice(volume),
+                Voice(volume, faint),
             ))
             .id();
         playing.push((entity, volume));
@@ -247,7 +365,7 @@ fn play_sounds(
         play(Sfx::Whistle, ear + (s.pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 0.6);
     }
     // The war goes on beyond the map: (sound, how far off, volume, shortest and longest wait).
-    let far_off = [(Sfx::Distant, 700.0, 0.5, 3.0, 10.0), (Sfx::Siren, 1200.0, 0.35, 70.0, 160.0), (Sfx::Barrage, 1000.0, 1.1, 20.0, 50.0), (Sfx::Flyover, 600.0, 0.4, 60.0, 150.0)];
+    let far_off = [(Sfx::Distant, 700.0, 0.5, 3.0, 10.0), (Sfx::Siren, 1200.0, 0.35, 70.0, 160.0), (Sfx::Flyover, 600.0, 0.4, 60.0, 150.0), (Sfx::Crow, 700.0, 0.45, 16.0, 55.0)];
     for (due, (key, far, volume, soonest, latest)) in next_distant.iter_mut().zip(far_off) {
         if time.elapsed_secs() <= *due {
             continue;
@@ -258,6 +376,17 @@ fn play_sounds(
         }
         *due = time.elapsed_secs() + soonest + fastrand::f32() * (latest - soonest);
     }
+
+    // The sky lit up over a far shell. Its boom rolls in a good while later.
+    if far_shell.is_changed() {
+        booms.push((clock + 1.6 + fastrand::f32() * 0.3, far_shell.side, far_shell.power));
+    }
+    booms.retain(|&(due, side, power)| {
+        if clock > due {
+            play(Sfx::FarGun, ear + Vec2::new(side * HEARING_RANGE * 0.45, 0.0), 1.5 * power);
+        }
+        clock <= due
+    });
 
     let now = time.elapsed_secs();
     if weather.rain > 0.05 && now > sky.0 {
@@ -275,10 +404,14 @@ fn play_sounds(
     }
 
     for miss in near_misses.read() {
-        // A minigun burst overhead would stack dozens of whizzes into noise.
-        if time.elapsed_secs() >= *next_whiz {
-            play(Sfx::Whiz, miss.pos, 0.35 + 0.65 * miss.closeness);
-            *next_whiz = time.elapsed_secs() + 0.06;
+        // A minigun burst overhead would stack dozens of these into noise.
+        if clock >= *next_miss {
+            if miss.closeness > 0.0 {
+                play(Sfx::Snap, miss.pos, 0.8 + 0.5 * miss.closeness);
+            } else {
+                play(Sfx::Flyby, miss.pos, 0.8);
+            }
+            *next_miss = clock + 0.05;
         }
     }
 
@@ -316,23 +449,29 @@ fn play_sounds(
     for SimEvent(event) in events.read() {
         match *event {
             Event::Shot { shooter, muzzle, weapon, .. } => {
-                let volume = if shooter == me.0 { 1.0 } else { 0.75 };
+                let volume = if shooter == me.0 { 0.9 } else { 0.7 };
                 // The minigun fires 33 shots a second, so each shot is quieter.
                 let volume = if weapon == WeaponKind::Minigun { volume * 0.55 } else { volume };
                 play(Sfx::Shot(weapon), muzzle, volume);
+                if muzzle.distance(ear) < 1300.0 {
+                    // The first shot after a quiet while sends the crows off the nearest roof.
+                    let roof = world.map.backdrops.iter().map(|(lo, hi)| Vec2::new((lo.x + hi.x) * 0.5, hi.y)).min_by(|a, b| a.distance(muzzle).total_cmp(&b.distance(muzzle)));
+                    if scene.hush == 0.0
+                        && let Some(roof) = roof.filter(|r| r.distance(muzzle) < 1100.0)
+                    {
+                        play(Sfx::Flock, roof, 0.7);
+                    }
+                    scene.hush = 1.0;
+                }
                 if shooter == me.0 {
                     let weight = match weapon {
-                        WeaponKind::Shotgun | WeaponKind::SawnOff | WeaponKind::Sniper => 0.9,
+                        WeaponKind::Shotgun | WeaponKind::SawnOff | WeaponKind::Sniper => 0.5,
                         WeaponKind::GrenadeLauncher | WeaponKind::Mortar | WeaponKind::Rocket => 0.8,
-                        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Revolver => 0.5,
-                        WeaponKind::Minigun => 0.12,
-                        _ => 0.35,
+                        WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Revolver => 0.25,
+                        WeaponKind::Minigun => 0.06,
+                        _ => 0.18,
                     };
                     play(Sfx::Thump, ear, weight);
-                    let gun = world.soldier(me.0).map(|s| s.held());
-                    if gun.is_some_and(|g| g.kind.stats().mag >= 8 && g.ammo < 3) {
-                        play(Sfx::LowAmmo, ear, 0.3);
-                    }
                 }
                 // Brass rings only on hard floors. On earth it lands without a sound.
                 let hard = world.map.raycast(muzzle, muzzle - Vec2::Y * 400.0).is_some_and(|h| world.map.material_at(h.point - Vec2::Y * 2.0) != Material::Earth);
@@ -345,45 +484,45 @@ fn play_sounds(
                     play(Sfx::Brass, muzzle, 0.12);
                 }
             }
-            Event::Impact { pos, weapon, .. } => {
+            Event::Impact { pos, normal, weapon } => {
                 // A shotgun blast lands 8 pellets in one tick.
                 impacts += 1;
                 if impacts <= 4 {
-                    let key = if fastrand::f32() < 0.2 { Sfx::Ricochet } else { Sfx::Dirt };
-                    play(key, pos, if weapon == WeaponKind::Shotgun { 0.2 } else { 0.35 });
+                    let struck = world.map.material_at(pos - normal * 3.0);
+                    play(Sfx::Impact(struck), pos, if weapon == WeaponKind::Shotgun { 0.3 } else { 0.5 });
                 }
             }
             Event::Hit { victim, attacker, pos, zone, .. } => {
-                if attacker == me.0 && victim != me.0 {
-                    if zone == HitZone::Head {
-                        play(Sfx::Headshot, ear, 0.8);
-                    } else {
-                        play(Sfx::Tick, ear, 0.45);
-                    }
-                }
                 if !hit_victims.contains(&victim) {
                     hit_victims.push(victim);
                     let key = if zone == HitZone::Head { Sfx::Head } else { Sfx::Flesh };
-                    play(key, pos, 0.75);
+                    // Your own hits come through at any range, so you know the shot landed.
+                    if attacker == me.0 && victim != me.0 {
+                        play(key, ear + (pos - ear).clamp_length_max(250.0), 1.1);
+                    } else {
+                        play(key, pos, 0.75);
+                    }
                 }
             }
             Event::Killed { pos, victim, killer, .. } => {
                 play(Sfx::Death, pos, 0.8);
                 if killer == Some(me.0) && victim != me.0 {
-                    play(Sfx::Confirm, ear, 0.7);
+                    play(Sfx::Confirm, ear, 0.8);
                 }
             }
             Event::Explosion { pos, .. } => {
-                play(Sfx::Blast, pos, 1.0);
+                play(Sfx::Blast, pos, 1.3);
                 let near = 1.0 - pos.distance(ear) / RING_REACH;
                 if near > 0.0 && in_body {
                     play(Sfx::Ring, ear, 0.2 + 0.4 * near);
+                    scene.deaf = scene.deaf.max(0.35 + 0.65 * near);
                 }
             }
             Event::StrikeLanded { pos } => {
                 play(Sfx::Strike, ear + (pos - ear).clamp_length_max(HEARING_RANGE * 0.5), 1.8);
                 if in_body && pos.distance(ear) < RING_REACH * 2.0 {
                     play(Sfx::Ring, ear, 0.5);
+                    scene.deaf = 1.0;
                 }
             }
             Event::Flashbang { pos } => play(Sfx::Shot(WeaponKind::Rocket), pos, 1.0),
@@ -444,6 +583,7 @@ fn play_sounds(
     if fresh.len() >= 4 {
         let centre = fresh.iter().map(|r| r.pos).sum::<Vec2>() / fresh.len() as f32;
         play(Sfx::Collapse, centre, 1.0);
+        scene.fires.push((centre, 30.0));
     }
     *seen_rubble = Some(rubble.len());
     for s in &world.soldiers {
@@ -474,15 +614,150 @@ fn play_sounds(
     }
 }
 
+/// How a sound made at `pos` reaches the ear: distance and walls take the high notes, rooms slap, hills roll.
+fn place(key: Sfx, map: &Map, ear: Vec2, pos: Vec2, ear_indoors: bool) -> Space {
+    if pos == ear {
+        return Space { inner: !matches!(key, Sfx::Rain | Sfx::Thunder), ..Space::CLEAR };
+    }
+    // These come from beyond the map or from high up, and sound far off already.
+    if matches!(key, Sfx::Distant | Sfx::Siren | Sfx::Flyover | Sfx::FarGun | Sfx::Whistle | Sfx::Crow) {
+        return Space { inner: false, ..Space::CLEAR };
+    }
+    let loud = matches!(key, Sfx::Shot(_) | Sfx::Blast | Sfx::Strike | Sfx::Collapse);
+    let far = pos.distance(ear);
+    let toward = (ear - pos).normalize_or_zero();
+    // Stops short of the sound, or an impact would hide behind the wall it hit.
+    let wall = far > 40.0 && map.raycast(ear, pos + toward * 12.0).is_some();
+    let clear = 20000.0 * (-far / if loud { 950.0 } else { 550.0 }).exp();
+    let indoors = indoors(map, pos);
+    // 33 shots a second would pile up into one long roar.
+    let echoes = key != Sfx::Shot(WeaponKind::Minigun) || fastrand::f32() < 0.08;
+    Space {
+        delay: if loud { ((far - 300.0) / 3400.0).max(0.0) } else { 0.0 },
+        cutoff: (clear * if wall { 0.3 } else { 1.0 }).max(550.0),
+        room: if indoors && echoes { if ear_indoors { 0.7 } else { 0.35 } } else { 0.0 },
+        hills: if loud && echoes && !ear_indoors { 0.4 + 0.4 * (far / 1200.0).min(1.0) } else { 0.0 },
+        inner: false,
+        looped: false,
+    }
+}
+
+/// Each soldier keeps one of the two voices.
+const SHOUTS: [(Say, [&[u8]; 2]); 6] = [
+    (Say::FragOut, [include_bytes!("../sounds/bark_0_0.ogg"), include_bytes!("../sounds/bark_1_0.ogg")]),
+    (Say::Reloading, [include_bytes!("../sounds/bark_0_1.ogg"), include_bytes!("../sounds/bark_1_1.ogg")]),
+    (Say::ManDown, [include_bytes!("../sounds/bark_0_2.ogg"), include_bytes!("../sounds/bark_1_2.ogg")]),
+    (Say::Grenade, [include_bytes!("../sounds/bark_0_3.ogg"), include_bytes!("../sounds/bark_1_3.ogg")]),
+    (Say::Contact, [include_bytes!("../sounds/bark_0_4.ogg"), include_bytes!("../sounds/bark_1_4.ogg")]),
+    (Say::TakingFire, [include_bytes!("../sounds/bark_0_5.ogg"), include_bytes!("../sounds/bark_1_5.ogg")]),
+];
+/// Teammates farther away than this are not heard.
+const SHOUT_REACH: f32 = 700.0;
+/// At least this long between two shouts, and between two of the same.
+const SHOUT_GAP: f32 = 5.0;
+const SAME_SHOUT_GAP: f32 = 14.0;
+/// No shots nearby for this long makes the next one a new contact.
+const QUIET: f32 = 15.0;
+
+#[derive(Default)]
+struct Talk {
+    last: f32,
+    said: HashMap<Say, f32>,
+    last_shot: f32,
+    reloading: Vec<PlayerId>,
+    seen_grenades: Vec<u32>,
+}
+
+/// Teammates near you shout what they do and see: useful to hear, and rare enough not to wear out.
+#[allow(clippy::too_many_arguments)]
+fn shouts(
+    mut commands: Commands,
+    mut events: MessageReader<SimEvent>,
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    time: Res<Time>,
+    bank: Res<Bank>,
+    mut heard: ResMut<Assets<Heard>>,
+    mut talk: Local<Talk>,
+) {
+    let (world, now) = (&sim.0, time.elapsed_secs());
+    let Some(mine) = world.soldier(me.0) else {
+        events.clear();
+        return;
+    };
+    let ear = mine.head_center();
+    let mate = |id: PlayerId| world.soldier(id).filter(|s| s.alive && s.team == mine.team && s.id != me.0 && s.pos.distance(ear) < SHOUT_REACH);
+    let nearest = |to: Vec2, reach: f32| {
+        let close = world.soldiers.iter().filter_map(|s| mate(s.id)).filter(|s| s.pos.distance(to) < reach);
+        close.min_by(|a, b| a.pos.distance(to).total_cmp(&b.pos.distance(to)))
+    };
+    let mut said = None;
+    let mut say = |who: Option<&kickback_sim::Soldier>, what: Say, chance: f32| {
+        if let Some(s) = who
+            && said.is_none()
+            && fastrand::f32() < chance
+        {
+            said = Some((s.id, s.head_center(), what));
+        }
+    };
+
+    let frag = |g: &&kickback_sim::Grenade| g.kind == GrenadeKind::Frag && g.weapon.is_none();
+    for g in world.grenades.iter().filter(frag).filter(|g| g.team != mine.team) {
+        if !talk.seen_grenades.contains(&g.id)
+            && let Some(s) = nearest(g.pos, 240.0)
+        {
+            say(Some(s), Say::Grenade, 1.0);
+            talk.seen_grenades.push(g.id);
+        }
+    }
+    talk.seen_grenades.retain(|id| world.grenades.iter().any(|g| g.id == *id));
+    for SimEvent(event) in events.read() {
+        match *event {
+            Event::Killed { victim, pos, .. } if victim != me.0 && world.soldier(victim).is_some_and(|s| s.team == mine.team) => say(nearest(pos, SHOUT_REACH), Say::ManDown, 1.0),
+            Event::GrenadeThrown { id, pos } if world.grenades.iter().filter(frag).any(|g| g.pos.distance(pos) < 60.0) => say(mate(id), Say::FragOut, 0.8),
+            Event::Hit { victim, .. } => say(mate(victim), Say::TakingFire, 0.12),
+            Event::Shot { shooter, muzzle, .. } if muzzle.distance(ear) < 1300.0 => {
+                if now - talk.last_shot > QUIET {
+                    say(mate(shooter), Say::Contact, 1.0);
+                }
+                talk.last_shot = now;
+            }
+            _ => {}
+        }
+    }
+    for s in world.soldiers.iter().filter(|s| s.held().reload_left > 0.0 && !talk.reloading.contains(&s.id)) {
+        say(mate(s.id), Say::Reloading, 0.3);
+    }
+    talk.reloading = world.soldiers.iter().filter(|s| s.held().reload_left > 0.0).map(|s| s.id).collect();
+
+    let Some((id, pos, what)) = said else { return };
+    if now - talk.last < SHOUT_GAP || talk.said.get(&what).is_some_and(|at| now - at < SAME_SHOUT_GAP) {
+        return;
+    }
+    talk.last = now;
+    talk.said.insert(what, now);
+    let key = Sfx::Shout(what);
+    let space = place(key, &world.map, ear, pos, indoors(&world.map, ear));
+    // It takes a moment to see it and shout.
+    let space = Space { delay: 0.12 + fastrand::f32() * 0.2, ..space };
+    let near = 1.0 - pos.distance(ear) / SHOUT_REACH;
+    commands.spawn((
+        AudioPlayer(heard.add(Heard { source: bank.0[&key][id as usize % 2].clone(), space })),
+        PlaybackSettings::DESPAWN.with_volume(Volume::Linear(0.2 + 0.4 * near)).with_spatial(true).with_spatial_scale(SpatialScale::new(0.25)),
+        Transform::from_xyz(-2.0 * ((pos.x - ear.x) / 900.0).clamp(-1.0, 1.0), 0.0, 0.0),
+    ));
+}
+
 /// A callout's sound plays in both ears, as soon as the callout goes up.
-fn play_callouts(mut commands: Commands, mut callouts: MessageReader<Callout>, bank: Res<Bank>) {
+fn play_callouts(mut commands: Commands, mut callouts: MessageReader<Callout>, bank: Res<Bank>, mut heard: ResMut<Assets<Heard>>, time: Res<Time>) {
     for c in callouts.read() {
         let volume = match c.tone {
             Tone::Gain => 0.7,
             Tone::Loss => 0.75,
             Tone::Alert => 0.6,
         };
-        commands.spawn((AudioPlayer::new(bank.0[&Sfx::Callout(c.tone)][0].clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)), Voice(volume)));
+        let sound = heard.add(Heard { source: bank.0[&Sfx::Callout(c.tone)][0].clone(), space: Space::CLEAR });
+        commands.spawn((AudioPlayer(sound), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)), Voice(volume, time.elapsed_secs() + 2.0)));
     }
 }
 
@@ -919,30 +1194,27 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         out.push((Sfx::Reload(kind), finish(buf, 0.85)));
     }
 
-    for _ in 0..3 {
-        let mut b = vec![0.0; idx(0.3)];
-        thump(&mut b, 0.0, jitter(220.0, 0.1), 70.0, 0.01, 0.6, 0.03);
-        let mut lp = Biquad::new(Pass::Low, jitter(700.0, 0.15), 0.8);
-        noise(&mut b, rng, 0.0, 3.0, 0.0005, 0.025, |x| lp.run(x));
-        let mut snap = Biquad::new(Pass::Band, jitter(2500.0, 0.15), 1.0);
-        noise(&mut b, rng, 0.0, 2.0, 0.0, 0.006, |x| snap.run(x));
-        let mut grit = Biquad::new(Pass::Band, jitter(3000.0, 0.2), 3.0);
-        crackle(&mut b, rng, 0.01, jitter(0.14, 0.2), 350.0, 2.5, |x| grit.run(x));
-        out.push((Sfx::Dirt, finish(b, 0.9)));
-    }
-    for _ in 0..3 {
-        let mut b = vec![0.0; idx(0.55)];
-        let mut hp = Biquad::new(Pass::High, 3000.0, 0.7);
-        noise(&mut b, rng, 0.0, 1.0, 0.0, 0.002, |x| hp.run(x));
-        let hi = jitter(4200.0, 0.12);
-        let lo = jitter(1600.0, 0.12);
-        let start = jitter(0.015, 0.3);
-        // Two close pitches beat against each other: the metallic wobble of a spinning bullet.
-        thump(&mut b, start, hi, lo, 0.2, 0.35, jitter(0.14, 0.2));
-        thump(&mut b, start, hi * 1.035, lo * 1.035, 0.2, 0.25, 0.12);
-        let mut grit = Biquad::new(Pass::Band, 2800.0, 3.0);
-        crackle(&mut b, rng, 0.0, 0.06, 300.0, 1.5, |x| grit.run(x));
-        out.push((Sfx::Ricochet, finish(b, 0.8)));
+    // The crack of the strike, the body of what it struck, and what crumbles off it. No ring, not even on steel.
+    for (m, body, ring, snap, grit, crumbs) in [
+        (Material::Earth, 420.0, 0.8, 1100.0, 1900.0, 0.16),
+        (Material::Concrete, 900.0, 1.0, 3200.0, 3000.0, 0.22),
+        (Material::Brick, 750.0, 1.0, 2600.0, 2400.0, 0.22),
+        (Material::Wood, 480.0, 3.0, 1700.0, 1500.0, 0.1),
+        (Material::Metal, 640.0, 2.5, 2400.0, 1800.0, 0.05),
+    ] {
+        for _ in 0..4 {
+            let mut b = vec![0.0; idx(0.35)];
+            thump(&mut b, 0.0, jitter(210.0, 0.15), 65.0, 0.012, 0.8, 0.04);
+            let mut dull = Biquad::new(Pass::Band, jitter(body, 0.2), ring);
+            noise(&mut b, rng, 0.0, 4.0, 0.0005, jitter(0.028, 0.2), |x| dull.run(x));
+            let mut crack = Biquad::new(Pass::Band, jitter(snap, 0.2), 0.8);
+            noise(&mut b, rng, 0.0, 2.2, 0.0, 0.005, |x| crack.run(x));
+            let mut rubble = Biquad::new(Pass::Band, jitter(grit, 0.2), 1.6);
+            crackle(&mut b, rng, 0.015, jitter(crumbs, 0.2), 320.0, 2.2, |x| rubble.run(x));
+            let mut b = finish(b, 1.0);
+            drive(&mut b, 1.6);
+            out.push((Sfx::Impact(m), finish(b, 0.9)));
+        }
     }
     for _ in 0..3 {
         let mut b = vec![0.0; idx(0.3)];
@@ -1079,13 +1351,6 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         }
         out.push((Sfx::Callout(Tone::Alert), finish(b, 0.85)));
     }
-    {
-        let mut b = vec![0.0; idx(0.09)];
-        thump(&mut b, 0.0, 2600.0, 2600.0, 1.0, 0.8, 0.018);
-        thump(&mut b, 0.0, 3900.0, 3900.0, 1.0, 0.3, 0.012);
-        click(&mut b, rng, 0.0, 0.5, 1800.0);
-        out.push((Sfx::Tick, finish(b, 0.7)));
-    }
     for _ in 0..3 {
         let mut b = vec![0.0; idx(0.4)];
         thump(&mut b, 0.0, jitter(90.0, 0.08), 34.0, 0.03, 1.0, 0.16);
@@ -1098,25 +1363,12 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         out.push((Sfx::Brass, finish(b, 0.6)));
     }
     {
-        let mut b = vec![0.0; idx(0.35)];
-        thump(&mut b, 0.0, 120.0, 55.0, 0.02, 1.0, 0.09);
-        thump(&mut b, 0.0, 640.0, 520.0, 0.01, 0.25, 0.05);
-        click(&mut b, rng, 0.0, 0.4, 900.0);
-        out.push((Sfx::Confirm, finish(b, 0.8)));
-    }
-    {
-        let mut b = vec![0.0; idx(0.15)];
-        thump(&mut b, 0.0, 1500.0, 1500.0, 1.0, 0.6, 0.05);
-        thump(&mut b, 0.0, 2250.0, 2250.0, 1.0, 0.3, 0.03);
-        out.push((Sfx::LowAmmo, finish(b, 0.6)));
-    }
-    {
-        let mut b = vec![0.0; idx(0.7)];
-        metal(&mut b, rng, 0.0, 0.7, 3300.0, 0.22);
-        thump(&mut b, 0.0, 140.0, 60.0, 0.05, 0.9, 0.08);
-        click(&mut b, rng, 0.0, 0.8, 2400.0);
-        knock(&mut b, rng, 0.005, 0.5, 900.0);
-        out.push((Sfx::Headshot, finish(b, 0.8)));
+        let mut b = vec![0.0; idx(0.45)];
+        thump(&mut b, 0.0, 135.0, 48.0, 0.03, 1.0, 0.11);
+        let mut lp = Biquad::new(Pass::Low, 380.0, 0.7);
+        noise(&mut b, rng, 0.0, 1.6, 0.002, 0.05, |x| lp.run(x));
+        drive(&mut b, 1.8);
+        out.push((Sfx::Confirm, finish(b, 0.85)));
     }
     for _ in 0..3 {
         // Gear rustle, then the new gun's grip slapped into the hand and a safety click.
@@ -1137,20 +1389,6 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         let mut lp = Biquad::new(Pass::Low, 160.0, 0.7);
         noise(&mut b, rng, 0.0, 1.5, 0.005, 0.05, |x| lp.run(x));
         out.push((Sfx::Heart, finish(b, 0.8)));
-    }
-    for _ in 0..4 {
-        // The supersonic snap, then a hiss that falls in pitch as the bullet goes away.
-        let mut b = vec![0.0; idx(0.32)];
-        click(&mut b, rng, 0.0, 0.9, jitter(3600.0, 0.1));
-        let (hi, lo, n) = (jitter(5200.0, 0.15), jitter(1300.0, 0.15), idx(0.25) as f32);
-        let mut bp = Biquad::new(Pass::Band, hi, 2.5);
-        let mut j = 0.0;
-        noise(&mut b, rng, 0.005, 2.4, 0.04, 0.07, |x| {
-            bp.set(Pass::Band, hi + (lo - hi) * (j / n).min(1.0).sqrt(), 2.5);
-            j += 1.0;
-            bp.run(x)
-        });
-        out.push((Sfx::Whiz, finish(b, 0.8)));
     }
     {
         // Two close tones that beat slowly, fading over two seconds.
@@ -1178,19 +1416,6 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
         let mut twigs = Biquad::new(Pass::Band, 3500.0, 2.0);
         crackle(&mut b, rng, 0.0, 0.3, 200.0, 1.0, |x| twigs.run(x));
         out.push((Sfx::Rustle, finish(b, 0.7)));
-    }
-    for _ in 0..3 {
-        let mut b = vec![0.0; idx(1.8)];
-        thump(&mut b, 0.0, jitter(130.0, 0.1), 32.0, 0.08, 1.0, 0.35);
-        let mut lp = Biquad::new(Pass::Low, jitter(900.0, 0.15), 0.7);
-        noise(&mut b, rng, 0.0, 1.3, 0.003, 0.28, |x| lp.run(x));
-        let mut hp = Biquad::new(Pass::High, 2500.0, 0.7);
-        noise(&mut b, rng, 0.0, 0.7, 0.0005, 0.018, |x| hp.run(x));
-        let mut rumble = Biquad::new(Pass::Low, 260.0, 0.7);
-        noise(&mut b, rng, 0.05, 0.5, 0.1, 0.45, |x| rumble.run(x));
-        drive(&mut b, 2.0);
-        echo(&mut b, &[(0.13, 0.3), (0.32, 0.15)]);
-        out.push((Sfx::Blast, finish(b, 0.95)));
     }
     {
         let mut b = vec![0.0; idx(9.0)];
@@ -1233,28 +1458,6 @@ fn synth() -> Vec<(Sfx, Vec<f32>)> {
     };
     for _ in 0..3 {
         out.push((Sfx::FarGun, finish(gun(rng, &far_gun), 0.9)));
-    }
-    // A barrage far off: a few heavy shells landing a second or two apart, each a dull boom and a long roll.
-    for _ in 0..4 {
-        let mut b = vec![0.0; idx(10.0)];
-        let shells = 3 + rng.usize(..4);
-        let mut t = 0.1;
-        for _ in 0..shells {
-            let amp = jitter(1.0, 0.3);
-            thump(&mut b, t, jitter(58.0, 0.15), 26.0, 0.05, 1.2 * amp, jitter(0.7, 0.2));
-            let mut roll = Biquad::new(Pass::Low, jitter(150.0, 0.2), 0.7);
-            noise(&mut b, rng, t, 2.6 * amp, 0.04, jitter(1.6, 0.25), |x| roll.run(x));
-            let mut thud = Biquad::new(Pass::Low, 500.0, 0.7);
-            noise(&mut b, rng, t, 1.2 * amp, 0.003, 0.12, |x| thud.run(x));
-            t += jitter(1.3, 0.5);
-            if t > 6.0 {
-                break;
-            }
-        }
-        echo(&mut b, &[(jitter(0.7, 0.2), 0.4), (jitter(1.5, 0.2), 0.25), (jitter(2.6, 0.2), 0.15)]);
-        let (mut lp1, mut lp2) = (Biquad::new(Pass::Low, 700.0, 0.7), Biquad::new(Pass::Low, 700.0, 0.7));
-        b.iter_mut().for_each(|x| *x = lp2.run(lp1.run(*x)));
-        out.push((Sfx::Barrage, finish(b, 0.7)));
     }
     // A plane passing high over the town: a dull roar that swells and fades, brighter as it comes over.
     for _ in 0..2 {

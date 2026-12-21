@@ -18,6 +18,10 @@ const WADE_SINK: f32 = 0.6;
 /// The deepest mud slows the run by this share, and the jump by `MUD_JUMP`.
 const MUD_DRAG: f32 = 0.5;
 const MUD_JUMP: f32 = 0.25;
+/// Barbed wire at the legs slows the walk by this share. A jump clears the belt.
+const WIRE_DRAG: f32 = 0.65;
+/// A hit in the legs slows the walk by this share while it lasts.
+const LIMP_DRAG: f32 = 0.3;
 /// Aiming down the sights slows the walk to this.
 const AIM_SPEED: f32 = 150.0 * PACE;
 /// A dive from a run: a low hop so the body goes flat in the air, then the belly stops it fast.
@@ -97,6 +101,11 @@ pub fn in_mud(map: &Map, s: &Soldier) -> f32 {
     map.mud_at(s.pos.x) / crate::map::MUD_DEPTH
 }
 
+/// True when the feet are in barbed wire.
+pub fn in_wire(map: &Map, pos: Vec2) -> bool {
+    map.wires.iter().any(|&(min, max)| pos.x > min.x && pos.x < max.x && (min.y - 20.0..max.y).contains(&pos.y))
+}
+
 /// How deep the soldier stands in water: 0 dry, 1 at standing height.
 fn wading(map: &Map, water: &[f32], s: &Soldier) -> f32 {
     crate::water::water_at(map, water, s.pos.x).map_or(0.0, |level| ((level - s.pos.y) / STAND_HEIGHT).clamp(0.0, 1.0))
@@ -131,6 +140,7 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
         return;
     }
 
+    s.limp = (s.limp - DT).max(0.0);
     s.aiming = input.aim_down && s.grounded && s.holding.is_none() && s.roll_left == 0.0 && !s.on_stairs;
     s.roll_left = (s.roll_left - DT).max(0.0);
     s.roll_cooldown = (s.roll_cooldown - DT).max(0.0);
@@ -178,6 +188,8 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
         return;
     }
 
+    // A heavy gun slows the run, also in the air.
+    let run = RUN_SPEED * s.held().kind.stats().carry;
     if s.grounded {
         let n = s.ground_normal;
         let tangent = Vec2::new(n.y, -n.x);
@@ -189,12 +201,12 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
         } else if s.aiming {
             AIM_SPEED
         } else if input.sprint && !input.fire && s.holding.is_none() {
-            RUN_SPEED * SPRINT
+            run * SPRINT
         } else {
-            RUN_SPEED
-        } * (1.0 - WADE_DRAG * wade) * (1.0 - MUD_DRAG * in_mud(map, s));
+            run
+        } * (1.0 - WADE_DRAG * wade) * (1.0 - MUD_DRAG * in_mud(map, s)) * (1.0 - WIRE_DRAG * in_wire(map, s.pos) as u8 as f32) * (1.0 - LIMP_DRAG * (s.limp > 0.0) as u8 as f32);
         let (target, ease) = if rolling {
-            (along.signum() * RUN_SPEED, ROLL_EASE)
+            (along.signum() * run, ROLL_EASE)
         } else if move_x == 0.0 || along * move_x < 0.0 {
             (move_x * speed, STOP_EASE)
         } else if along.abs() > speed {
@@ -207,13 +219,13 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
         // On top of the obstacle: the hand pushes the body on over it.
         s.vel.y = VAULT_HOP;
         if move_x != 0.0 {
-            s.vel.x = move_x * s.vel.x.abs().max(RUN_SPEED);
+            s.vel.x = move_x * s.vel.x.abs().max(run);
         }
     } else if !lifting {
         let (target, ease) = if move_x == 0.0 {
             (0.0, AIR_DRIFT_EASE)
-        } else if s.vel.x * move_x < RUN_SPEED {
-            (move_x * RUN_SPEED, AIR_EASE)
+        } else if s.vel.x * move_x < run {
+            (move_x * run, AIR_EASE)
         } else {
             (s.vel.x, AIR_EASE)
         };
@@ -224,7 +236,7 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
     let can_jump = !s.prone && (s.grounded || s.coyote_left > 0.0 || wedged(map, s));
     let vault = if s.grounded && !s.crouching && !s.prone && move_x != 0.0 && s.jump_buffer > 0.0 { vault_spot(map, s.pos, move_x) } else { None };
     if let Some((d, h)) = vault {
-        s.vel = Vec2::new(move_x * ((d - BODY_RADIUS - 1.0).max(0.0) / VAULT_RISE).min(RUN_SPEED), (h + 4.0) / VAULT_RISE);
+        s.vel = Vec2::new(move_x * ((d - BODY_RADIUS - 1.0).max(0.0) / VAULT_RISE).min(run), (h + 4.0) / VAULT_RISE);
         s.vault_left = VAULT_SECONDS;
         events.push(Event::Vaulted { id: s.id, hand: s.pos + Vec2::new(move_x * (d + 4.0), h) });
         lifted = true;

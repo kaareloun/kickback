@@ -14,6 +14,8 @@ struct PostSettings {
     pinned: f32,
     snap: f32,
     day: f32,
+    night: f32,
+    dawn: f32,
     heat: array<vec4<f32>, 4>,
 }
 
@@ -166,7 +168,11 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // Grade in gamma space: teal shadows, warm highlights, a soft S-curve.
     var col = pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2));
     let tone = luma(col);
-    let dusk = 1.0 - 0.7 * settings.day;
+    let night = settings.night / 0.62;
+    let dusk = 1.0 - max(0.7 * settings.day, max(0.55 * settings.dawn, night));
+    // Each time of day has its own grade: cool moonlight with neutral lamps, rose and lilac at dawn.
+    col += vec3(-0.02, 0.0, 0.03) * smoothstep(0.0, 0.08, tone) * (1.0 - smoothstep(0.1, 0.45, tone)) * night;
+    col += (vec3(0.016, -0.004, 0.022) * (1.0 - smoothstep(0.15, 0.6, tone)) + vec3(0.02, 0.004, -0.008) * smoothstep(0.4, 0.9, tone)) * smoothstep(0.0, 0.1, tone) * settings.dawn;
     col += (SHADOW_TINT * smoothstep(0.0, 0.1, tone) * (1.0 - smoothstep(0.1, 0.5, tone)) + HIGHLIGHT_TINT * smoothstep(0.4, 0.9, tone)) * dusk;
     col = mix(col, col * col * (3.0 - 2.0 * col), 0.2);
     col = mix(vec3(luma(col)), col, 1.12 - settings.dead * 0.92 - settings.low_health * 0.5);

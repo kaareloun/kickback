@@ -136,9 +136,10 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
         }
     }
 
-    if me.pos.x < bounds.left + 40.0 {
+    // The foot of the base stairs is this close to the edge: bots walk off them first.
+    if !me.on_stairs && me.pos.x < bounds.left + 40.0 {
         input.move_x = 1;
-    } else if me.pos.x > bounds.right - 40.0 {
+    } else if !me.on_stairs && me.pos.x > bounds.right - 40.0 {
         input.move_x = -1;
     }
 
@@ -150,6 +151,9 @@ fn think_one(soldiers: &[Soldier], map: &Map, rng: &mut fastrand::Rng, bounds: B
         });
         // Jump held through the rise: a tap is a short hop that never clears a crate.
         if (me.grounded || me.vel.y > 0.0) && blocked {
+            input.jump = true;
+        }
+        if me.grounded && !crate::movement::in_wire(map, me.pos) && crate::movement::in_wire(map, me.pos + Vec2::X * input.move_x as f32 * 30.0) {
             input.jump = true;
         }
         if (me.pos.x - b.progress_x).abs() > 24.0 {
@@ -217,7 +221,7 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
     } else if ready && b.aim_error.abs() < max_error {
         if b.burst <= 0.0 {
             b.burst = if stats.automatic { 0.2 + rng.f32() * 0.45 } else { DT };
-            b.crouch = me.grounded && rng.f32() < 0.35;
+            b.crouch = me.grounded && (me.held().kind == WeaponKind::Lmg || rng.f32() < 0.35);
         }
         input.fire = true;
         b.burst -= DT;
@@ -226,6 +230,8 @@ fn fight(me: &Soldier, t: &Soldier, rng: &mut fastrand::Rng, b: &mut Brain, inpu
         }
     }
     input.crouch = (b.crouch || pinned) && me.grounded;
+    // Guns that hit little from the hip.
+    input.aim_down = stats.aimed < 0.3;
 
     let keep = match me.held().kind {
         WeaponKind::Sniper => 900.0,

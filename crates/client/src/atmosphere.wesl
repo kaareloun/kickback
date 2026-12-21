@@ -6,9 +6,9 @@ struct Atmos {
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: Atmos;
-// gloom, lightning flash, how much it is day
+// gloom, lightning flash, how much it is day and night (0..0.62)
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var<uniform> weather: vec4<f32>;
-// wind, world x of the bolt, bolt seed
+// wind, world x of the bolt, bolt seed, how much it is dawn
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> storm: vec4<f32>;
 // The map's biomes, see Biomes in weather.rs: the share of each biome (autumn, winter, steppe, marsh) in the end,
 // middle and centre bands, the band edges, then what falls and the fog in each biome now.
@@ -23,7 +23,10 @@ const WIND: vec2<f32> = vec2(-34.0, -20.0);
 const ASH: vec3<f32> = vec3(0.27, 0.21, 0.18);
 const PAPER: vec3<f32> = vec3(0.36, 0.33, 0.28);
 const SNOW: vec3<f32> = vec3(0.78, 0.8, 0.86);
-const DUST: vec3<f32> = vec3(0.4, 0.26, 0.14);
+// Blown steppe dust. At night only the moon lights it.
+fn dust_color() -> vec3<f32> {
+    return vec3(0.4, 0.26, 0.14) * mix(vec3(1.0), vec3(0.2, 0.32, 0.62), clamp(weather.w / 0.62, 0.0, 1.0));
+}
 
 // Share of each biome at world x. Must match kickback_sim::biome.
 fn biomes(x: f32) -> vec4<f32> {
@@ -214,7 +217,10 @@ fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     let mist_base = mat4x3<f32>(vec3(0.13, 0.08, 0.055), vec3(0.2, 0.19, 0.22), vec3(0.2, 0.12, 0.06), vec3(0.1, 0.105, 0.075)) * b;
     // By day the mist is pale and blue grey, with no warm glow toward the sun.
     let grey = dot(mist_base, vec3(0.2126, 0.7152, 0.0722));
-    let mist = mix(mist_base + vec3(0.22, 0.1, 0.04) * toward_sun, grey * vec3(1.5, 1.75, 2.1) + 0.12, weather.z);
+    var mist = mix(mist_base + vec3(0.22, 0.1, 0.04) * toward_sun, grey * vec3(1.5, 1.75, 2.1) + 0.12, weather.z);
+    mist = mix(mist, grey * vec3(1.9, 1.45, 1.7) + vec3(0.2, 0.1, 0.08) * toward_sun, storm.w);
+    // At night the moon makes the mist glow a cold blue.
+    mist = mix(mist, grey * vec3(0.5, 0.75, 1.15) + vec3(0.025, 0.04, 0.07) * toward_sun, clamp(weather.w / 0.62, 0.0, 1.0));
 
     // Far ash and paper, behind the soldiers.
     let a = ash(rel, cam, 85.0, 0.75, 1.5, 0.45, seed) * 0.45;
@@ -226,7 +232,7 @@ fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     // Blown dust hugs the ground and thins out higher up.
     if here.z > 0.0 {
         let low = 1.0 - smoothstep(0.0, 380.0, above);
-        out = over(out, DUST * (0.7 + 0.8 * toward_sun), here.z * (0.05 + 0.3 * low * dust_cloud(world)));
+        out = over(out, dust_color() * (0.7 + 0.8 * toward_sun), here.z * (0.05 + 0.3 * low * dust_cloud(world)));
     }
     // Far rain and snow, thinner and slower than in front.
     out = over(out, vec3(0.42, 0.44, 0.48), rain(rel, cam, 11.0, 0.7, 0.22 * here.x, seed + 5.0) * 0.3);
@@ -256,10 +262,10 @@ fn particles(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     out = over(out, SNOW, flake * (0.6 + 0.4 * far));
     if here.z > 0.0 {
         let grains = flakes(rel, cam, 22.0, 1.1, 1.1, 0.5 * here.z, 47.0, dust_vel());
-        out = over(out, DUST * 1.3, grains * 0.4 + here.z * dust_cloud(world) * (0.04 + 0.22 * far));
+        out = over(out, dust_color() * 1.3, grains * 0.4 + here.z * dust_cloud(world) * (0.04 + 0.22 * far));
     }
     let fog_color = mat4x3<f32>(vec3(0.3, 0.29, 0.28), vec3(0.42, 0.42, 0.45), vec3(0.4, 0.29, 0.18), vec3(0.24, 0.27, 0.22)) * b;
-    out = over(out, fog_color * (1.0 - 0.5 * weather.x), here.w * (0.15 + 0.6 * far));
+    out = over(out, fog_color * (1.0 - 0.5 * weather.x) * mix(vec3(1.0), vec3(0.28, 0.36, 0.5), clamp(weather.w / 0.62, 0.0, 1.0)), here.w * (0.15 + 0.6 * far));
     out = over(out, vec3(0.02, 0.025, 0.035), weather.x * 0.4);
     return over(out, vec3(0.8, 0.86, 1.0), weather.y * 0.18);
 }

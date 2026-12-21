@@ -1,6 +1,12 @@
 use std::collections::HashSet;
 
-use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*, sprite_render::AlphaMode2d};
+use bevy::{
+    asset::RenderAssetUsages,
+    mesh::PrimitiveTopology,
+    prelude::*,
+    render::render_resource::AsBindGroup,
+    sprite_render::{AlphaMode2d, ExtendedMaterial2d, Material2dPlugin, MaterialExtension2d},
+};
 use kickback_sim::{
     HEAD_RADIUS, PlayerId, STAND_HEIGHT, Smoke,
     grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS},
@@ -18,6 +24,20 @@ const BLUR: usize = 7;
 /// Points along each ray where the shade is set.
 const RINGS: usize = 10;
 const FOG: Vec4 = Vec4::new(0.012, 0.016, 0.024, 0.68);
+/// The fog covers the back walls and the sky behind this depth. Ground, floors and soldiers in front of it stay clear.
+const FOG_DEPTH: f32 = z::BLOOD_BEHIND + 1.0;
+
+type FogMaterial = ExtendedMaterial2d<ColorMaterial, OverLights>;
+
+/// Draws the fog after the lights and the flashes, so a flash behind a wall stays dim.
+#[derive(AsBindGroup, TypePath, Clone)]
+struct OverLights {}
+
+impl MaterialExtension2d for OverLights {
+    fn depth_bias(&self) -> Option<f32> {
+        Some(z::LIGHTS + 1.0 - FOG_DEPTH)
+    }
+}
 
 /// Line of sight from your own eyes, like standing in a real room: what is behind a wall is dark and
 /// enemies there are not drawn. You still hear them.
@@ -25,7 +45,7 @@ pub struct SightPlugin;
 
 impl Plugin for SightPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Seen>().add_systems(Startup, spawn_fog).add_systems(Update, update_sight);
+        app.add_plugins(Material2dPlugin::<FogMaterial>::default()).init_resource::<Seen>().add_systems(Startup, spawn_fog).add_systems(Update, update_sight);
     }
 }
 
@@ -42,16 +62,18 @@ impl Seen {
 #[derive(Component)]
 struct Fog;
 
-fn spawn_fog(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<ColorMaterial>>) {
+fn spawn_fog(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<FogMaterial>>) {
     let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new())
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, Vec::<[f32; 4]>::new());
     commands.spawn((
         Fog,
         Mesh2d(meshes.add(mesh)),
-        MeshMaterial2d(materials.add(ColorMaterial { alpha_mode: AlphaMode2d::Blend, ..default() })),
-        // Over the lit world, under the HUD.
-        Transform::from_xyz(0.0, 0.0, z::LIGHTS + 1.0),
+        MeshMaterial2d(materials.add(FogMaterial {
+            base: ColorMaterial { alpha_mode: AlphaMode2d::Blend, ..default() },
+            extension: OverLights {},
+        })),
+        Transform::from_xyz(0.0, 0.0, FOG_DEPTH),
     ));
 }
 

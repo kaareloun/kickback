@@ -304,6 +304,7 @@ fn show(
     mut waiting: ResMut<Waiting>,
     mut out: MessageWriter<Callout>,
     mut shake: ResMut<Shake>,
+    #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
     stage: Single<(Entity, &mut Node), With<Stage>>,
     mut glow: Single<&mut BackgroundGradient, With<EdgeGlow>>,
     mut current: Local<Option<Current>>,
@@ -343,6 +344,11 @@ fn show(
     };
     let t = *t;
     node.display = Display::Flex;
+    #[cfg(feature = "shop_ui")]
+    {
+        // Clear of the weapon lists.
+        node.top = percent(if shop.0 { 68 } else { 15 });
+    }
 
     // A pulse from the screen edges in the callout's colour. Bad news throbs.
     let pulse = match c.tone {
@@ -376,7 +382,8 @@ fn show(
         .with_children(|p| {
             let layer = Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() };
             p.spawn((layer.clone(), across(PANEL, 0.85 * alpha)));
-            p.spawn((layer, across(c.color, 0.45 * alpha)));
+            // A plain callout has a light colour, which would hide its white title.
+            p.spawn((layer, across(c.color, if c.color == INK { 0.1 } else { 0.45 } * alpha)));
             for top in [true, false] {
                 let edge = if top { Node { top: px(0), ..default() } } else { Node { bottom: px(0), ..default() } };
                 p.spawn((

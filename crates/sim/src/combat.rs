@@ -1,6 +1,6 @@
 use glam::Vec2;
 
-use crate::{BODY_RADIUS, Bullet, DT, Event, Grenade, HEAD_RADIUS, HitZone, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, WeaponKind, World, map::TerrainHit};
+use crate::{BODY_RADIUS, Bullet, DT, Event, Grenade, HEAD_RADIUS, HitZone, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, WeaponKind, World, map::{Material, TerrainHit}};
 
 const MAX_RECOIL: f32 = 0.3;
 const RECOIL_RECOVERY: f32 = 3.0;
@@ -20,6 +20,10 @@ const BULLET_LIFE: f32 = 20.0;
 const BLEED_SECONDS: f32 = 3.0;
 const BLEED_DPS: f32 = 4.0;
 const BLEED_EVENT_TICKS: u64 = 9;
+/// A hit in the legs makes a soldier limp this long.
+const LIMP_SECONDS: f32 = 2.5;
+/// Damage left in a bullet that went through a wooden crate.
+const THROUGH_WOOD: f32 = 0.5;
 const SWITCH_SECONDS: f32 = 0.3;
 /// Launched rounds burst on impact; this only ends ones that fly off the map.
 const SHELL_FUSE: f32 = 12.0;
@@ -52,12 +56,36 @@ pub fn step(world: &mut World) {
 const PIN_REACH: f32 = 90.0;
 const PIN_PER_MISS: f32 = 0.2;
 const PIN_FADE: f32 = 0.35;
-/// Aiming down the sights multiplies the spread by this.
-pub const AIM_SPREAD: f32 = 0.5;
+/// A machine gun pins this much more: its job is to keep heads down.
+const PIN_MACHINE_GUN: f32 = 2.0;
 /// A pinned soldier shoots wider, by up to this much more spread.
 const PINNED_SPREAD: f32 = 0.6;
 /// Paid to the shooter who pins an enemy down.
 pub const SUPPRESS_SCORE: u32 = 1;
+
+/// What the stance, the sights and the movement make of the gun's spread and kick.
+pub fn steadiness(s: &Soldier) -> (f32, f32) {
+    let kind = s.held().kind;
+    let (spread, kick) = if !s.grounded {
+        (3.0, 1.5)
+    } else if s.prone {
+        (0.4, 0.4)
+    } else if s.crouching {
+        (0.65, 0.65)
+    } else {
+        (1.0, 1.0)
+    };
+    // A machine gun is wild until its weight rests on something.
+    let (spread, kick) = if kind == WeaponKind::Lmg && s.grounded && (s.prone || s.crouching) { (spread * 0.3, kick * 0.5) } else { (spread, kick) };
+    // The sights also take some of the kick.
+    let (spread, kick) = if s.aiming { (spread * kind.stats().aimed, kick * 0.75) } else { (spread, kick) };
+    let jolt = match kind {
+        WeaponKind::Smg => 0.0,
+        WeaponKind::Rifle => 0.4,
+        _ => 1.0,
+    };
+    (spread * (1.0 + jolt * s.vel.length() / 300.0), kick)
+}
 
 /// Pins down the living enemies a bullet passes close to on its way from `from` to `to`.
 fn near_misses(world: &mut World, b: &Bullet, from: Vec2, to: Vec2) {
@@ -71,7 +99,8 @@ fn near_misses(world: &mut World, b: &Bullet, from: Vec2, to: Vec2) {
             continue;
         }
         let before = s.pinned;
-        s.pinned = (s.pinned + PIN_PER_MISS * (1.0 - d / PIN_REACH)).min(2.0);
+        let weight = if b.kind == WeaponKind::Lmg { PIN_MACHINE_GUN } else { 1.0 };
+        s.pinned = (s.pinned + PIN_PER_MISS * weight * (1.0 - d / PIN_REACH)).min(2.0);
         if before < 1.0 && s.pinned >= 1.0 {
             // Held above 1 until it fades, so steady fire pays once.
             s.pinned = 2.0;
@@ -126,17 +155,7 @@ fn fire(world: &mut World) {
                 }
             }
         }
-        let (spread_mult, kick_mult) = if !s.grounded {
-            (3.0, 1.5)
-        } else if s.prone {
-            (0.4, 0.4)
-        } else if s.crouching {
-            (0.65, 0.65)
-        } else {
-            (1.0, 1.0)
-        };
-        // Aiming down the sights halves the spread and takes some of the kick.
-        let (spread_mult, kick_mult) = if s.aiming { (spread_mult * AIM_SPREAD, kick_mult * 0.75) } else { (spread_mult, kick_mult) };
+        let (spread_mult, kick_mult) = steadiness(s);
         let muzzle = s.muzzle();
         let dir = s.aim_dir();
         let (w, stats) = match (s.mount.as_mut(), manned.as_ref()) {
@@ -163,7 +182,7 @@ fn fire(world: &mut World) {
             w.cooldown += stats.fire_interval;
             w.heat += w.kind.heat_per_shot();
             w.overheated = w.heat >= 1.0;
-            let spread = stats.spread * (1.0 + s.vel.length() / 300.0) * spread_mult * (1.0 + PINNED_SPREAD * s.pinned.min(1.0));
+            let spread = stats.spread * spread_mult * (1.0 + PINNED_SPREAD * s.pinned.min(1.0));
             if let Some(blast) = &stats.blast {
                 let jitter = (rng.f32() * 2.0 - 1.0) * spread;
                 let (pos, vel) = if w.kind == WeaponKind::Mortar {
@@ -263,6 +282,12 @@ fn move_bullets(world: &mut World) {
         if let Some(h) = wall {
             world.events.push(Event::Impact { pos: h.point, normal: h.normal, weapon: b.kind });
             world.map.hit(&[TerrainHit { pos: h.point, radius: BULLET_DENT, power: b.damage }]);
+            let inside = h.point - h.normal;
+            if world.map.material_at(inside) == Material::Wood && !world.map.covers.iter().any(|&(lo, hi)| inside.clamp(lo, hi) == inside) {
+                b.damage *= THROUGH_WOOD;
+                b.pos = inside;
+                return true;
+            }
             let dir = b.vel.normalize_or_zero();
             // Shallow hits glance off and keep flying, weaker.
             if dir.dot(h.normal) > -0.35 && world.rng.f32() < 0.6 {
@@ -355,23 +380,22 @@ fn ray_circle(from: Vec2, to: Vec2, center: Vec2, radius: f32) -> Option<f32> {
 
 fn hit(world: &mut World, i: usize, b: &Bullet, zone: HitZone, pos: Vec2) {
     let zone_mult = match zone {
-        // A sniper still kills with one head shot, a rifle needs three.
+        // The sniper, the marksman rifle and the revolver kill with one head shot, a rifle needs three.
         HitZone::Head => 3.0,
         HitZone::Torso => 1.0,
         HitZone::Legs => 0.6,
     };
-    let falloff = match b.kind {
-        WeaponKind::Smg | WeaponKind::Shotgun => {
-            let dist = (BULLET_LIFE - b.life) * b.kind.stats().bullet_speed;
-            (1.0 - (dist - 300.0).max(0.0) / 1500.0).max(0.5)
-        }
-        _ => 1.0,
-    };
+    let stats = b.kind.stats();
+    let flown = (BULLET_LIFE - b.life) * stats.bullet_speed;
+    let falloff = (1.5 - 0.5 * flown / stats.range).clamp(0.5, 1.0);
     let damage = b.damage * zone_mult * falloff;
     let dir = b.vel.normalize_or_zero();
     let s = &mut world.soldiers[i];
     s.health -= damage;
     s.bleed = BLEED_SECONDS;
+    if zone == HitZone::Legs {
+        s.limp = LIMP_SECONDS;
+    }
     s.last_attacker = Some(b.owner);
     world.events.push(Event::Hit { victim: s.id, attacker: b.owner, pos, dir, zone, damage });
     if s.health <= 0.0 {
@@ -649,6 +673,45 @@ mod tests {
     fn delayed_shooter_hits_where_it_saw_the_target() {
         assert!(shot_at_moved_target(6) < crate::MAX_HEALTH);
         assert_eq!(shot_at_moved_target(0), crate::MAX_HEALTH);
+    }
+
+    #[test]
+    fn a_machine_gun_hits_little_standing_and_well_crouched() {
+        let hits = |crouching: bool| {
+            let mut w = duel();
+            w.soldiers[0].weapon = crate::WeaponState::new(WeaponKind::Lmg);
+            w.soldiers[0].crouching = crouching;
+            w.soldiers[1].pos.x = 600.0;
+            let mut hits = 0;
+            for _ in 0..300 {
+                w.soldiers[1].health = crate::MAX_HEALTH;
+                let chest = chest(&w.soldiers[1]);
+                let s = &mut w.soldiers[0];
+                s.aim_angle = (chest - s.shoulder()).to_angle() + s.recoil;
+                s.input.fire = true;
+                step(&mut w);
+                hits += w.events.drain(..).filter(|e| matches!(e, Event::Hit { .. })).count();
+            }
+            hits
+        };
+        let (standing, crouched) = (hits(false), hits(true));
+        assert!(standing * 2 < crouched, "standing {standing}, crouched {crouched}");
+    }
+
+    #[test]
+    fn a_bullet_goes_through_a_crate_weaker_and_a_leg_hit_slows() {
+        let damage = |crate_between: bool| {
+            let mut w = duel();
+            if crate_between {
+                w.map.platforms.push(crate::map::Platform { points: vec![Vec2::new(140.0, 0.0), Vec2::new(180.0, 0.0), Vec2::new(180.0, 60.0), Vec2::new(140.0, 60.0)], material: Material::Wood, hp: 60.0, broken: false, building: None });
+                w.map.build_segments();
+            }
+            let legs = w.soldiers[1].pos + Vec2::Y * 10.0;
+            shoot_at(&mut w, legs);
+            assert!(w.soldiers[1].limp > 0.0);
+            w.events.iter().find_map(|e| if let Event::Hit { damage, .. } = e { Some(*damage) } else { None }).unwrap()
+        };
+        assert!((damage(true) - damage(false) * THROUGH_WOOD).abs() < 0.5);
     }
 
     #[test]

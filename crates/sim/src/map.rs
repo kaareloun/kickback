@@ -1,6 +1,7 @@
 use glam::Vec2;
 
 use crate::Team;
+use crate::place::{Place, Plan};
 
 const WIDTH: f32 = 14400.0;
 const MID: f32 = WIDTH / 2.0;
@@ -12,10 +13,9 @@ pub const FOB_REACH: f32 = 450.0;
 const CELL: f32 = 128.0;
 /// Height of the open ground before ditches are cut.
 const SURFACE: f32 = 300.0;
-/// Blasts dig the ground no lower than this, so a soldier can always climb out of a crater.
-const DIG_FLOOR: f32 = SURFACE - 110.0;
-/// A blast digs the ground over this share of its crater radius, and half as deep as wide.
+/// A blast dents the ground over this share of its crater radius, and this share of that deep.
 const EARTH_GIVE: f32 = 1.1;
+const DENT: f32 = 0.16;
 /// Largest side of a building block.
 const BLOCK: f32 = 40.0;
 /// Base building: inner wall x, slab and wall thickness, door height.
@@ -30,6 +30,10 @@ const DOOR: f32 = 100.0;
 /// Floor between a window and the hole in the floor.
 const LEDGE: f32 = 40.0;
 const STOREY: f32 = 250.0;
+const BUNKER_W: f32 = 230.0;
+const WIRE: Vec2 = Vec2::new(110.0, 24.0);
+/// The river bed is this far under the bridge. Ground water fills it to the waist.
+const RIVER_DEPTH: f32 = 110.0;
 
 /// A wall edge. `normal` points out of the solid side.
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +142,8 @@ pub struct Map {
     /// Ground top heights, one every `ground_step` units from x = 0.
     pub ground: Vec<f32>,
     pub ground_step: f32,
+    /// The ground before any blast. Dents are measured from it, so they never add up to a pit.
+    surface: Vec<f32>,
     /// The ground polygon goes down to this y.
     pub ground_bottom: f32,
     pub platforms: Vec<Platform>,
@@ -147,6 +153,11 @@ pub struct Map {
     pub backdrops: Vec<(Vec2, Vec2)>,
     /// Crates and sandbags drawn in front of soldiers, no collision: (min, max).
     pub covers: Vec<(Vec2, Vec2)>,
+    /// Belts of barbed wire, no collision: (min, max). Soldiers wade through them slowly, a blast clears them.
+    pub wires: Vec<(Vec2, Vec2)>,
+    pub wrecks: Vec<Wreck>,
+    /// The whole length of each broken bridge, from bank to bank: (min, max) of its deck.
+    pub bridges: Vec<(Vec2, Vec2)>,
     pub rubble: Vec<Rubble>,
     /// Spots where soldiers slowly heal.
     pub heal_spots: Vec<Vec2>,
@@ -188,6 +199,42 @@ impl Stair {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WreckKind {
+    Car,
+    Tank,
+}
+
+/// A burnt-out vehicle: steel cover that nothing breaks.
+#[derive(Clone, Copy, Debug)]
+pub struct Wreck {
+    pub kind: WreckKind,
+    /// The lower left corner.
+    pub foot: Vec2,
+    /// 1 when it points right.
+    pub facing: f32,
+}
+
+impl WreckKind {
+    pub fn size(self) -> Vec2 {
+        match self {
+            WreckKind::Car => Vec2::new(112.0, 40.0),
+            WreckKind::Tank => Vec2::new(160.0, 64.0),
+        }
+    }
+
+    /// Solid shapes of one that points right, counter-clockwise from its lower left corner.
+    fn shapes(self) -> &'static [&'static [(f32, f32)]] {
+        match self {
+            WreckKind::Car => &[&[(2.0, -4.0), (110.0, -4.0), (110.0, 22.0), (80.0, 27.0), (66.0, 40.0), (28.0, 40.0), (4.0, 26.0)]],
+            WreckKind::Tank => &[
+                &[(12.0, -4.0), (148.0, -4.0), (160.0, 16.0), (140.0, 40.0), (8.0, 40.0), (0.0, 20.0)],
+                &[(40.0, 40.0), (108.0, 40.0), (96.0, 64.0), (48.0, 64.0)],
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Building {
     /// Its interior wall in `Map::backdrops`.
@@ -205,6 +252,8 @@ struct Half {
     building: Option<u16>,
     buildings: Vec<Building>,
     stairs: Vec<Stair>,
+    wires: Vec<(Vec2, Vec2)>,
+    wrecks: Vec<Wreck>,
 }
 
 impl Half {
@@ -216,6 +265,18 @@ impl Half {
 
     fn stair(&mut self, foot: Vec2, top: Vec2) {
         self.stairs.push(Stair { foot, top, building: self.building });
+    }
+
+    /// `foot` is the lower left corner.
+    fn wreck(&mut self, kind: WreckKind, foot: Vec2, facing: f32) {
+        for shape in kind.shapes() {
+            let mut points: Vec<Vec2> = shape.iter().map(|&(x, y)| Vec2::new(if facing > 0.0 { x } else { kind.size().x - x }, y) + foot).collect();
+            if facing < 0.0 {
+                points.reverse();
+            }
+            self.platforms.push(Platform { hp: f32::INFINITY, ..Platform::new(points, Material::Metal) });
+        }
+        self.wrecks.push(Wreck { kind, foot, facing });
     }
 
     fn start_building(&mut self) {
@@ -278,65 +339,65 @@ fn mud_patches(map: &Map, trenches: &[(f32, f32, f32)]) -> Vec<f32> {
 impl Map {
     pub fn generate(seed: u64) -> Map {
         let mut rng = fastrand::Rng::with_seed(seed);
+        let plan = Place::of(seed).plan();
         let mut half = Half::default();
-        let mut surface = surface_line(&mut rng);
+        let mut surface = surface_line(&mut rng, plan);
         let floors = vec![SURFACE, SURFACE + STOREY];
         base(&mut half, &floors);
 
-        let house = range(&mut rng, 1000.0, 1250.0);
-        let fob_a = range(&mut rng, 2000.0, 2200.0);
-        let tower = range(&mut rng, 2750.0, 2950.0);
-        let mid_house = range(&mut rng, 3550.0, 3800.0);
-        let fob_b = range(&mut rng, 4550.0, 4750.0);
-        let far_house = range(&mut rng, 5400.0, 5700.0);
-        let (w1, w2, w3) = (range(&mut rng, 260.0, 320.0), range(&mut rng, 340.0, 420.0), range(&mut rng, 280.0, 340.0));
-        let tower_w = range(&mut rng, 200.0, 240.0);
-        let ruin = MID - 170.0;
-        // Ditches keep off the houses and the FOB yards, which stay flat.
-        let keep_flat = [
-            (0.0, BASE_W + 260.0),
-            (house - 90.0, house + w1 + 90.0),
-            (fob_a - 300.0, fob_a + 300.0),
-            (tower - 90.0, tower + tower_w + 90.0),
-            (mid_house - 90.0, mid_house + w2 + 90.0),
-            (fob_b - 300.0, fob_b + 300.0),
-            (far_house - 90.0, far_house + w3 + 90.0),
-            (ruin - 90.0, MID),
-        ];
-        let mut x = BASE_W + 260.0;
+        let houses: Vec<(f32, f32, u8)> = plan
+            .houses
+            .iter()
+            .map(|&(x, storeys)| {
+                let (lo, hi) = [(260.0, 320.0), (340.0, 420.0), (280.0, 340.0), (200.0, 240.0), (220.0, 260.0)][storeys as usize - 1];
+                (x + rng.f32() * 80.0, range(&mut rng, lo, hi), storeys)
+            })
+            .collect();
+        let fobs = plan.fobs.map(|x| x + (rng.f32() - 0.5) * 120.0);
+        let ruin = if plan.ruin { MID - 170.0 } else { MID - 300.0 };
+        // Flat ground under all that is built: left edge and width.
+        let mut sites: Vec<(f32, f32)> = houses.iter().map(|&(x, w, _)| (x, w)).collect();
+        sites.extend(plan.bunkers.iter().map(|&x| (x, BUNKER_W)));
+        sites.extend(plan.wrecks.iter().map(|&(x, kind)| (x, kind.size().x)));
+        sites.extend(plan.wires.iter().map(|&x| (x, WIRE.x)));
+        // Ditches keep off all of it, off the FOB yards and off the slopes.
+        let mut keep_flat: Vec<(f32, f32)> = vec![(0.0, BASE_W + 260.0), (ruin - 90.0, MID)];
+        keep_flat.extend(sites.iter().map(|&(x, w)| (x - 90.0, x + w + 90.0)));
+        keep_flat.extend(fobs.map(|x| (x - 300.0, x + 300.0)));
+        keep_flat.extend(plan.relief.windows(2).filter(|w| w[0].1 != w[1].1).map(|w| (w[0].0 - 60.0, w[1].0 + 60.0)));
+        keep_flat.extend(plan.river.map(|(a, b)| (a - 160.0, b + 160.0)));
         // Trenches dug deeper than a ditch, with a timber roof over the middle: a short tunnel under the field.
+        let dugouts: Vec<(f32, f32)> = plan.dugouts.iter().map(|&x| (x + rng.f32() * 40.0, range(&mut rng, 340.0, 400.0))).collect();
         let mut trenches = Vec::new();
         let mut tunnels = Vec::new();
-        let mut roof = true;
-        while x < MID {
-            x += range(&mut rng, 120.0, 300.0);
-            let (w, depth) = if rng.f32() < 0.45 { (range(&mut rng, 150.0, 260.0), range(&mut rng, 46.0, 62.0)) } else { (range(&mut rng, 50.0, 80.0), range(&mut rng, 28.0, 40.0)) };
-            let clash = |w: f32| keep_flat.iter().find(|&&(a, b)| x + w + 40.0 > a && x - 40.0 < b).copied();
-            // Every other ditch is roofed over, if the longer dugout fits between the flat yards.
-            let long = range(&mut rng, 360.0, 480.0);
-            let dugout = roof && clash(long).is_none();
-            let (w, depth) = if dugout { (long, DUGOUT_DEPTH) } else { (w, depth) };
-            if let Some((_, end)) = clash(w) {
+        for &(x, w) in &dugouts {
+            let top = surface[(x / GROUND_STEP) as usize];
+            ditch(&mut surface, x, w, DUGOUT_DEPTH);
+            let side = DUGOUT_DEPTH * 0.8;
+            // Logs under a thick layer of earth, so the field runs on over the dugout.
+            let (x0, x1) = (x + side + 10.0, x + w - side - 10.0);
+            half.platforms.push(Platform::new(vec![Vec2::new(x0, top - 20.0), Vec2::new(x1, top - 20.0), Vec2::new(x1 - 6.0, top + 3.0), Vec2::new(x0 + 6.0, top + 3.0)], Material::Earth));
+            trenches.push((x + side, x + w - side, MUD_DEPTH * 0.8));
+            tunnels.push((Vec2::new(x0, top - DUGOUT_DEPTH), Vec2::new(x1, top - 20.0)));
+            keep_flat.push((x - 50.0, x + w + 50.0));
+        }
+        keep_flat.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut x = BASE_W + 260.0;
+        while x < ruin {
+            x += range(&mut rng, plan.gap.0, plan.gap.1);
+            let (w, depth) = if rng.f32() < plan.trenches { (range(&mut rng, 150.0, 260.0), range(&mut rng, 46.0, 62.0)) } else { (range(&mut rng, 50.0, 80.0), range(&mut rng, 28.0, 40.0)) };
+            if x > ruin {
+                break;
+            }
+            if let Some(&(_, end)) = keep_flat.iter().find(|&&(a, b)| x + w + 40.0 > a && x - 40.0 < b) {
                 x = end;
                 continue;
             }
-            let top = surface[(x / GROUND_STEP) as usize];
             ditch(&mut surface, x, w, depth);
-            roof = !dugout;
             // Trench floors never hold water: most are deep mud, the rest a damp skin of it.
             let deep = ((x * 0.0173).sin() * 43758.5).fract().abs() < 0.65;
-            let mud = if dugout { MUD_DEPTH * 0.8 } else if deep { MUD_DEPTH * (0.5 + 0.4 * ((x * 0.031).sin() * 0.5 + 0.5)) } else { MUD_DEPTH * 0.15 };
-            if !dugout {
-                trenches.push((x + w * 0.15, x + w * 0.85, mud));
-            }
-            if dugout {
-                let side = (depth * 0.8).min(w * 0.3);
-                // Logs under a thick layer of earth, so the field runs on over the dugout.
-                let (x0, x1) = (x + side + 10.0, x + w - side - 10.0);
-                half.platforms.push(Platform::new(vec![Vec2::new(x0, top - 20.0), Vec2::new(x1, top - 20.0), Vec2::new(x1 - 6.0, top + 3.0), Vec2::new(x0 + 6.0, top + 3.0)], Material::Earth));
-                trenches.push((x + side, x + w - side, mud));
-                tunnels.push((Vec2::new(x0, top - depth), Vec2::new(x1, top - 20.0)));
-            }
+            let mud = if deep { MUD_DEPTH * (0.5 + 0.4 * ((x * 0.031).sin() * 0.5 + 0.5)) } else { MUD_DEPTH * 0.15 };
+            trenches.push((x + w * 0.15, x + w * 0.85, mud));
             // Sandbags on the lip that faces the enemy.
             if w > 120.0 && rng.bool() {
                 let lip = x + w + 6.0;
@@ -345,19 +406,36 @@ impl Map {
             }
             x += w;
         }
-        for (x0, w) in [(house, w1), (fob_a - 260.0, 520.0), (tower, tower_w), (mid_house, w2), (fob_b - 260.0, 520.0), (far_house, w3), (ruin, MID - ruin)] {
+        for (x0, w) in sites.iter().copied().chain(fobs.map(|x| (x - 260.0, 520.0))).chain([(ruin, MID - ruin)]) {
             level(&mut surface, x0 - 20.0, x0 + w + 20.0);
         }
+        let bridge = plan.river.map(|(a, b)| river(&mut half, &mut surface, a, b));
         let at = |x: f32| surface[((x / GROUND_STEP).round() as usize).min(surface.len() - 1)];
 
-        building(&mut half, &mut rng, house, w1, 1, &at);
-        building(&mut half, &mut rng, tower, tower_w, 4, &at);
-        let (_, roof) = building(&mut half, &mut rng, mid_house, w2, 2, &at);
-        building(&mut half, &mut rng, far_house, w3, 3, &at);
-        centre_ruin(&mut half, &mut rng, ruin, &at);
+        for (k, &(x, w, storeys)) in houses.iter().enumerate() {
+            let (_, roof) = building(&mut half, &mut rng, x, w, storeys, &at);
+            if k == 0 {
+                half.heal_spots.push(Vec2::new(x + w * 0.5, at(x)));
+            } else if storeys == 2 {
+                half.heal_spots.push(Vec2::new(x + 60.0, roof - STOREY + 10.0));
+            }
+        }
+        for &x in plan.bunkers {
+            bunker(&mut half, x, at(x));
+            half.heal_spots.push(Vec2::new(x + BUNKER_W * 0.5, at(x)));
+        }
+        if plan.ruin {
+            centre_ruin(&mut half, &mut rng, ruin, &at);
+        }
+        for &(x, kind) in plan.wrecks {
+            half.wreck(kind, Vec2::new(x, at(x)), if rng.bool() { 1.0 } else { -1.0 });
+        }
+        half.wires.extend(plan.wires.iter().map(|&x| (Vec2::new(x, at(x)), Vec2::new(x, at(x)) + WIRE)));
 
-        // Crates to stand on and hide behind.
-        for x in [house - 140.0, house + w1 + 80.0, tower - 130.0, mid_house - 160.0, far_house - 130.0, ruin - 260.0] {
+        // Crates to stand on and hide behind, where nothing else stands.
+        let free = |x: f32| x > BASE_W + 180.0 && !sites.iter().chain(&dugouts).any(|&(a, w)| x + 50.0 > a - 10.0 && x < a + w + 20.0);
+        let beside = houses.iter().map(|&(x, _, _)| x - 140.0).chain(houses.first().map(|&(x, w, _)| x + w + 80.0));
+        for x in beside.chain(plan.bunkers.iter().map(|x| x - 100.0)).chain([ruin - 260.0]).filter(|&x| free(x)) {
             // Sunk into the higher side of a slope, so a jump clears the stack from the lower side too.
             let y = at(x).min(at(x + 40.0));
             half.solid(Material::Wood, x, y - 4.0, x + 40.0, y + 36.0);
@@ -366,7 +444,7 @@ impl Map {
             }
         }
         // Each FOB yard has a sandbag wall on both sides of the flag and a crate stack.
-        for fob in [fob_a, fob_b] {
+        for fob in fobs {
             for x in [fob - 230.0, fob + 170.0] {
                 half.covers.push((Vec2::new(x, at(x) - 4.0), Vec2::new(x + 60.0, at(x) + 30.0)));
             }
@@ -375,8 +453,6 @@ impl Map {
             half.solid(Material::Wood, x, y - 4.0, x + 40.0, y + 36.0);
             half.solid(Material::Wood, x + 40.0, y - 4.0, x + 80.0, y + 36.0);
         }
-        half.heal_spots.push(Vec2::new(house + w1 * 0.5, at(house)));
-        half.heal_spots.push(Vec2::new(mid_house + 60.0, roof - STOREY + 10.0));
         let fob_at = |x: f32| Vec2::new(x, at(x));
 
         let mut ground: Vec<f32> = surface.clone();
@@ -389,6 +465,7 @@ impl Map {
             mud: Vec::new(),
             tunnels: Vec::new(),
             width: WIDTH,
+            surface: ground.clone(),
             ground,
             ground_step: GROUND_STEP,
             ground_bottom: -1500.0,
@@ -396,10 +473,13 @@ impl Map {
             segments: Vec::new(),
             backdrops: half.backdrops.iter().copied().chain(half.backdrops.iter().copied().map(flip_box)).collect(),
             covers: half.covers.iter().copied().chain(half.covers.iter().copied().map(flip_box)).collect(),
+            wires: half.wires.iter().copied().chain(half.wires.iter().copied().map(flip_box)).collect(),
+            wrecks: half.wrecks.iter().copied().chain(half.wrecks.iter().map(|w| Wreck { foot: Vec2::new(WIDTH - w.foot.x - w.kind.size().x, w.foot.y), facing: -w.facing, ..*w })).collect(),
+            bridges: bridge.into_iter().flat_map(|b| [b, flip_box(b)]).collect(),
             rubble: Vec::new(),
             heal_spots: half.heal_spots.iter().copied().chain(half.heal_spots.iter().copied().map(flip)).collect(),
             bases: [base_box, flip_box(base_box)],
-            fobs: [fob_at(fob_a), fob_at(fob_b), fob_at(MID), flip(fob_at(fob_b)), flip(fob_at(fob_a))],
+            fobs: [fob_at(fobs[0]), fob_at(fobs[1]), fob_at(MID), flip(fob_at(fobs[1])), flip(fob_at(fobs[0]))],
             base_floors: floors,
             buildings: Vec::new(),
             stairs: Vec::new(),
@@ -414,6 +494,7 @@ impl Map {
         for p in half.platforms {
             // Mirroring reverses the winding; reversing the order restores counter-clockwise.
             let mut mirrored = Platform::new(p.points.iter().rev().map(|&q| flip(q)).collect(), p.material);
+            mirrored.hp = p.hp;
             mirrored.building = p.building.map(|b| b + half.buildings.len() as u16);
             map.platforms.push(mirrored);
             map.platforms.push(p);
@@ -430,6 +511,7 @@ impl Map {
         let mut map = Map {
             seed: 0,
             width,
+            surface: vec![height; (width / GROUND_STEP) as usize + 1],
             ground: vec![height; (width / GROUND_STEP) as usize + 1],
             mud: vec![0.0; (width / GROUND_STEP) as usize + 1],
             tunnels: Vec::new(),
@@ -439,6 +521,9 @@ impl Map {
             segments: Vec::new(),
             backdrops: Vec::new(),
             covers: Vec::new(),
+            wires: Vec::new(),
+            wrecks: Vec::new(),
+            bridges: Vec::new(),
             rubble: Vec::new(),
             heal_spots: Vec::new(),
             bases: [(Vec2::ZERO, Vec2::ZERO); 2],
@@ -454,7 +539,7 @@ impl Map {
         map
     }
 
-    /// Applies hits in order: digs the earth and the tunnel floor, and breaks crates and building blocks.
+    /// Applies hits in order: dents the earth, and breaks crates and building blocks.
     pub fn hit(&mut self, hits: &[TerrainHit]) {
         let mut changed = false;
         for &h in hits {
@@ -472,40 +557,28 @@ impl Map {
         let (radius, power) = ((hit.radius * 8.0).round() / 8.0, hit.power.round());
         self.hits.push(TerrainHit { pos: center, radius, power });
         let mut changed = false;
-        // Bullets and blasts break a house block down to a stub at most. A blast also digs a shallow bowl
-        // with a ragged floor and takes loose pieces away.
+        // Bullets and blasts break a house block down to a stub at most. A blast also leaves a shallow dent
+        // in the ground and takes loose pieces away.
         let blast = radius > 10.0;
-        // A crater already dug down to the floor gets wider instead, so every blast on open ground leaves a mark.
-        let mut wider = 1.0;
-        while blast && !changed && wider < 3.0 {
-            let r = radius * EARTH_GIVE * wider;
-            for (i, h) in self.ground.iter_mut().enumerate() {
+        if blast {
+            let r = radius * EARTH_GIVE;
+            for (i, (h, &surface)) in self.ground.iter_mut().zip(&self.surface).enumerate() {
                 let x = i as f32 * self.ground_step;
-                let u = (x - center.x) / r;
-                if u.abs() >= 1.0 {
+                let near = 1.0 - Vec2::new(x, surface).distance_squared(center) / (r * r);
+                if near <= 0.0 {
                     continue;
                 }
-                let round = (1.0 - u * u).sqrt();
-                // Bumps a few columns wide, not spikes from one column to the next, so water in the crater has no
+                // Bumps a few columns wide, not spikes from one column to the next, so water in the dent has no
                 // teeth sticking out of it.
                 let (k, f) = ((x / 60.0).floor(), (x / 60.0).fract());
                 let bump = jag(k, center) + (jag(k + 1.0, center) - jag(k, center)) * f * f * (3.0 - 2.0 * f);
-                let bottom = center.y - r * 0.5 * round * (0.85 + 0.3 * bump);
-                // The floor limit curves up to each rim and rolls along the map, so overlapping craters dug down
-                // to it still leave an uneven bottom.
-                let (k, f) = ((x / 110.0).floor(), (x / 110.0).fract());
-                let roll = jag(k, Vec2::ZERO) + (jag(k + 1.0, Vec2::ZERO) - jag(k, Vec2::ZERO)) * f * f * (3.0 - 2.0 * f);
-                let floor = DIG_FLOOR + 55.0 * u * u + 60.0 * roll;
-                if *h > bottom && *h < center.y + r * round {
-                    let y = bottom.max(floor).min(*h);
-                    changed |= y != *h;
-                    *h = y;
-                }
+                let y = h.min(surface - r * DENT * near * (0.7 + 0.6 * bump));
+                changed |= y != *h;
+                *h = y;
             }
-            wider += 0.35;
         }
         let reach = |(min, max): (Vec2, Vec2)| center.clamp(min, max).distance(center) < radius;
-        let before = (self.platforms.len(), self.covers.len());
+        let before = (self.platforms.len(), self.covers.len(), self.wires.len());
         let mut damaged = false;
         let mut broke = false;
         for p in self.platforms.iter_mut().filter(|p| p.hp.is_finite()) {
@@ -533,12 +606,13 @@ impl Map {
             self.drop_loose(center, radius);
         }
         if blast && power >= COVER_POWER {
+            self.wires.retain(|&w| !reach(w));
             for &(min, max) in self.covers.iter().filter(|&&c| reach(c)) {
                 self.rubble.push(Rubble { pos: Vec2::new((min.x + max.x) * 0.5, min.y), width: max.x - min.x, material: Material::Wood });
             }
             self.covers.retain(|&c| !reach(c));
         }
-        let changed = changed || broke || before != (self.platforms.len(), self.covers.len());
+        let changed = changed || broke || before != (self.platforms.len(), self.covers.len(), self.wires.len());
         // A hit on metal or concrete changes nothing, so clients need not hear of it.
         if !changed && !damaged {
             self.hits.pop();
@@ -768,8 +842,8 @@ fn jag(x: f32, center: Vec2) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// Ground heights from x = 0 to the centre: low rolling ground, flat at the base door and the centre seam.
-fn surface_line(rng: &mut fastrand::Rng) -> Vec<f32> {
+/// Ground heights from x = 0 to the centre: low rolling ground over the plan's relief, flat at the base door and the centre seam.
+fn surface_line(rng: &mut fastrand::Rng, plan: &Plan) -> Vec<f32> {
     let n = (MID / GROUND_STEP) as usize + 1;
     let waves: Vec<(f32, f32, f32)> =
         [(14.0, 30.0, 1100.0), (4.0, 9.0, 300.0)].iter().map(|&(a0, a1, l)| (range(rng, a0, a1), l * range(rng, 0.8, 1.2), rng.f32() * 6.28)).collect();
@@ -777,7 +851,13 @@ fn surface_line(rng: &mut fastrand::Rng) -> Vec<f32> {
         .map(|i| {
             let x = i as f32 * GROUND_STEP;
             let calm = ((x - BASE_W) / 200.0).clamp(0.0, 1.0) * ((MID - x) / 200.0).clamp(0.0, 1.0);
-            (SURFACE + calm * waves.iter().map(|&(a, l, p)| a * (x / l * 6.28 + p).sin()).sum::<f32>()).round()
+            let after = plan.relief.partition_point(|p| p.0 <= x);
+            let relief = match (after.checked_sub(1).map(|k| plan.relief[k]), plan.relief.get(after)) {
+                (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0),
+                (Some(a), None) => a.1,
+                _ => 0.0,
+            };
+            (SURFACE + relief + calm * waves.iter().map(|&(a, l, p)| a * (x / l * 6.28 + p).sin()).sum::<f32>()).round()
         })
         .collect()
 }
@@ -889,6 +969,45 @@ fn building(half: &mut Half, rng: &mut fastrand::Rng, x0: f32, w: f32, storeys: 
     (x1 + 10.0, roof + SLAB)
 }
 
+/// A concrete shelter under a thick roof, open on both sides like the houses, with sandbags on top.
+fn bunker(half: &mut Half, x0: f32, y: f32) {
+    let (x1, roof) = (x0 + BUNKER_W, y + 104.0);
+    half.solid(Material::Concrete, x0 - 10.0, y - 40.0, x1 + 10.0, y);
+    let slab = vec![Vec2::new(x0 - 14.0, roof), Vec2::new(x1 + 14.0, roof), Vec2::new(x1, roof + 34.0), Vec2::new(x0, roof + 34.0)];
+    half.platforms.push(Platform::new(slab, Material::Concrete));
+    half.covers.push((Vec2::new(x1 - 74.0, roof + 32.0), Vec2::new(x1 - 14.0, roof + 62.0)));
+    half.backdrops.push((Vec2::new(x0, y), Vec2::new(x1, roof)));
+}
+
+/// A river from x0 to x1 under a bridge that broke in the middle. The two fallen slabs lead down to the water.
+/// Returns the box of the deck.
+fn river(half: &mut Half, surface: &mut [f32], x0: f32, x1: f32) -> (Vec2, Vec2) {
+    const DECK: f32 = 24.0;
+    level(surface, x0 - 100.0, x1 + 100.0);
+    let top = surface[(x0 / GROUND_STEP) as usize];
+    for (i, h) in surface.iter_mut().enumerate() {
+        let x = i as f32 * GROUND_STEP;
+        let inside = (x - x0).min(x1 - x);
+        if inside > 0.0 {
+            *h = (SURFACE - RIVER_DEPTH + (top - SURFACE + RIVER_DEPTH) * (1.0 - inside / 170.0).max(0.0)).round();
+        }
+    }
+    let mid = (x0 + x1) * 0.5;
+    let bed = SURFACE - RIVER_DEPTH;
+    for (end, side) in [(x0, -1.0), (x1, 1.0)] {
+        let edge = mid + side * 190.0;
+        half.solid(Material::Concrete, end.min(edge), top - DECK, end.max(edge), top + 1.0);
+        let mut slab = vec![Vec2::new(edge, top - DECK), Vec2::new(edge, top + 1.0), Vec2::new(edge - side * 150.0, bed + 4.0), Vec2::new(edge - side * 165.0, bed - 18.0)];
+        if side < 0.0 {
+            slab.reverse();
+        }
+        half.platforms.push(Platform::new(slab, Material::Concrete));
+        let bags = edge + side * 80.0;
+        half.covers.push((Vec2::new(bags - 30.0, top - 3.0), Vec2::new(bags + 30.0, top + 31.0)));
+    }
+    (Vec2::new(x0, top - DECK), Vec2::new(x1, top))
+}
+
 /// Half of a one-storey ruin on the centre seam. The mirror adds the other half.
 fn centre_ruin(half: &mut Half, rng: &mut fastrand::Rng, x0: f32, at: &impl Fn(f32) -> f32) {
     let y = at(x0).max(at(MID));
@@ -936,15 +1055,15 @@ mod tests {
     }
 
     #[test]
-    fn every_shell_on_the_same_spot_still_changes_the_ground() {
-        let mut map = Map::flat(3000.0, SURFACE);
-        for n in 0..5 {
-            let before = map.ground.clone();
-            let x = 1500.0;
-            map.hit(&[TerrainHit { pos: Vec2::new(x, map.ground_height(x)), radius: 240.0, power: 5000.0 }]);
-            assert_ne!(map.ground, before, "shell {n} left no mark");
+    fn a_barrage_on_one_spot_scars_the_ground_but_digs_no_pit() {
+        let mut map = Map::generate(3);
+        let before = map.ground.clone();
+        let x = map.fobs[1].x;
+        for dx in (0..40).map(|n| (n % 8) as f32 * 40.0 - 160.0) {
+            map.hit(&[TerrainHit { pos: Vec2::new(x + dx, map.ground_height(x + dx)), radius: 150.0, power: 3000.0 }]);
         }
-        assert!(map.ground.iter().all(|&h| h >= DIG_FLOOR));
+        let deepest = map.ground.iter().zip(&before).map(|(now, was)| was - now).fold(0.0, f32::max);
+        assert!((15.0..40.0).contains(&deepest), "{deepest}");
     }
 
     #[test]
@@ -981,10 +1100,16 @@ mod tests {
     }
 
     #[test]
-    fn every_map_has_a_dugout_on_each_side() {
+    fn every_map_has_its_dugouts_and_no_two_places_look_the_same() {
+        let mut seen = Vec::new();
         for seed in 0..40 {
             let map = Map::generate(seed);
-            assert!(map.tunnels.len() >= 2, "seed {seed}");
+            let plan = Place::of(seed).plan();
+            assert_eq!(map.tunnels.len(), plan.dugouts.len() * 2, "seed {seed}");
+            if seed < 6 {
+                assert!(!seen.contains(&map.ground), "{}", plan.name);
+                seen.push(map.ground);
+            }
         }
     }
 

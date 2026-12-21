@@ -276,7 +276,7 @@ pub(crate) fn follow(
     fixed: Res<Time<Fixed>>,
     time: Res<Time>,
     mut shake: ResMut<Shake>,
-    view: Res<ViewWidth>,
+    (view, settings): (Res<ViewWidth>, Res<crate::settings::Settings>),
     free: Res<FreeLook>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     mut camera: Single<&mut Transform, With<MainCamera>>,
@@ -366,11 +366,11 @@ pub(crate) fn follow(
     center.y = center.y.max(LOWEST_VIEW + width * scale / aspect * 0.5);
 
     shake.trauma = (shake.trauma.min(1.0) - SHAKE_DECAY * time.delta_secs()).max(0.0);
-    let amount = shake.trauma * shake.trauma;
+    let amount = shake.trauma * shake.trauma * settings.shake;
     let t = time.elapsed_secs();
     shake.punch_age += time.delta_secs();
     let spring = (shake.punch_age * 38.0).cos() * (-shake.punch_age * 7.0).exp();
-    let offset = Vec2::new(noise(t, 0.0), noise(t, 7.3)) * SHAKE_OFFSET * amount + shake.punch * spring;
+    let offset = Vec2::new(noise(t, 0.0), noise(t, 7.3)) * SHAKE_OFFSET * amount + shake.punch * spring * settings.shake;
 
     camera.translation.x = center.x + offset.x;
     camera.translation.y = center.y + offset.y;

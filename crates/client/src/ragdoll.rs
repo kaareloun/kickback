@@ -5,7 +5,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::sprite_render::AlphaMode2d;
 use fastrand::f32 as rand;
-use kickback_sim::{Event, HitZone, Map, PlayerId, Team, WeaponKind};
+use kickback_sim::{Cause, Event, HitZone, Map, PlayerId, Team, WeaponKind};
 
 use crate::soldier_view::{SoldierArt, SoldierPose, SoldierRig};
 use crate::{Sim, SimEvent, z};
@@ -178,7 +178,7 @@ fn spawn_ragdolls(
     let mut live: Vec<(Entity, u64)> = ragdolls.iter().map(|(e, r)| (e, r.serial)).collect();
     let mut budget = MAX_DRIPS.saturating_sub(drips.iter().len());
     for event in &events {
-        let Event::Killed { victim, killer, weapon, zone, pos, vel, .. } = **event else { continue };
+        let Event::Killed { victim, killer, weapon, zone, cause, pos, vel } = **event else { continue };
         let Some((_, pose)) = rigs.iter().find(|(r, _)| r.id == victim) else { continue };
         let Some(soldier) = sim.0.soldier(victim) else { continue };
         if pose.facing == 0.0 {
@@ -198,7 +198,7 @@ fn spawn_ragdolls(
             commands.entity(live.swap_remove(i).0).despawn();
         }
         *serial += 1;
-        let kill = Kill { victim, weapon, zone, vel, range, hits, team: soldier.team, gun: soldier.weapon.kind };
+        let kill = Kill { victim, weapon, cause, zone, vel, range, hits, team: soldier.team, gun: soldier.weapon.kind };
         let root = build(&mut commands, &art, &gore, pose, &kill, *serial, &mut budget);
         live.push((root, *serial));
     }
@@ -207,6 +207,7 @@ fn spawn_ragdolls(
 struct Kill {
     victim: PlayerId,
     weapon: Option<WeaponKind>,
+    cause: Option<Cause>,
     zone: Option<HitZone>,
     vel: Vec2,
     range: f32,
@@ -316,10 +317,14 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
         Some(WeaponKind::Shotgun | WeaponKind::SawnOff) => 14.0 * pellets.min(8) as f32 * if close { 1.3 } else { 0.6 },
         Some(WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun) => 55.0,
         Some(WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector) => 40.0,
-        None => 0.0,
+        None => match kill.cause {
+            Some(Cause::Artillery) => 640.0,
+            Some(Cause::Grenade) => 480.0,
+            _ => 0.0,
+        },
     };
     let blast = throw > 250.0;
-    let lift = if blast { 160.0 } else { 0.0 };
+    let lift = if blast { 260.0 } else { 0.0 };
     let legs = kill.zone == Some(HitZone::Legs);
     for pt in pts.iter_mut() {
         let h = ((pt.p.y - pose.hips.y) / 14.0).clamp(-1.0, 1.2);
@@ -335,7 +340,7 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
             pts[KNEES[i]].push(vec2(-dir.x * 40.0, -20.0));
         }
     }
-    if kill.weapon.is_none() {
+    if kill.weapon.is_none() && !blast {
         // Bled out: the knees buckle and the body folds.
         for i in 0..2 {
             pts[KNEES[i]].push(vec2(f * 70.0, 0.0));
@@ -386,6 +391,10 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     if kill.weapon == Some(WeaponKind::Shotgun) && close && !head_gib && rand() < 0.4 {
         let (joint, child, parent) = if legs { (KNEES[0], FEET[0], HIPS) } else { (ELBOWS[0], HANDS[0], SHOULDERS[0]) };
         sever(&mut rd, gore, joint, child, parent, dir);
+    }
+    // Right on top of a blast a leg goes.
+    if blast && last.is_some_and(|h| h.damage > 90.0) && !head_gib && rand() < 0.6 {
+        sever(&mut rd, gore, KNEES[0], FEET[0], HIPS, dir);
     }
 
     let slot = (serial % MAX_RAGDOLLS as u64) as f32;

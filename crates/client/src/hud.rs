@@ -6,6 +6,7 @@ use bevy::{
 };
 use std::collections::HashMap;
 
+use kickback_sim::place::Place;
 use kickback_sim::{
     Cause, Event, GrenadeKind, HitZone, MAX_HEALTH, PlayerId, Team, WeaponKind,
     rules::{self, MAX_SPREE, STRIKE_COST},
@@ -57,7 +58,7 @@ impl Plugin for HudPlugin {
             (
                 (read_events, (health, weapon, slots, score, spree, feed, crosshair, overlay, banner, (mvp, mvp_fade).chain(), objective, fob_strip, damage_arcs, accents)).chain(),
                 ticker,
-                damage_numbers,
+                (damage_numbers, grenade_tags),
                 strike_ready,
                 hide_under_screens,
                 soldier_only,
@@ -967,17 +968,7 @@ fn crosshair(
     cross.0.left = px(screen.x);
     cross.0.top = px(screen.y);
 
-    // Same spread rules as the sim's shot code, plus the recoil kick.
-    let mut spread = s.held().kind.stats().spread * (1.0 + s.vel.length() / 300.0);
-    if s.crouching {
-        spread *= 0.5;
-    }
-    if !s.grounded {
-        spread *= 3.0;
-    }
-    if s.aiming {
-        spread *= kickback_sim::combat::AIM_SPREAD;
-    }
+    let spread = s.held().kind.stats().spread * kickback_sim::combat::steadiness(s).0;
     // Online the server times the LAW and the minigun spin, so the bar times the held trigger here.
     use kickback_sim::weapons::{LAW_AIM, SPIN_DOWN, SPIN_UP};
     let held = s.held();
@@ -1229,6 +1220,74 @@ fn damage_numbers(
     }
 }
 
+/// A mark over a live frag that can hurt the local player. It beats faster as the fuse runs out.
+#[derive(Component)]
+struct GrenadeTag {
+    id: u32,
+    beat: f32,
+}
+
+/// Frags closer than this, with a clear line to the player, get a tag. Their blast reaches 180.
+const TAG_REACH: f32 = 260.0;
+const TAG_SIZE: f32 = 26.0;
+
+#[allow(clippy::type_complexity)]
+fn grenade_tags(
+    mut commands: Commands,
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    time: Res<Time>,
+    root: Single<Entity, With<HudRoot>>,
+    camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut tags: Query<(Entity, &mut GrenadeTag, &mut Node, &mut BorderColor, &mut UiTransform)>,
+) {
+    let mine = sim.0.soldier(me.0).filter(|s| s.alive);
+    let threat = |g: &&kickback_sim::Grenade| {
+        mine.is_some_and(|s| {
+            let near = g.pos.distance(s.head_center()) < TAG_REACH;
+            near && g.kind == GrenadeKind::Frag && g.weapon.is_none() && (g.team != s.team || g.owner == s.id) && sim.0.map.line_of_sight(g.pos + Vec2::Y * 6.0, s.head_center())
+        })
+    };
+    let (camera, transform) = *camera;
+    let scale = windows.single().ok().zip(camera.logical_viewport_size()).map_or(Vec2::ONE, |(w, view)| w.size() / view);
+    for (entity, mut tag, mut node, mut border, mut ui) in &mut tags {
+        let Some(g) = sim.0.grenades.iter().filter(threat).find(|g| g.id == tag.id) else {
+            commands.entity(entity).despawn();
+            continue;
+        };
+        let Ok(screen) = camera.world_to_viewport(transform, (g.pos + Vec2::Y * 34.0).extend(0.0)) else { continue };
+        let screen = screen * scale;
+        node.left = px(screen.x - TAG_SIZE * 0.5);
+        node.top = px(screen.y - TAG_SIZE * 0.5);
+        let danger = 1.0 - (g.fuse / 2.0).clamp(0.0, 1.0);
+        tag.beat = (tag.beat + time.delta_secs() * (2.5 + 6.0 * danger)).fract();
+        ui.scale = Vec2::splat(1.0 + 0.25 * (-tag.beat * 5.0).exp());
+        *border = BorderColor::all(GOLD.mix(&BLOOD, danger));
+    }
+    for g in sim.0.grenades.iter().filter(threat).filter(|g| !tags.iter().any(|t| t.1.id == g.id)) {
+        commands
+            .spawn((
+                ChildOf(*root),
+                GrenadeTag { id: g.id, beat: 0.0 },
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(TAG_SIZE),
+                    height: px(TAG_SIZE),
+                    border: px(2).all(),
+                    border_radius: BorderRadius::MAX,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+                BorderColor::all(GOLD),
+                UiTransform::default(),
+            ))
+            .with_child(text("!", 17.0, INK));
+    }
+}
+
 /// Points each damage arc back along the shot that hit, and fades it out.
 fn damage_arcs(mut commands: Commands, time: Res<Time>, mut arcs: Query<(Entity, &mut DamageArc, &mut UiTransform, &mut BorderColor)>) {
     for (entity, mut arc, mut transform, mut border) in &mut arcs {
@@ -1394,6 +1453,9 @@ fn banner(
         let role = if team == w.attackers { "RED TEAM" } else { "BLUE TEAM" };
         let base = if team == w.attackers { "LEFT" } else { "RIGHT" };
         Some(Shown { title: "SIDES SWITCHED".into(), reason: format!("YOU ARE NOW {role}   YOUR BASE IS ON THE {base}"), color: team_color(w, team), size: 68.0 })
+    } else if mine.is_some() && w.freeze_left > 0.0 {
+        let round = w.score[0] + w.score[1] + 1;
+        Some(Shown { title: Place::of(w.map.seed).plan().name.into(), reason: format!("ROUND {round}"), color: INK, size: 60.0 })
     } else {
         None
     };

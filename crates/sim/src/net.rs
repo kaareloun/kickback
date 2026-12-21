@@ -28,7 +28,7 @@ const RECOIL_SCALE: f32 = 256.0;
 const TIME_SCALE: f32 = 60.0;
 
 /// Goes up whenever the wire format changes. The server turns away clients with another one.
-pub const PROTOCOL: u16 = 19;
+pub const PROTOCOL: u16 = 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
@@ -140,6 +140,7 @@ pub struct SoldierState {
     pub holding: Option<GrenadeKind>,
     pub flashed: f32,
     pub recoil: f32,
+    pub limp: f32,
     /// Only set for the soldier of the player who gets this snapshot.
     pub spree: Option<u32>,
 }
@@ -238,6 +239,7 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 holding: s.holding,
                 flashed: s.flashed,
                 recoil: s.recoil,
+                limp: s.limp,
                 spree: (s.id == you).then_some(s.spree),
             })
             .collect(),
@@ -328,6 +330,7 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.holding = st.holding;
         s.flashed = st.flashed;
         s.recoil = st.recoil;
+        s.limp = st.limp;
         if let Some(spree) = st.spree {
             s.spree = spree;
         }
@@ -361,7 +364,12 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         .iter()
         .map(|g| match old.iter().find(|o| o.id == g.id) {
             Some(o) => Grenade { pos: g.pos, vel: g.vel, fuse: g.fuse, ..o.clone() },
-            None => Grenade { id: g.id, owner: 0, team: Team::Red, pos: g.pos, vel: g.vel, fuse: g.fuse, weapon: g.weapon, kind: g.kind },
+            None => {
+                // The snapshot does not name the thrower. A new grenade is still next to them.
+                let thrower = world.soldiers.iter().min_by(|a, b| a.pos.distance(g.pos).total_cmp(&b.pos.distance(g.pos)));
+                let (owner, team) = thrower.map_or((0, Team::Red), |s| (s.id, s.team));
+                Grenade { id: g.id, owner, team, pos: g.pos, vel: g.vel, fuse: g.fuse, weapon: g.weapon, kind: g.kind }
+            }
         })
         .collect();
     world.smokes = snap.smokes.clone();
@@ -667,6 +675,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         w.vel(s.vel);
         w.angle(s.aim_angle);
         w.u8((s.recoil * RECOIL_SCALE).round() as u8);
+        w.u8(ticks(s.limp) as u8);
         w.u8(s.health.round() as u8);
         w.weapon(s.weapon);
         w.weapon(s.secondary);
@@ -819,6 +828,7 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             vel: r.vel()?,
             aim_angle: r.angle()?,
             recoil: r.u8()? as f32 / RECOIL_SCALE,
+            limp: r.u8()? as f32 / TIME_SCALE,
             health: r.u8()? as f32,
             weapon: r.weapon()?,
             secondary: r.weapon()?,
@@ -1421,7 +1431,7 @@ mod tests {
         assert_eq!(client.map.segments.len(), server.map.segments.len());
         assert!(client.map.segments.iter().zip(&server.map.segments).all(|(a, b)| a.a == b.a && a.b == b.b));
         assert!(client.map.ground_height(top.x) == server.map.ground_height(top.x));
-        assert!(server.map.raycast(top + Vec2::new(0.0, 50.0), top - Vec2::new(0.0, 80.0)).is_some_and(|h| h.point.y < top.y - 10.0));
+        assert!(server.map.raycast(top + Vec2::new(0.0, 50.0), top - Vec2::new(0.0, 80.0)).is_some_and(|h| h.point.y < top.y - 4.0));
     }
 
     #[test]

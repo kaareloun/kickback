@@ -38,10 +38,10 @@ struct Atmos {
     /// Kind (air, particles), seed, 1 to draw ash.
     #[uniform(0)]
     params: Vec4,
-    /// Gloom and lightning flash where the camera is. Rain, snow, dust and fog come per pixel from `biome`.
+    /// Gloom and lightning flash where the camera is, then how much it is day and night. Rain, snow, dust and fog come per pixel from `biome`.
     #[uniform(1)]
     weather: Vec4,
-    /// Wind, world x of the bolt, bolt seed.
+    /// Wind, world x of the bolt, bolt seed, how much it is dawn.
     #[uniform(2)]
     storm: Vec4,
     /// See `Biomes`.
@@ -94,8 +94,8 @@ fn apply_weather(weather: Res<Weather>, biomes: Res<Biomes>, graphics: Res<Graph
     for (_, m) in materials.iter_mut() {
         m.biome = biomes.0;
         m.params.z = graphics.ash() as u8 as f32;
-        m.weather = Vec4::new(weather.gloom, weather.flash, daylight.day, 0.0);
-        m.storm = Vec4::new(weather.wind, weather.bolt_x, (weather.bolt % 997) as f32, 0.0);
+        m.weather = Vec4::new(weather.gloom, weather.flash, daylight.day, daylight.night);
+        m.storm = Vec4::new(weather.wind, weather.bolt_x, (weather.bolt % 997) as f32, daylight.dawn);
     }
 }
 

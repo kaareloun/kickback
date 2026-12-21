@@ -87,6 +87,15 @@ fn pools(map: &Map, depth: f32) -> Vec<Pool> {
 /// Depth over each ground column as a map starts: ditches and hollows filled up to `DEPTH`.
 pub fn initial_depth(map: &Map) -> Vec<f32> {
     let mut depth = vec![0.0; map.ground.len()];
+    // The rivers under the bridges stand at the water table.
+    for (lo, hi) in &map.bridges {
+        for (i, d) in depth.iter_mut().enumerate() {
+            let x = i as f32 * map.ground_step;
+            if x > lo.x && x < hi.x {
+                *d = (WATER_TABLE - map.ground[i]).max(0.0);
+            }
+        }
+    }
     for p in pools(map, DEPTH) {
         // Trenches start dry, with mud on the floor.
         let trench = map.mud.iter().enumerate().any(|(i, &m)| m > 0.0 && map.ground[i] < p.level && (p.x0..p.x1).contains(&(i as f32 * map.ground_step)));

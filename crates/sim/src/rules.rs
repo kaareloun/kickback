@@ -1,3 +1,4 @@
+use crate::place::Place;
 use crate::{Bounds, DT, Event, Map, PlayerId, Team, Vec2, WeaponKind, WeaponState, World};
 
 /// Bots fill the game up to this many soldiers, five a side. Each human who joins takes a bot's place.
@@ -165,7 +166,7 @@ fn resupply(world: &mut World) {
             continue;
         }
         s.health = (s.health + SUPPLY_HEAL_PER_SECOND * DT).min(crate::MAX_HEALTH);
-        s.bleed = 0.0;
+        (s.bleed, s.limp) = (0.0, 0.0);
         for w in [&mut s.weapon, &mut s.secondary] {
             w.spare = w.kind.full_spare();
         }
@@ -253,7 +254,7 @@ fn revive(world: &mut World) {
         d.health = REVIVE_HEALTH;
         d.revive = 0.0;
         d.vel = Vec2::ZERO;
-        d.bleed = 0.0;
+        (d.bleed, d.limp) = (0.0, 0.0);
         d.flashed = 0.0;
         d.on_stairs = false;
         let (id, pos) = (d.id, d.pos);
@@ -357,7 +358,9 @@ fn new_round(world: &mut World) {
             s.alive = false;
         }
     }
-    let seed = world.rng.u64(..);
+    // Never the same battlefield twice in a row.
+    let last = Place::of(world.map.seed);
+    let seed = std::iter::repeat_with(|| world.rng.u64(..)).find(|&s| Place::of(s) != last).unwrap();
     world.map = Map::generate(seed);
     world.emplacements = crate::emplacements::build(&world.map);
     for s in &mut world.soldiers {
@@ -412,7 +415,7 @@ fn spawn(world: &mut World, i: usize) {
     s.vel = Vec2::ZERO;
     s.health = crate::MAX_HEALTH;
     s.alive = true;
-    s.bleed = 0.0;
+    (s.bleed, s.limp) = (0.0, 0.0);
     s.revive = 0.0;
     s.recoil = 0.0;
     s.on_stairs = false;

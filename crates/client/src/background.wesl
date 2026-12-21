@@ -4,7 +4,7 @@ struct Backdrop {
     color: vec4<f32>,
     // kind (0 sky, 1 layer, 2 fire, 3 battle), parallax, haze, seed or ground y
     params: vec4<f32>,
-    // x: how much it is day, 0..1
+    // how much it is day, night (0..DARKEST) and dawn
     day: vec4<f32>,
 }
 
@@ -19,6 +19,12 @@ const SKY_PARALLAX: f32 = 0.03;
 const SUN_Y: f32 = 455.0;
 // How much higher the sun stands at noon. Must match post.rs.
 const DAY_SUN_RISE: f32 = 260.0;
+// Must match DARKEST in weather.rs.
+const DARKEST: f32 = 0.62;
+
+fn nightness() -> f32 {
+    return clamp(material.day.y / DARKEST, 0.0, 1.0);
+}
 
 fn hash(p: vec2<f32>) -> f32 {
     var q = fract(p * vec2(0.1031, 0.1030));
@@ -78,7 +84,7 @@ fn local_y(rel_y: f32, cam_y: f32, p: f32) -> f32 {
 
 fn sun_rel(cam_y: f32) -> vec2<f32> {
     let half_width = 1.0 / view.clip_from_view[0][0];
-    return vec2(0.3 * half_width, SUN_Y + DAY_SUN_RISE * material.day.x - CAM_REF_Y - SKY_PARALLAX * (cam_y - CAM_REF_Y));
+    return vec2(0.3 * half_width, SUN_Y + DAY_SUN_RISE * (material.day.x + 0.55 * nightness()) - CAM_REF_Y - SKY_PARALLAX * (cam_y - CAM_REF_Y));
 }
 
 // Sky gradient plus the sun's glow, without clouds. Layers mix toward this for haze.
@@ -102,7 +108,35 @@ fn sky_haze(rel: vec2<f32>, cam_y: f32) -> vec3<f32> {
     noon = mix(noon, vec3(0.08, 0.22, 0.65), smoothstep(750.0, 1500.0, y));
     noon = mix(noon, vec3(0.44, 0.52, 0.58), smoothstep(200.0, 40.0, y));
     noon += vec3(1.0, 0.96, 0.86) * (0.6 * exp(-r / 60.0) + 0.2 * exp(-r / 320.0));
-    return mix(c, noon, material.day.x);
+    // Dawn: a rose horizon under lilac and slate blue, with a pale gold sun.
+    var dawn = mix(vec3(0.62, 0.27, 0.2), vec3(0.42, 0.2, 0.24), smoothstep(0.0, 0.2, t));
+    dawn = mix(dawn, vec3(0.17, 0.14, 0.27), smoothstep(0.15, 0.5, t));
+    dawn = mix(dawn, vec3(0.055, 0.09, 0.2), smoothstep(0.45, 0.85, t));
+    dawn = mix(dawn, vec3(0.02, 0.045, 0.12), smoothstep(750.0, 1500.0, y));
+    dawn = mix(dawn, vec3(0.2, 0.12, 0.13), smoothstep(200.0, 40.0, y));
+    dawn += vec3(1.0, 0.62, 0.34) * 0.45 * exp(-r / 85.0) + vec3(0.9, 0.42, 0.32) * 0.2 * exp(-r / 340.0);
+    // Midnight: moonlit blue, with the glow of the burning town low on the horizon.
+    var dark = mix(vec3(0.05, 0.062, 0.085), vec3(0.028, 0.05, 0.088), smoothstep(0.0, 0.25, t));
+    dark = mix(dark, vec3(0.013, 0.027, 0.06), smoothstep(0.2, 0.7, t));
+    dark = mix(dark, vec3(0.004, 0.01, 0.028), smoothstep(700.0, 1500.0, y));
+    dark = mix(dark, vec3(0.018, 0.022, 0.032), smoothstep(200.0, 40.0, y));
+    dark += vec3(0.5, 0.17, 0.05) * 0.3 * exp(-max(y - 215.0, 0.0) / 60.0) * (0.55 + 0.45 * sin(rel.x * 0.0021 + 1.0));
+    dark += vec3(0.42, 0.56, 0.85) * (0.13 * exp(-r / 60.0) + 0.075 * exp(-r / 380.0));
+    return mix(mix(mix(c, noon, material.day.x), dawn, material.day.z), dark, nightness());
+}
+
+// The stars: one per grid cell at most, a few bright ones that twinkle.
+fn stars(p: vec2<f32>) -> f32 {
+    let q = p / 17.0;
+    let cell = floor(q);
+    let h = hash(cell + 11.7);
+    if h < 0.86 {
+        return 0.0;
+    }
+    let off = vec2(hash(cell + 1.9), hash(cell + 5.3)) * 0.7 + 0.15;
+    let big = smoothstep(0.985, 1.0, h);
+    let twinkle = 0.75 + 0.25 * sin(globals.time * (1.5 + 3.0 * h) + h * 90.0);
+    return smoothstep(0.055 + 0.07 * big, 0.0, length(fract(q) - off)) * (0.25 + 0.75 * big) * twinkle;
 }
 
 fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
@@ -113,7 +147,17 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
 
     let sun = rel - sun_rel(cam.y);
     let disc = smoothstep(28.0, 22.0, length(sun));
-    c = mix(c, mix(vec3(1.0, 0.62, 0.3) * 0.85, vec3(1.0, 0.97, 0.9) * 3.0, material.day.x), disc * 0.85);
+    let night = nightness();
+    if night > 0.0 {
+        c += vec3(0.7, 0.8, 1.0) * stars(vec2(x, y)) * smoothstep(330.0, 620.0, y) * night;
+        // The moon has grey seas and a shaded limb.
+        let m = sun / 28.0;
+        let seas = 0.62 + 0.38 * smoothstep(0.3, 0.62, fbm(m * 1.7 + 3.0, 3));
+        let limb = sqrt(max(1.0 - dot(m, m), 0.0));
+        c = mix(c, vec3(0.8, 0.88, 1.0) * seas * (0.45 + 0.75 * limb), smoothstep(28.5, 27.0, length(sun)) * night);
+    }
+    let sun_color = mix(mix(vec3(1.0, 0.62, 0.3) * 0.85, vec3(1.0, 0.97, 0.9) * 3.0, material.day.x), vec3(1.25, 0.85, 0.6), material.day.z);
+    c = mix(c, sun_color, disc * 0.85 * (1.0 - night));
 
     // Smoke streaks low across the sun.
     // Noise is the costly part; skip it where the result cannot show.
@@ -136,6 +180,12 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
             let d = vec2(x, y) - at;
             flash += env * exp(-length(d * vec2(0.45, 1.0)) / 230.0) * (0.5 + 0.5 * hash(vec2(s, 6.6)));
         }
+    }
+    // A heavy shell, see FarShell in weather.rs: its light flickers up behind the hills. The boom follows.
+    let shell = t - material.params.w;
+    if shell >= 0.0 && shell < 1.5 {
+        let flare = exp(-shell * 4.5) + 0.55 * exp(-max(shell - 0.09, 0.0) * 9.0) * step(0.09, shell);
+        flash += material.day.w * flare * 1.7 * exp(-length((vec2(x, y) - vec2(material.params.z, 280.0)) * vec2(0.5, 1.0)) / 330.0);
     }
     c += vec3(1.0, 0.55, 0.25) * flash * 0.3;
     // Each of those shells leaves a dark column of smoke that climbs and leans with the wind, then thins out.
@@ -167,7 +217,10 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
             let underside = smoothstep(0.55, 0.4, noise(cp + vec2(0.0, 0.08)) * 0.75);
             let dusk_cloud = mix(vec3(0.03, 0.03, 0.038), vec3(0.62, 0.23, 0.08), lit * (0.45 + 0.55 * underside));
             let noon_cloud = mix(vec3(0.4, 0.43, 0.48), vec3(0.92, 0.92, 0.94), 0.3 + 0.7 * underside);
-            let cloud = mix(dusk_cloud, noon_cloud, material.day.x);
+            // At dawn the undersides catch rose, at night only the edges near the moon turn silver.
+            let dawn_cloud = mix(vec3(0.09, 0.08, 0.14), vec3(0.72, 0.36, 0.33), lit * (0.4 + 0.6 * underside));
+            let night_cloud = mix(vec3(0.012, 0.018, 0.032), vec3(0.17, 0.22, 0.33), exp(-length(sun) / 260.0) * (0.35 + 0.65 * underside)) + vec3(0.4, 0.2, 0.08) * flash * 0.5;
+            let cloud = mix(mix(mix(dusk_cloud, noon_cloud, material.day.x), dawn_cloud, material.day.z), night_cloud, night);
             c = mix(c, cloud, dens * 0.8);
         }
     }
@@ -177,7 +230,7 @@ fn sky(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
     let cell = floor(dp);
     let off = vec2(hash(cell), hash(cell + 7.3)) * 0.8 + 0.1;
     let speck = smoothstep(0.09, 0.0, length(fract(dp) - off)) * step(0.94, hash(cell + 3.1));
-    c += vec3(0.55, 0.36, 0.22) * speck * 0.07 * (0.4 + lit);
+    c += vec3(0.55, 0.36, 0.22) * speck * 0.07 * (0.4 + lit) * (1.0 - night);
     return biome_light(c, biomes(cam.x + rel.x));
 }
 
@@ -193,7 +246,7 @@ fn layer(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
     // Snowy ranges are paler, the steppe browner, the marsh greener.
     let tint = vec3(1.0) + b.y * (vec3(1.35, 1.5, 1.8) - 1.0) + b.z * (vec3(1.5, 1.15, 0.8) - 1.0) + b.w * (vec3(0.95, 1.25, 1.0) - 1.0);
     // By day the ranges show their olive and brown instead of a dusk silhouette.
-    var base = material.color.rgb * grain * tint * (1.0 + material.day.x * vec3(5.5, 7.5, 5.5));
+    var base = material.color.rgb * grain * tint * (1.0 + material.day.x * vec3(5.5, 7.5, 5.5)) * mix(vec3(1.0), vec3(0.45, 0.7, 1.0), nightness());
     let sky = biome_light(sky_haze(rel, cam.y), b);
     // Snow on the peaks of the far ranges, lit by the dusk.
     let snowline = 400.0 + 45.0 * fbm(vec2(x / 260.0, 3.0), 2);
@@ -210,6 +263,10 @@ fn layer(rel: vec2<f32>, cam: vec2<f32>) -> vec3<f32> {
     let fall = b * biome[4];
     let thick = clamp(dot(b, biome[5]) * 0.5 + fall.y * 0.3 + fall.z * 0.4 + b.z * 0.08, 0.0, 1.0) * step(p, 1.0);
     let f = haze + (1.0 - haze) * clamp(0.35 * mist + thick * (1.0 - p), 0.0, 1.0);
+    // Shapes in front of the camera stay near black at any hour.
+    if p > 1.0 {
+        return mix(vec3(0.014, 0.014, 0.017) * grain * (1.0 + 1.6 * material.day.x), sky, 0.12 * f + 0.02 * material.day.x);
+    }
     return mix(base, sky, f);
 }
 

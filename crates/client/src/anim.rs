@@ -36,6 +36,13 @@ pub struct Pose {
 }
 
 impl Clip {
+    /// From when to when, 0..1, a reload has the magazine out of the gun.
+    pub fn handling(&self) -> (f32, f32) {
+        let held = |f: &Frame| f.item == 1;
+        let at = |i: Option<usize>| i.map_or(1.0, |i| i as f32 / (self.frames.len() - 1) as f32);
+        (at(self.frames.iter().position(held)), at(self.frames.iter().rposition(held)))
+    }
+
     /// The pose at `t`, 0..1 through the clip. Looped clips wrap.
     pub fn sample(&self, t: f32) -> Pose {
         let n = self.frames.len();

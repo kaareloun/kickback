@@ -8,7 +8,7 @@ use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use bevy::transform::TransformSystems;
 
-use crate::{Sim, camera::MainCamera, weather::{Biomes, Daylight}, z};
+use crate::{Sim, camera::MainCamera, weather::{Biomes, Daylight, FarShell}, z};
 
 /// Camera height at which the layers sit where they were generated. Must match background.wesl.
 const CAM_REF_Y: f32 = 200.0;
@@ -27,7 +27,7 @@ impl Plugin for BackgroundPlugin {
         embedded_asset!(app, "background.wesl");
         app.add_plugins(Material2dPlugin::<Backdrop>::default())
             .add_systems(Startup, spawn)
-            .add_systems(Update, apply_biomes)
+            .add_systems(Update, (apply_biomes, light_sky.run_if(resource_changed::<FarShell>)))
             .add_systems(PostUpdate, follow_camera.before(TransformSystems::Propagate));
     }
 }
@@ -39,7 +39,8 @@ struct Backdrop {
     /// Kind (sky, layer, fire, battle), parallax, haze, fire seed or layer ground height.
     #[uniform(0)]
     params: Vec4,
-    /// x: how much it is day, 0..1. See `Daylight`.
+    /// How much it is day, night and dawn, see `Daylight`. For the sky w is the power of the last far shell, and
+    /// `params` z and w are where and when it fell.
     #[uniform(0)]
     day: Vec4,
     /// See `Biomes`.
@@ -53,7 +54,8 @@ impl Material2d for Backdrop {
     }
 
     fn alpha_mode(&self) -> AlphaMode2d {
-        if self.params.x >= FIRE { AlphaMode2d::Blend } else { AlphaMode2d::Opaque }
+        // The layers in front of the soldiers blend, so they leave no depth and the light pass does not touch them.
+        if self.params.x >= FIRE || self.params.y > 1.0 { AlphaMode2d::Blend } else { AlphaMode2d::Opaque }
     }
 }
 
@@ -63,7 +65,16 @@ fn apply_biomes(biomes: Res<Biomes>, daylight: Res<Daylight>, mut materials: Res
     }
     for (_, m) in materials.iter_mut() {
         m.biome = biomes.0;
-        m.day = Vec4::new(daylight.day, daylight.night, 0.0, 0.0);
+        m.day = Vec4::new(daylight.day, daylight.night, daylight.dawn, m.day.w);
+    }
+}
+
+fn light_sky(shell: Res<FarShell>, mut materials: ResMut<Assets<Backdrop>>) {
+    let skies: Vec<_> = materials.iter().filter(|(_, m)| m.params.x == SKY).map(|(id, _)| id).collect();
+    for id in skies {
+        let Some(mut m) = materials.get_mut(id) else { continue };
+        m.params = Vec4::new(SKY, 0.0, shell.side * 1500.0, shell.at);
+        m.day.w = shell.power;
     }
 }
 

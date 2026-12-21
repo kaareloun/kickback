@@ -10,6 +10,7 @@ pub mod grenades;
 pub mod map;
 pub mod movement;
 pub mod net;
+pub mod place;
 pub mod rules;
 pub mod shop;
 pub mod water;
@@ -215,6 +216,8 @@ pub struct Soldier {
     pub under_water: f32,
     /// Seconds of bleeding left.
     pub bleed: f32,
+    /// Seconds left of limping from a hit in the legs.
+    pub limp: f32,
     /// 0..1, how far a teammate got reviving this dead soldier.
     pub revive: f32,
     /// Kill-spree points, spent on artillery. See `rules::MAX_SPREE`.
@@ -503,6 +506,7 @@ impl World {
             flashed: 0.0,
             under_water: 0.0,
             bleed: 0.0,
+            limp: 0.0,
             revive: 0.0,
             spree: 0,
             loadout,

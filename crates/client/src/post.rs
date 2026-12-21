@@ -63,8 +63,10 @@ struct PostSettings {
     /// See `Suppression`.
     pinned: f32,
     snap: f32,
-    /// 0..1, see `Daylight`.
+    /// See `Daylight`.
     day: f32,
+    night: f32,
+    dawn: f32,
     /// Up to four hot spots: uv, radius in uv height, strength.
     heat: [Vec4; 4],
 }
@@ -162,7 +164,7 @@ fn sync(
     let size = o.area.size().max(Vec2::ONE);
     let cam = tf.translation.truncate();
     let to_uv = |p: Vec2| Vec2::new(0.5 + p.x / size.x, 0.5 - p.y / size.y);
-    let sun = Vec2::new(0.3 * size.x * 0.5, SUN_Y + DAY_SUN_RISE * daylight.day - CAM_REF_Y - SKY_PARALLAX * (cam.y - CAM_REF_Y));
+    let sun = Vec2::new(0.3 * size.x * 0.5, SUN_Y + DAY_SUN_RISE * (daylight.day + 0.55 * daylight.night / 0.62) - CAM_REF_Y - SKY_PARALLAX * (cam.y - CAM_REF_Y));
     let mut heat = [Vec4::ZERO; 4];
     for (slot, (pos, age, radius)) in heat.iter_mut().zip(fx.heat.iter().rev()) {
         let uv = to_uv(*pos - cam);
@@ -183,5 +185,7 @@ fn sync(
         s.pinned = sup.level;
         s.snap = sup.snap;
         s.day = daylight.day;
+        s.night = daylight.night;
+        s.dawn = daylight.dawn;
     }
 }

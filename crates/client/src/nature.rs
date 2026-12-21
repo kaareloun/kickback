@@ -62,7 +62,8 @@ fn spots(map: &Map, rng: &mut fastrand::Rng, every: (f32, f32), clear: f32) -> V
         let flat = (map.ground_height(x - 15.0) - map.ground_height(x + 15.0)).abs() < 16.0;
         let houses = map.backdrops.iter().chain(map.bases.iter()).all(|(lo, hi)| x < lo.x - clear || x > hi.x + clear);
         let covers = map.covers.iter().all(|(lo, hi)| x < lo.x - 30.0 || x > hi.x + 30.0);
-        flat && houses && covers
+        let props = map.wires.iter().all(|(lo, hi)| x < lo.x - 30.0 || x > hi.x + 30.0) && map.wrecks.iter().all(|w| x < w.foot.x - 40.0 || x > w.foot.x + w.kind.size().x + 40.0);
+        flat && houses && covers && props
     };
     let mut out = Vec::new();
     let mut x = 120.0 + rng.f32() * every.1;

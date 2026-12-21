@@ -13,7 +13,7 @@ struct LightData {
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var solid_smp: sampler;
 
 // How deep light reaches into the ground below its surface.
-const SKIN: f32 = 30.0;
+const SKIN: f32 = 42.0;
 
 fn ground_sample(i: u32) -> f32 {
     return data.ground[i / 4u][i % 4u];
@@ -75,19 +75,27 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let fall = window / (1.0 + 6.0 * d * d);
         let light_depth = max(ground_at(l.x) - l.y, 0.0);
         var shade = exp(-max(depth - light_depth, 0.0) / SKIN);
+@if(!AIR)
         if f32(i) < data.info.w {
             shade *= reach(p, l.xy);
         }
+@if(AIR)
+        // Only haze scatters here: a gunshot barely shows in the open air, a big blast lights up the sky round it.
+        shade *= mix(0.07, 0.5, smoothstep(300.0, 1600.0, l.z));
         sum += data.lights[i * 2u + 1u].rgb * fall * shade;
     }
     // Sun shadows lie on the ground and what stands on it, not on the sky and far hills.
     var dark = 0.0;
+@if(!AIR)
     if data.sun.z > 0.0 {
         let near_ground = exp(-abs(depth) / 160.0);
         dark = data.sun.z * near_ground * sun_shade(p, depth);
     }
-    // Night darkens and cools everything the lights do not reach.
+    // Night darkens and cools everything the lights do not reach. The sky has its own night colours.
+@if(!AIR)
     let night = data.sun.w;
-    sum += night * vec3(-0.05, -0.01, 0.12);
+@if(AIR)
+    let night = data.sun.w * 0.2;
+    sum += night * vec3(-0.05, 0.0, 0.08);
     return vec4(sum, 1.0 - (1.0 - dark) * (1.0 - night));
 }

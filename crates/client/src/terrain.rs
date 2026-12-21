@@ -4,9 +4,16 @@ use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
-use kickback_sim::map::{Map, Material};
+use kickback_sim::map::{Map, Material, Wreck, WreckKind};
+use kickback_sim::place::Place;
 
-use crate::{Sim, camera::MainCamera, weather::Biomes, z};
+use crate::{
+    Sim,
+    camera::MainCamera,
+    lighting::{PropMaterial, SceneLights, WritesDepth},
+    weather::{Biomes, Daylight},
+    z,
+};
 
 /// Grass blades stick out this far above the ground line.
 const GRASS_OVERHANG: f32 = 7.0;
@@ -27,7 +34,7 @@ impl Plugin for TerrainPlugin {
         embedded_asset!(app, "terrain.wesl");
         app.add_plugins(Material2dPlugin::<TerrainMaterial>::default())
             .init_resource::<Wet>()
-            .add_systems(Update, (rebuild_terrain, soak, feet));
+            .add_systems(Update, (rebuild_terrain, soak, feet, relief));
     }
 }
 
@@ -42,9 +49,13 @@ struct TerrainMaterial {
     /// See `Biomes`.
     #[uniform(2)]
     biome: [Vec4; 6],
+    /// The brightest lights near the camera, two per light: (x, y, radius, 0) and the colour. Last the colour of the sun.
+    #[uniform(3)]
+    lights: [Vec4; RELIEF_LIGHTS * 2 + 1],
 }
 
 const FEET: usize = 8;
+const RELIEF_LIGHTS: usize = 4;
 
 impl Material2d for TerrainMaterial {
     fn fragment_shader() -> ShaderRef {
@@ -67,7 +78,7 @@ fn rebuild_terrain(
     old: Query<Entity, With<Terrain>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
-    mut color_materials: ResMut<Assets<ColorMaterial>>,
+    mut props: ResMut<Assets<PropMaterial>>,
 ) {
     let map = &sim.0.map;
     let key = (map.seed, map.revision);
@@ -101,7 +112,8 @@ fn rebuild_terrain(
     for e in &old {
         commands.entity(e).despawn();
     }
-    let material = materials.add(TerrainMaterial { wet: [Vec4::ZERO; 2], feet: [Vec4::ZERO; FEET], biome: [Vec4::ZERO; 6] });
+    let material = materials.add(TerrainMaterial { wet: [Vec4::ZERO; 2], feet: [Vec4::ZERO; FEET], biome: [Vec4::ZERO; 6], lights: [Vec4::ZERO; RELIEF_LIGHTS * 2 + 1] });
+    let prop = props.add(PropMaterial { base: ColorMaterial::default(), extension: WritesDepth {} });
     let ground = meshes.add(terrain_mesh(map));
     let front = meshes.add(front_mesh(map));
     let crates = meshes.add(crate_mesh(map));
@@ -111,13 +123,13 @@ fn rebuild_terrain(
     commands.spawn((
         Terrain,
         Mesh2d(stairs),
-        MeshMaterial2d(color_materials.add(ColorMaterial::default())),
+        MeshMaterial2d(prop.clone()),
         Transform::from_xyz(0.0, 0.0, z::BACKDROPS + 1.0),
     ));
     commands.spawn((
         Terrain,
         Mesh2d(crates),
-        MeshMaterial2d(color_materials.add(ColorMaterial::default())),
+        MeshMaterial2d(prop.clone()),
         Transform::from_xyz(0.0, 0.0, z::SOLDIERS + 2.0 - 0.4),
     ));
     commands.spawn((
@@ -165,6 +177,30 @@ fn soak(
     for (_, m) in materials.iter_mut() {
         m.wet = [*soaked, Vec4::new(time.elapsed_secs_wrapped(), 0.0, 0.0, 0.0)];
         m.biome = biomes.0;
+    }
+}
+
+/// Gives the ground and the walls the nearest lights, so bumps facing a flash catch it.
+fn relief(
+    lights: Res<SceneLights>,
+    daylight: Res<Daylight>,
+    camera: Single<&Transform, With<MainCamera>>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+    mut last: Local<[Vec4; RELIEF_LIGHTS * 2 + 1]>,
+) {
+    let mut near = [Vec4::ZERO; RELIEF_LIGHTS * 2 + 1];
+    for (slot, light) in near.chunks_mut(2).zip(lights.brightest::<RELIEF_LIGHTS>(camera.translation.truncate())) {
+        let Some((pos, radius, color)) = light else { break };
+        slot[0] = pos.extend(radius).extend(0.0);
+        slot[1] = color.extend(0.0);
+    }
+    near[RELIEF_LIGHTS * 2] = daylight.sun().extend(0.0);
+    if *last == near {
+        return;
+    }
+    *last = near;
+    for (_, m) in materials.iter_mut() {
+        m.lights = near;
     }
 }
 
@@ -258,7 +294,8 @@ fn front_mesh(map: &Map) -> Mesh {
     mesh
 }
 
-/// Cover crates, painted with vertex colours: half are wooden crates, half olive ammo crates.
+/// Cover crates, painted with vertex colours: half are wooden crates, half olive ammo crates. Then the wrecks and
+/// the barbed wire.
 fn crate_mesh(map: &Map) -> Mesh {
     let mut pos: Vec<[f32; 3]> = Vec::new();
     let mut col: Vec<[f32; 4]> = Vec::new();
@@ -271,6 +308,12 @@ fn crate_mesh(map: &Map) -> Mesh {
     for &(min, max) in &map.covers {
         let seed = (min.x.to_bits() ^ min.y.to_bits().rotate_left(7)).wrapping_mul(2654435761);
         paint_crate(min, max, seed & 1 == 0, seed, &mut quad);
+    }
+    for w in &map.wrecks {
+        paint_wreck(w, &mut quad);
+    }
+    for &(min, max) in &map.wires {
+        paint_wire(min, max, &mut quad);
     }
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
@@ -350,7 +393,203 @@ pub(crate) fn paint_crate(min: Vec2, max: Vec2, ammo: bool, seed: u32, quad: &mu
     }
 }
 
-/// Soot round the holes in the inner walls, then steel stairs on the back wall: a stringer, open treads, and a
+/// A line `w` wide from `a` to `b`.
+fn stroke(a: Vec2, b: Vec2, w: f32) -> [Vec2; 4] {
+    let side = (b - a).perp().normalize_or_zero() * w * 0.5;
+    [a - side, b - side, b + side, a + side]
+}
+
+/// A burnt-out vehicle, rusty with soot over the openings.
+fn paint_wreck(w: &Wreck, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
+    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
+    let mut rng = fastrand::Rng::with_seed(w.foot.x.to_bits() as u64);
+    let long = w.kind.size().x;
+    let at = |x: f32, y: f32| w.foot + Vec2::new(if w.facing > 0.0 { x } else { long - x }, y);
+    // Four corners as pairs from the lower to the upper edge, each edge with its own colour.
+    let mut plate = |low: [(f32, f32); 2], high: [(f32, f32); 2], a: Vec4, b: Vec4| {
+        quad([at(low[0].0, low[0].1), at(low[1].0, low[1].1), at(high[1].0, high[1].1), at(high[0].0, high[0].1)], [a, a, b, b]);
+    };
+    let (black, rubber, rim) = (srgb(0.035, 0.03, 0.03), srgb(0.07, 0.065, 0.065), srgb(0.2, 0.17, 0.15));
+    let disc = |plate: &mut dyn FnMut([(f32, f32); 2], [(f32, f32); 2], Vec4, Vec4), x: f32, y: f32, r: f32, c: Vec4| {
+        for k in 0..8 {
+            let (a, b) = ((k as f32 / 8.0 * 2.0 - 1.0) * r, ((k + 1) as f32 / 8.0 * 2.0 - 1.0) * r);
+            let h = |d: f32| (r * r - d * d).max(0.0).sqrt();
+            plate([(x + a, y - h(a)), (x + b, y - h(b))], [(x + a, y + h(a)), (x + b, y + h(b))], c * Vec4::new(0.7, 0.7, 0.7, 1.0), c);
+        }
+    };
+    plate([(-8.0, -3.0), (long + 8.0, -3.0)], [(-2.0, 5.0), (long + 2.0, 5.0)], Vec4::new(0.0, 0.0, 0.0, 0.5), Vec4::ZERO);
+    match w.kind {
+        WreckKind::Car => {
+            let (low, high, edge) = (srgb(0.17, 0.1, 0.07), srgb(0.36, 0.22, 0.15), srgb(0.52, 0.35, 0.25));
+            // Body from the tail to the nose, then the cabin with its empty windows.
+            for (a, b) in [((2.0, 25.0), (28.0, 27.0)), ((28.0, 27.0), (80.0, 27.0)), ((80.0, 27.0), (110.0, 22.0))] {
+                plate([(a.0, 6.0), (b.0, 6.0)], [a, b], low, high);
+                plate([(a.0, a.1 - 1.3), (b.0, b.1 - 1.3)], [a, b], edge, edge);
+            }
+            plate([(14.0, 27.0), (80.0, 27.0)], [(28.0, 40.0), (66.0, 40.0)], high, high);
+            plate([(19.0, 27.5), (44.0, 27.5)], [(30.0, 37.5), (44.0, 37.5)], black, black);
+            plate([(48.0, 27.5), (75.0, 27.5)], [(48.0, 37.5), (65.0, 37.5)], black, black);
+            plate([(28.0, 39.0), (66.0, 39.0)], [(28.0, 40.5), (66.0, 40.5)], edge, edge);
+            for x in [46.0, 74.0, 22.0] {
+                plate([(x, 8.0), (x + 1.0, 8.0)], [(x, 27.0), (x + 1.0, 27.0)], black, black);
+            }
+            // The hood hangs open.
+            plate([(80.0, 27.0), (83.0, 27.0)], [(98.0, 41.0), (101.0, 40.0)], low, edge);
+            for x in [22.0, 90.0] {
+                disc(&mut plate, x, 9.0, 11.5, black);
+                disc(&mut plate, x, 7.0, 9.0, rubber);
+                disc(&mut plate, x, 7.0, 4.5, rim);
+            }
+        }
+        WreckKind::Tank => {
+            let (low, high, edge) = (srgb(0.13, 0.12, 0.09), srgb(0.29, 0.26, 0.18), srgb(0.45, 0.4, 0.29));
+            // Track, sprockets and road wheels.
+            plate([(16.0, -2.0), (144.0, -2.0)], [(1.0, 12.0), (159.0, 12.0)], rubber, rubber);
+            plate([(1.0, 12.0), (159.0, 12.0)], [(12.0, 24.0), (150.0, 24.0)], rubber, black);
+            for (k, x) in [14.0, 38.0, 61.0, 84.0, 107.0, 130.0, 147.0].into_iter().enumerate() {
+                let (y, r) = if k == 0 || k == 6 { (13.0, 8.0) } else { (9.0, 10.0) };
+                disc(&mut plate, x, y, r, rim);
+                disc(&mut plate, x, y, r * 0.55, rubber);
+                disc(&mut plate, x, y, r * 0.25, rim);
+            }
+            for k in 0..26 {
+                let x = 8.0 + k as f32 * 5.6;
+                plate([(x, -3.0), (x + 3.0, -3.0)], [(x, -1.0), (x + 3.0, -1.0)], black, black);
+            }
+            // Hull with a sloped nose, side skirt and a torn fender.
+            plate([(4.0, 22.0), (156.0, 22.0)], [(8.0, 40.0), (138.0, 40.0)], low, high);
+            plate([(2.0, 20.0), (120.0, 20.0)], [(2.0, 25.0), (124.0, 25.0)], low, edge);
+            plate([(8.0, 38.6), (138.0, 38.6)], [(8.0, 40.0), (138.0, 40.0)], edge, edge);
+            for x in [34.0, 70.0, 104.0] {
+                plate([(x, 26.0), (x + 1.2, 26.0)], [(x, 39.0), (x + 1.2, 39.0)], black, black);
+            }
+            // The gun hangs down, the hatch stands open.
+            plate([(98.0, 45.0), (176.0, 39.0)], [(98.0, 52.0), (176.0, 43.5)], low, high);
+            plate([(166.0, 38.0), (182.0, 36.8)], [(166.0, 46.0), (182.0, 44.8)], low, high);
+            plate([(40.0, 40.0), (108.0, 40.0)], [(48.0, 62.0), (96.0, 64.0)], low, high);
+            plate([(94.0, 42.0), (106.0, 42.0)], [(92.0, 58.0), (101.0, 56.0)], low, edge);
+            plate([(48.0, 61.0), (96.0, 62.6)], [(48.0, 62.4), (96.0, 64.0)], edge, edge);
+            plate([(58.0, 62.0), (61.0, 62.0)], [(48.0, 78.0), (51.0, 79.0)], low, edge);
+            plate([(60.0, 60.0), (80.0, 60.5)], [(62.0, 64.0), (78.0, 64.5)], black, black);
+        }
+    }
+    // Rust and soot streaks.
+    let top = if w.kind == WreckKind::Tank { 38.0 } else { 25.0 };
+    for _ in 0..14 {
+        let (x, len, wide) = (8.0 + rng.f32() * (long - 26.0), 5.0 + rng.f32() * 12.0, 1.5 + rng.f32() * 5.0);
+        let c = if rng.bool() { srgb(0.4, 0.17, 0.07).with_w(0.45) } else { black.with_w(0.6) };
+        plate([(x, top - len), (x + wide, top - len)], [(x, top), (x + wide, top)], c.with_w(0.0), c);
+    }
+}
+
+/// A belt of coiled barbed wire on crossed pickets.
+fn paint_wire(min: Vec2, max: Vec2, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
+    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
+    let (wood, steel, glint) = (srgb(0.17, 0.12, 0.08), srgb(0.16, 0.15, 0.15), srgb(0.42, 0.4, 0.38));
+    for k in 0..4 {
+        let x = min.x + 8.0 + k as f32 / 3.0 * (max.x - min.x - 16.0);
+        for side in [-1.0, 1.0] {
+            quad(stroke(Vec2::new(x - side * 9.0, min.y - 4.0), Vec2::new(x + side * 7.0, max.y + 5.0), 3.0), [wood; 4]);
+        }
+    }
+    let coils = ((max.x - min.x) / 9.0) as i32;
+    for c in 0..coils {
+        let center = Vec2::new(min.x + (c as f32 + 0.5) * 9.0, min.y + 11.0 + (c as f32 * 2.4).sin() * 1.5);
+        let r = Vec2::new(8.0, 11.0 + (c as f32 * 1.7).sin());
+        let p = |k: i32| center + Vec2::from_angle(k as f32 / 12.0 * std::f32::consts::TAU) * r + Vec2::X * k as f32 * 0.6;
+        for k in 0..12 {
+            quad(stroke(p(k), p(k + 1), 1.1), [if k < 6 { glint } else { steel }; 4]);
+            if (k + c) % 3 == 0 {
+                quad(stroke(p(k) - Vec2::new(2.2, 2.0), p(k) + Vec2::new(2.2, 2.0), 0.9), [glint; 4]);
+            }
+        }
+    }
+}
+
+/// Telegraph poles along the road with the lines sagging between them. In the trenches only broken stumps are left.
+fn paint_poles(map: &Map, quad: &mut impl FnMut([Vec2; 4], Vec4)) {
+    let place = Place::of(map.seed);
+    if place == Place::HighRise {
+        return;
+    }
+    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
+    let (wood, lit, line) = (srgb(0.12, 0.09, 0.07), srgb(0.2, 0.155, 0.12), srgb(0.05, 0.05, 0.055));
+    let mut rng = fastrand::Rng::with_seed(map.seed ^ 0x901E);
+    let taken = |x: f32| map.backdrops.iter().chain(&map.bridges).chain(&map.tunnels).any(|(lo, hi)| x > lo.x - 60.0 && x < hi.x + 60.0);
+    let mut last: Option<[Vec2; 2]> = None;
+    let mut x = 820.0;
+    while x < map.width - 800.0 {
+        let gap = 420.0 + rng.f32() * 160.0;
+        let (lean, broken) = ((rng.f32() - 0.5) * 0.1, place == Place::Trenches || rng.f32() < 0.15);
+        let tall = if broken { 60.0 + rng.f32() * 90.0 } else { 215.0 };
+        if taken(x) {
+            x += 120.0;
+            continue;
+        }
+        let foot = Vec2::new(x, map.ground_height(x) - 40.0);
+        let up = Vec2::new(lean, 1.0).normalize();
+        let top = foot + up * (tall + 40.0);
+        quad(stroke(foot, top, 7.0), wood);
+        quad(stroke(foot - Vec2::X * 2.0, top - Vec2::X * 2.0, 1.6), lit);
+        let hooks = [-1.0, 1.0].map(|side| top + Vec2::new(side * 22.0, -14.0 + side * lean * -22.0));
+        if broken {
+            for k in 0..3 {
+                quad(stroke(top - Vec2::new(3.0 - k as f32 * 3.0, 2.0), top + Vec2::new(-3.0 + k as f32 * 3.0, 8.0 + rng.f32() * 12.0), 1.8), lit);
+            }
+            last = None;
+        } else {
+            quad(stroke(hooks[0] - Vec2::X * 5.0, hooks[1] + Vec2::X * 5.0, 4.5), wood);
+            for h in hooks {
+                quad(stroke(h, h + Vec2::Y * 7.0, 3.0), lit);
+            }
+            if let Some(from) = last {
+                for (a, b) in from.into_iter().zip(hooks) {
+                    let p = |t: f32| (a + Vec2::Y * 7.0).lerp(b + Vec2::Y * 7.0, t) - Vec2::Y * 4.0 * t * (1.0 - t) * (b.x - a.x) * 0.06;
+                    for k in 0..12 {
+                        quad(stroke(p(k as f32 / 12.0), p((k + 1) as f32 / 12.0), 1.3), line);
+                    }
+                }
+            }
+            last = Some(hooks);
+        }
+        x += gap;
+    }
+}
+
+/// Piers, girders and the railing of the broken bridges.
+fn paint_bridge((min, max): (Vec2, Vec2), quad: &mut impl FnMut([Vec2; 4], Vec4)) {
+    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
+    let (pier, lit, steel, rail) = (srgb(0.15, 0.145, 0.14), srgb(0.22, 0.21, 0.2), srgb(0.1, 0.085, 0.08), srgb(0.15, 0.13, 0.125));
+    let mid = (min.x + max.x) * 0.5;
+    for (end, side) in [(min.x, -1.0), (max.x, 1.0)] {
+        let edge = mid + side * 190.0;
+        let (a, b) = (end.min(edge), end.max(edge));
+        for x in [edge + side * 26.0, edge + side * 180.0] {
+            let block = |w: f32, y0: f32, y1: f32| [Vec2::new(x - w, y0), Vec2::new(x + w, y0), Vec2::new(x + w, y1), Vec2::new(x - w, y1)];
+            quad(block(17.0, min.y - 140.0, min.y), pier);
+            quad(block(3.0, min.y - 140.0, min.y), lit);
+            quad(block(25.0, min.y - 12.0, min.y), lit);
+        }
+        // A steel truss over the deck.
+        let panels = ((b - a) / 62.0).round().max(1.0);
+        let p = |k: f32, up: f32| Vec2::new(a + (b - a) * k / panels, max.y + up);
+        quad(stroke(p(0.0, 92.0), p(panels, 92.0), 6.0), steel);
+        for k in 0..panels as i32 {
+            let k = k as f32;
+            quad(stroke(p(k, 0.0), p(k, 92.0), 4.0), steel);
+            let (lo, hi) = if k as i32 % 2 == 0 { (0.0, 92.0) } else { (92.0, 0.0) };
+            quad(stroke(p(k, lo), p(k + 1.0, hi), 3.0), steel);
+        }
+        quad(stroke(p(panels, 0.0), p(panels, 92.0), 4.0), steel);
+        quad(stroke(p(0.0, 30.0), p(panels, 30.0), 2.4), rail);
+        // Bent bars where it broke off.
+        for (dy, len) in [(92.0, 34.0), (30.0, 22.0), (-8.0, 26.0)] {
+            quad(stroke(Vec2::new(edge, max.y + dy), Vec2::new(edge - side * len, max.y + dy - len * 0.7), 2.6), steel);
+        }
+    }
+}
+
+/// Telegraph poles and bridge trusses, soot round the holes in the inner walls, then steel stairs on the back wall: a stringer, open treads, and a
 /// handrail on posts. Drawn behind the soldiers and the floors, like the wall they stand against.
 fn stair_mesh(map: &Map) -> Mesh {
     let mut pos: Vec<[f32; 3]> = Vec::new();
@@ -362,6 +601,10 @@ fn stair_mesh(map: &Map) -> Mesh {
             col.push(c.to_array());
         }
     };
+    paint_poles(map, &mut quad);
+    for &bridge in &map.bridges {
+        paint_bridge(bridge, &mut quad);
+    }
     let (stringer, tread, edge, rail) = (srgb(0.1, 0.1, 0.11), srgb(0.19, 0.19, 0.2), srgb(0.38, 0.38, 0.39), srgb(0.13, 0.13, 0.14));
     let band = |a: Vec2, b: Vec2, lo: f32, hi: f32| [a + Vec2::Y * lo, b + Vec2::Y * lo, b + Vec2::Y * hi, a + Vec2::Y * hi];
     let rect = |min: Vec2, max: Vec2| [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
@@ -504,7 +747,8 @@ fn terrain_mesh(map: &Map) -> Mesh {
             ]);
         }
     };
-    for p in &map.platforms {
+    // Wrecks are the only steel that never breaks. They have their own paint.
+    for p in map.platforms.iter().filter(|p| !(p.material == Material::Metal && p.hp.is_infinite())) {
         let tag = match p.material {
             Material::Wood => WOOD,
             _ if p.broken => 4.0 * BATTERED,

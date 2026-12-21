@@ -11,6 +11,8 @@ const STEP: f64 = SR as f64 * 60.0 / 172.0 / 4.0;
 const LEN: usize = (BARS as f64 * 16.0 * STEP) as usize;
 const TAIL: usize = 2 * SR as usize;
 const VOLUME: f32 = 0.4;
+/// Share of the menu volume left in a battle.
+const IN_BATTLE: f32 = 0.3;
 
 pub struct MusicPlugin;
 
@@ -20,7 +22,7 @@ impl Plugin for MusicPlugin {
         let song = Song::ALL.into_iter().find(|s| saved.as_deref().is_some_and(|v| v.trim() == s.name())).unwrap_or(Song::JingleBells);
         app.insert_resource(Render { mix: Mix::new(), bar: 0, song })
             .init_resource::<Player>()
-            .add_systems(Update, (render_step.run_if(resource_exists::<Render>), toggle_mute, next_song, round_duck));
+            .add_systems(Update, (render_step.run_if(resource_exists::<Render>), toggle_mute, next_song, level));
     }
 }
 
@@ -92,13 +94,26 @@ fn play(commands: &mut Commands, player: &Player, handle: Handle<AudioSource>, p
     for e in playing {
         commands.entity(e).despawn();
     }
-    let settings = PlaybackSettings::LOOP.with_volume(Volume::Linear(VOLUME));
+    let settings = PlaybackSettings::LOOP.with_volume(Volume::SILENT);
     commands.spawn((Music, AudioPlayer(handle), if player.muted { settings.muted() } else { settings }));
 }
 
-/// The music drops back while a round ends, so the round's fanfare carries.
-fn round_duck(sim: Option<Res<crate::Sim>>, time: Res<Time>, mut sinks: Query<&mut AudioSink, With<Music>>) {
-    let target = if sim.is_some_and(|s| s.0.round_over_in > 0.0) { VOLUME * 0.25 } else { VOLUME };
+/// The music is loud in the menu and quiet under the battle. It drops back more while a round ends, so the fanfare carries.
+fn level(
+    open: Res<crate::menu::MenuOpen>,
+    sim: Res<crate::Sim>,
+    settings: Res<crate::settings::Settings>,
+    time: Res<Time<Real>>,
+    mut sinks: Query<&mut AudioSink, With<Music>>,
+) {
+    let place = if open.0 {
+        1.0
+    } else if sim.0.round_over_in > 0.0 {
+        0.1
+    } else {
+        IN_BATTLE
+    };
+    let target = VOLUME * place * settings.music;
     let k = (time.delta_secs() * 2.0).min(1.0);
     for mut sink in &mut sinks {
         let v = sink.volume().to_linear();

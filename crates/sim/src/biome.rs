@@ -20,8 +20,11 @@ pub const CENTRE_FROM: f32 = 5200.0;
 /// Width of the strip over which two bands blend.
 pub const BLEND: f32 = 1600.0;
 
-/// The biomes of a map's bands: at both ends, between, and at the centre. All three differ.
+/// The biomes of a map's bands: at both ends, between, and at the centre.
 pub fn bands(map: &Map) -> [Biome; 3] {
+    if let Some(bands) = crate::place::Place::of(map.seed).plan().bands {
+        return bands;
+    }
     let mut all = ALL;
     fastrand::Rng::with_seed(map.seed ^ 0xB10E).shuffle(&mut all);
     [all[0], all[1], all[2]]

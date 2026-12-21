@@ -14,6 +14,7 @@ use crate::{
     LocalPlayer, Sim,
     camera::{MainCamera, ViewWidth},
     graphics::Graphics,
+    settings::Settings,
 };
 
 const INK: Color = Color::srgb(0.93, 0.92, 0.88);
@@ -37,7 +38,7 @@ impl Plugin for MenuPlugin {
             .add_systems(PostStartup, setup)
             .add_systems(PreUpdate, swallow_input.after(InputSystems).run_if(menu_open))
             .add_systems(Update, (reopen, type_name, show).chain())
-            .add_systems(Update, (hover, blink, graphics_options, slide_in, show_zoom.run_if(resource_changed::<ViewWidth>)))
+            .add_systems(Update, (hover, blink, graphics_options, slide_in, show_sliders.run_if(resource_changed::<ViewWidth>.or_else(resource_changed::<Settings>))))
             .add_systems(Update, (fetch_board, show_board.run_if(resource_changed::<Board>)).chain())
             // Right after the camera follows, so the background layers see this frame's view.
             .add_systems(Update, pan_camera.after(crate::camera::follow).run_if(menu_open))
@@ -113,25 +114,42 @@ struct GraphicsOption(Graphics);
 #[derive(Component)]
 struct MenuColumn;
 
-/// Drag along it to set the view width.
-#[derive(Component)]
-struct ZoomBar;
+/// A setting you drag along a bar.
+#[derive(Component, Clone, Copy, PartialEq)]
+enum Slider {
+    Zoom,
+    Sound,
+    Music,
+    Shake,
+}
+
+impl Slider {
+    /// Where the handle sits, 0..1.
+    fn at(self, view: &ViewWidth, settings: &Settings) -> f32 {
+        match self {
+            Slider::Zoom => (view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN),
+            Slider::Sound => settings.sound,
+            Slider::Music => settings.music,
+            Slider::Shake => settings.shake,
+        }
+    }
+}
 
 #[derive(Component)]
-struct ZoomFill;
+struct SliderHandle(Slider);
 
-/// The filled part of the zoom track, left of the handle.
+/// The filled part of the track, left of the handle.
 #[derive(Component)]
-struct ZoomTrail;
+struct SliderTrail(Slider);
 
 #[derive(Component)]
-struct ZoomText;
+struct SliderText(Slider);
 
 fn menu_open(open: Res<MenuOpen>) -> bool {
     open.0
 }
 
-fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>, view: Res<ViewWidth>, camera: Single<Entity, With<IsDefaultUiCamera>>) {
+fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>, camera: Single<Entity, With<IsDefaultUiCamera>>) {
     commands
         .spawn((
             MenuRoot,
@@ -174,7 +192,7 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                 });
                 p.spawn((Node { margin: UiRect::top(px(14)), ..default() }, caps("ONE SERVER. EVERYONE ON IT. HOLD THE LINE.", 13.0, DIM)));
 
-                p.spawn(Node { margin: UiRect::new(px(0), px(0), px(56), px(8)), ..default() }).with_child(caps("CALLSIGN", 11.0, DIM));
+                p.spawn(Node { margin: UiRect::new(px(0), px(0), px(32), px(8)), ..default() }).with_child(caps("CALLSIGN", 11.0, DIM));
                 p.spawn((
                     Node {
                         width: px(COLUMN),
@@ -216,19 +234,21 @@ fn setup(mut commands: Commands, name: Res<PlayerName>, graphics: Res<Graphics>,
                         }
                     });
                 });
-                p.spawn(setting_row()).with_children(|p| {
-                    p.spawn((Node { flex_grow: 1.0, ..default() }, caps("ZOOM", 12.0, DIM)));
-                    let at = (view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN) * 100.0;
-                    p.spawn((ZoomBar, RelativeCursorPosition::default(), Node { width: px(226), height: px(24), align_items: AlignItems::Center, ..default() }))
-                        .with_child((Node { width: percent(100), height: px(3), ..default() }, BackgroundColor(FAINT)))
-                        .with_children(|p| {
-                            p.spawn((ZoomTrail, Node { position_type: PositionType::Absolute, width: percent(at), height: px(3), ..default() }, BackgroundColor(RUST)));
-                            p.spawn((ZoomFill, Node { position_type: PositionType::Absolute, left: percent(at), width: px(4), height: px(16), margin: UiRect::left(px(-2)), ..default() }, BackgroundColor(INK)));
-                        })
-                        .observe(|_: On<PointerPress>, mut commands: Commands| commands.run_system_cached(set_zoom))
-                        .observe(|_: On<PointerDrag>, mut commands: Commands| commands.run_system_cached(set_zoom))
-                        .observe(|_: On<PointerRelease>, view: Res<ViewWidth>| view.save());
-                    p.spawn((ZoomText, Node { width: px(48), justify_content: JustifyContent::End, ..default() }, text(format!("{:.0}", view.0), 15.0, INK)));
+                p.spawn((
+                    Node {
+                        width: px(COLUMN),
+                        flex_wrap: FlexWrap::Wrap,
+                        justify_content: JustifyContent::SpaceBetween,
+                        row_gap: px(6),
+                        padding: UiRect::new(px(16), px(16), px(8), px(4)),
+                        ..default()
+                    },
+                    BackgroundColor(PANEL),
+                ))
+                .with_children(|p| {
+                    for (kind, label) in [(Slider::Zoom, "ZOOM"), (Slider::Sound, "SOUND"), (Slider::Music, "MUSIC"), (Slider::Shake, "SCREEN SHAKE")] {
+                        slider(p, kind, label);
+                    }
                 });
                 p.spawn((NoticeText, Node { margin: UiRect::top(px(16)), ..default() }, caps("", 11.0, RUST)));
             });
@@ -338,6 +358,27 @@ fn setting_row() -> impl Bundle {
         Node { width: px(COLUMN), align_items: AlignItems::Center, column_gap: px(16), padding: UiRect::new(px(16), px(12), px(9), px(9)), ..default() },
         BackgroundColor(PANEL.with_alpha(0.4)),
     )
+}
+
+fn slider(p: &mut ChildSpawnerCommands, kind: Slider, label: &str) {
+    p.spawn(Node { width: px(204), flex_direction: FlexDirection::Column, ..default() }).with_children(|p| {
+        p.spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, ..default() }).with_children(|p| {
+            p.spawn(caps(label, 12.0, DIM));
+            p.spawn((SliderText(kind), text("", 14.0, INK)));
+        });
+        p.spawn((kind, RelativeCursorPosition::default(), Node { width: percent(100), height: px(20), align_items: AlignItems::Center, ..default() }))
+            .with_child((Node { width: percent(100), height: px(3), ..default() }, BackgroundColor(FAINT)))
+            .with_children(|p| {
+                p.spawn((SliderTrail(kind), Node { position_type: PositionType::Absolute, height: px(3), ..default() }, BackgroundColor(RUST)));
+                p.spawn((SliderHandle(kind), Node { position_type: PositionType::Absolute, width: px(4), height: px(14), margin: UiRect::left(px(-2)), ..default() }, BackgroundColor(INK)));
+            })
+            .observe(move |_: On<PointerPress>, mut commands: Commands| commands.run_system_cached_with(set_slider, kind))
+            .observe(move |_: On<PointerDrag>, mut commands: Commands| commands.run_system_cached_with(set_slider, kind))
+            .observe(|_: On<PointerRelease>, view: Res<ViewWidth>, settings: Res<Settings>| {
+                view.save();
+                settings.save();
+            });
+    });
 }
 
 fn button(p: &mut ChildSpawnerCommands, label: &str, hint: &str, spectate: bool) {
@@ -536,23 +577,37 @@ fn show_board(
     });
 }
 
-fn set_zoom(bar: Single<&RelativeCursorPosition, With<ZoomBar>>, mut view: ResMut<ViewWidth>) {
-    let Some(at) = bar.normalized else { return };
+fn set_slider(In(kind): In<Slider>, bars: Query<(&Slider, &RelativeCursorPosition)>, mut view: ResMut<ViewWidth>, mut settings: ResMut<Settings>) {
+    let Some(at) = bars.iter().find(|(k, _)| **k == kind).and_then(|(_, bar)| bar.normalized) else { return };
     let t = (at.x + 0.5).clamp(0.0, 1.0);
-    view.0 = (ViewWidth::MIN + (ViewWidth::MAX - ViewWidth::MIN) * t).round();
+    match kind {
+        Slider::Zoom => view.0 = (ViewWidth::MIN + (ViewWidth::MAX - ViewWidth::MIN) * t).round(),
+        Slider::Sound => settings.sound = t,
+        Slider::Music => settings.music = t,
+        Slider::Shake => settings.shake = t,
+    }
 }
 
 /// Also follows the mouse wheel, which zooms in game.
-fn show_zoom(
+fn show_sliders(
     view: Res<ViewWidth>,
-    mut fill: Single<&mut Node, With<ZoomFill>>,
-    mut trail: Single<&mut Node, (With<ZoomTrail>, Without<ZoomFill>)>,
-    mut label: Single<&mut Text, With<ZoomText>>,
+    settings: Res<Settings>,
+    mut handles: Query<(&SliderHandle, &mut Node)>,
+    mut trails: Query<(&SliderTrail, &mut Node), Without<SliderHandle>>,
+    mut labels: Query<(&SliderText, &mut Text)>,
 ) {
-    let at = (view.0 - ViewWidth::MIN) / (ViewWidth::MAX - ViewWidth::MIN) * 100.0;
-    fill.left = percent(at);
-    trail.width = percent(at);
-    label.0 = format!("{:.0}", view.0);
+    for (handle, mut node) in &mut handles {
+        node.left = percent(handle.0.at(&view, &settings) * 100.0);
+    }
+    for (trail, mut node) in &mut trails {
+        node.width = percent(trail.0.at(&view, &settings) * 100.0);
+    }
+    for (label, mut text) in &mut labels {
+        text.0 = match label.0 {
+            Slider::Zoom => format!("{:.0}", view.0),
+            other => format!("{:.0}%", other.at(&view, &settings) * 100.0),
+        };
+    }
 }
 
 fn hover(mut buttons: Query<(&Look, &Hovered, &mut BorderColor, &mut BackgroundColor), Changed<Hovered>>) {

@@ -3,6 +3,8 @@
 
 #[cfg(feature = "audio")]
 mod audio;
+#[cfg(feature = "audio")]
+mod voice;
 #[cfg(feature = "background")]
 mod background;
 #[cfg(feature = "blood")]
@@ -40,6 +42,7 @@ mod ragdoll;
 mod scoreboard;
 #[cfg(feature = "shop_ui")]
 mod shop_ui;
+mod settings;
 mod shot;
 mod sight;
 #[cfg(feature = "soldier_view")]
@@ -162,10 +165,12 @@ fn toggle_fullscreen(keys: Res<ButtonInput<KeyCode>>) {
     }
 }
 
-/// How close over the head a bullet must pass to be heard whizzing by.
+/// A bullet closer to the head than this snaps past. It shakes the view and pins the player down.
 const NEAR_MISS: f32 = 110.0;
+/// A bullet farther out than that is still heard rushing by.
+const EARSHOT: f32 = 340.0;
 
-/// A bullet that passed close to my head. `closeness` is 1 at the head and 0 at `NEAR_MISS`.
+/// A bullet that passed my head within earshot. `closeness` is 1 at the head and 0 from `NEAR_MISS` on.
 #[derive(Message, Clone, Copy)]
 pub struct NearMiss {
     pub pos: Vec2,
@@ -191,7 +196,7 @@ fn suppression(mut near_misses: MessageReader<NearMiss>, time: Res<Time>, mut su
         sup.charge = (sup.charge - 0.45 * dt).max(0.0);
     }
     sup.snap = (sup.snap - 5.0 * dt).max(0.0);
-    for miss in near_misses.read() {
+    for miss in near_misses.read().filter(|m| m.closeness > 0.0) {
         sup.charge = (sup.charge + 0.08 + 0.17 * miss.closeness).min(1.4);
         sup.hold = 0.8;
         sup.snap = sup.snap.max(0.4 + 0.6 * miss.closeness);
@@ -202,10 +207,11 @@ fn suppression(mut near_misses: MessageReader<NearMiss>, time: Res<Time>, mut su
 }
 
 /// Follows each bullet from tick to tick, so a fast one cannot skip past the head between two ticks.
+/// My own shots fly away from the head from the start, so they never pass it.
 fn near_misses(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
-    mut last: Local<HashMap<u32, Option<Vec2>>>,
+    mut last: Local<HashMap<u32, (Vec2, Vec2)>>,
     mut shake: ResMut<camera::Shake>,
     mut out: MessageWriter<NearMiss>,
 ) {
@@ -213,33 +219,24 @@ fn near_misses(
         last.clear();
         return;
     };
-    let mut next = HashMap::new();
-    for b in &sim.0.bullets {
-        let tracked = match last.get(&b.id) {
-            // Snapshots carry no owner. My own shots start at my muzzle, so a bullet first seen
-            // close by is mine and stays silent.
-            None => (b.pos.distance(ear) > 300.0).then_some(b.pos),
-            Some(None) => None,
-            Some(Some(from)) => {
-                let path = b.pos - *from;
-                let t = ((ear - *from).dot(path) / path.length_squared().max(1.0)).clamp(0.0, 1.0);
-                let closest = *from + path * t;
-                let d = closest.distance(ear);
-                if d < NEAR_MISS {
-                    let closeness = 1.0 - d / NEAR_MISS;
-                    shake.trauma += 0.07 * closeness;
-                    // Flinch away from the bullet.
-                    shake.punch((ear - closest).normalize_or_zero() * 10.0 * closeness);
-                    out.write(NearMiss { pos: closest, closeness });
-                    None
-                } else {
-                    Some(b.pos)
-                }
-            }
-        };
-        next.insert(b.id, tracked);
+    let now: HashMap<u32, (Vec2, Vec2)> = sim.0.bullets.iter().map(|b| (b.id, (b.pos, b.vel))).collect();
+    for (id, &(from, vel)) in last.iter() {
+        // A bullet that is gone still flew on for up to one snapshot before it hit something.
+        let to = now.get(id).map_or(from + vel * (2.0 * kickback_sim::DT), |b| b.0);
+        let path = to - from;
+        let t = (ear - from).dot(path) / path.length_squared().max(1.0);
+        let closest = from + path * t;
+        let d = closest.distance(ear);
+        if t <= 0.0 || t > 1.0 || d > EARSHOT || sim.0.map.raycast(from, closest).is_some() {
+            continue;
+        }
+        let closeness = (1.0 - d / NEAR_MISS).max(0.0);
+        shake.trauma += 0.07 * closeness;
+        // Flinch away from the bullet.
+        shake.punch((ear - closest).normalize_or_zero() * 10.0 * closeness);
+        out.write(NearMiss { pos: closest, closeness });
     }
-    *last = next;
+    *last = now;
 }
 
 /// Debris only the client knows about: window glass and leaves. Fx draws it, audio plays it.
@@ -303,6 +300,7 @@ fn main() {
         .init_resource::<PrevPositions>()
         .init_resource::<Suppression>()
         .insert_resource(graphics::Graphics::load())
+        .insert_resource(settings::Settings::load())
         .add_systems(FixedUpdate, near_misses.after(TickSet::Step))
         .add_systems(Update, suppression)
         .add_message::<SimEvent>()
@@ -365,5 +363,39 @@ pub fn lerp_pos(prev: &PrevPositions, id: PlayerId, now: Vec2, alpha: f32) -> Ve
         // A jump over 200 units is a respawn: no blending.
         Some(p) if p.distance(now) < 200.0 => p.lerp(now, alpha),
         _ => now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bullet_overhead_is_heard_once_and_my_own_never() {
+        let mut world = World::new(3);
+        let me = world.add_player("me", false);
+        let head = Vec2::new(3000.0, world.map.ground_height(3000.0) + 600.0);
+        let s = world.soldier_mut(me).unwrap();
+        s.alive = true;
+        s.pos += head - s.head_center();
+        let mut app = App::new();
+        app.insert_resource(Sim(world)).insert_resource(LocalPlayer(me)).init_resource::<camera::Shake>().add_message::<NearMiss>().add_systems(Update, near_misses);
+        let mut heard = |from: Vec2, vel: Vec2| {
+            let mut count = 0;
+            for i in 0..20 {
+                let pos = from + vel * (kickback_sim::DT * i as f32);
+                app.world_mut().resource_mut::<Sim>().0.bullets = vec![kickback_sim::Bullet { id: 1, owner: 0, team: kickback_sim::Team::Red, kind: kickback_sim::WeaponKind::Rifle, pos, vel, damage: 1.0, life: 1.0, view_delay_ticks: 0 }];
+                app.update();
+                count += app.world_mut().resource_mut::<Messages<NearMiss>>().drain().count();
+            }
+            app.world_mut().resource_mut::<Sim>().0.bullets.clear();
+            app.update();
+            count
+        };
+        let fast = Vec2::new(-3000.0, 0.0);
+        assert_eq!(heard(head + Vec2::new(280.0, 60.0), fast), 1, "fired from close by, past my head");
+        assert_eq!(heard(head + Vec2::new(800.0, 250.0), fast), 1, "high overhead");
+        assert_eq!(heard(head + Vec2::new(-24.0, -6.0), fast), 0, "my own shot");
+        assert_eq!(heard(head + Vec2::new(800.0, 900.0), fast), 0, "out of earshot");
     }
 }

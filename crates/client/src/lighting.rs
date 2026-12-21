@@ -4,11 +4,13 @@ use bevy::{
     mesh::MeshVertexBufferLayoutRef,
     prelude::*,
     render::render_resource::{
-        AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, Extent3d, RenderPipelineDescriptor,
+        AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, Extent3d, RenderPipelineDescriptor,
         ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
     },
     shader::ShaderRef,
-    sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipeline, Material2dPlugin},
+    sprite_render::{
+        AlphaMode2d, ExtendedMaterial2d, Material2d, Material2dKey, Material2dPipeline, Material2dPlugin, MaterialExtension2d,
+    },
 };
 use kickback_sim::{Event, Team, WeaponKind, map::Map};
 
@@ -26,15 +28,19 @@ const SUN_DIR: Vec2 = Vec2::new(0.86, 0.5);
 /// A parachute flare burns this long, and the next one goes up this long after.
 const FLARE_LIFE: f32 = 14.0;
 const FLARE_GAP: f32 = 6.0;
+/// Between the parallax layers and the back walls. Light falls in full on what is in front of this depth.
+/// The sky and the far hills behind it only get the glow in the air.
+const WORLD_DEPTH: f32 = -50.0;
 
 pub struct LightingPlugin;
 
 impl Plugin for LightingPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "lighting.wesl");
-        app.add_plugins(Material2dPlugin::<LightMaterial>::default())
+        app.add_plugins((Material2dPlugin::<LightMaterial>::default(), Material2dPlugin::<PropMaterial>::default()))
             .add_message::<LightFlash>()
             .init_resource::<Flashes>()
+            .init_resource::<SceneLights>()
             .add_systems(Startup, spawn_light_layer)
             .add_systems(Update, collect_flashes)
             .add_systems(PostUpdate, draw_lights.before(TransformSystems::Propagate));
@@ -54,6 +60,20 @@ pub struct LightFlash {
 #[derive(Resource, Default)]
 struct Flashes(Vec<(LightFlash, f32)>);
 
+/// The lights of this frame: position, radius, colour. The soldier and terrain shaders light their edges and relief with them.
+#[derive(Resource, Default)]
+pub struct SceneLights(pub Vec<(Vec2, f32, Vec3)>);
+
+impl SceneLights {
+    /// The `N` lights that matter most at `at`, brightest first.
+    pub fn brightest<const N: usize>(&self, at: Vec2) -> [Option<(Vec2, f32, Vec3)>; N] {
+        let shine = |l: &(Vec2, f32, Vec3)| l.2.max_element() * l.1 / (l.1 + l.0.distance(at));
+        let mut lit = self.0.clone();
+        lit.sort_by(|a, b| shine(b).total_cmp(&shine(a)));
+        std::array::from_fn(|i| lit.get(i).copied())
+    }
+}
+
 #[derive(ShaderType, Clone)]
 struct LightData {
     /// Two per light: (x, y, radius, 0) and (r, g, b, 0).
@@ -67,13 +87,46 @@ struct LightData {
     sun: Vec4,
 }
 
+/// Vertex-coloured props that write depth, so the light pass takes them for the world and not for the sky behind them.
+pub type PropMaterial = ExtendedMaterial2d<ColorMaterial, WritesDepth>;
+
+#[derive(AsBindGroup, TypePath, Clone, Default)]
+pub struct WritesDepth {}
+
+impl MaterialExtension2d for WritesDepth {
+    fn specialize(
+        _pipeline: &Material2dPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: Material2dKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.depth_stencil.as_mut().expect("2D meshes test depth").depth_write_enabled = Some(true);
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Hash, Eq, PartialEq)]
+struct LightKey {
+    air: bool,
+}
+
+impl From<&LightMaterial> for LightKey {
+    fn from(m: &LightMaterial) -> LightKey {
+        LightKey { air: m.air }
+    }
+}
+
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
+#[bind_group_data(LightKey)]
 struct LightMaterial {
     #[uniform(0)]
     data: LightData,
     #[texture(1)]
     #[sampler(2)]
     solid: Handle<Image>,
+    /// The pass for the sky and the far hills.
+    air: bool,
 }
 
 impl Material2d for LightMaterial {
@@ -85,12 +138,23 @@ impl Material2d for LightMaterial {
         AlphaMode2d::Blend
     }
 
+    // Drawn over the world, below the fx glows, so flashes are not lit twice.
+    fn depth_bias(&self) -> f32 {
+        z::LIGHTS - 0.5 - WORLD_DEPTH
+    }
+
     fn specialize(
         _pipeline: &Material2dPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
-        _key: Material2dKey<Self>,
+        key: Material2dKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        // Each pixel gets one pass: the air pass where nothing stands in front of the far layers, the world pass elsewhere.
+        if key.bind_group_data.air {
+            descriptor.fragment.as_mut().expect("has a fragment shader").shader_defs.push("AIR".into());
+        } else {
+            descriptor.depth_stencil.as_mut().expect("2D meshes test depth").depth_compare = Some(CompareFunction::Less);
+        }
         // scene * (1 + light - shadow): lights brighten and tint what is there, alpha darkens it.
         if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets[0].as_mut()) {
             target.blend = Some(BlendState {
@@ -136,13 +200,15 @@ fn spawn_light_layer(
     );
     image.sampler = ImageSampler::linear();
     let solid = images.add(image);
-    commands.spawn((
-        LightLayer,
-        Mesh2d(meshes.add(Rectangle::new(4000.0, 4000.0))),
-        MeshMaterial2d(materials.add(LightMaterial { data, solid })),
-        // Below the fx glows, so flashes are not lit twice.
-        Transform::from_xyz(0.0, 0.0, z::LIGHTS - 0.5),
-    ));
+    let mesh = meshes.add(Rectangle::new(6000.0, 6000.0));
+    for air in [false, true] {
+        commands.spawn((
+            LightLayer,
+            Mesh2d(mesh.clone()),
+            MeshMaterial2d(materials.add(LightMaterial { data: data.clone(), solid: solid.clone(), air })),
+            Transform::from_xyz(0.0, 0.0, WORLD_DEPTH),
+        ));
+    }
 }
 
 fn collect_flashes(
@@ -195,7 +261,8 @@ fn draw_lights(
     weather: Res<Weather>,
     time: Res<Time>,
     camera: Single<&Transform, With<MainCamera>>,
-    layer: Single<(&mut Transform, &MeshMaterial2d<LightMaterial>), (With<LightLayer>, Without<MainCamera>)>,
+    mut layers: Query<(&mut Transform, &MeshMaterial2d<LightMaterial>), (With<LightLayer>, Without<MainCamera>)>,
+    mut scene: ResMut<SceneLights>,
     mut materials: ResMut<Assets<LightMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut built: Local<Option<(Vec2, u64, u32)>>,
@@ -203,10 +270,8 @@ fn draw_lights(
     mut flare: Local<Option<(Vec2, f32)>>,
     dot: Single<(&mut Transform, &mut Visibility), (With<FlareDot>, Without<MainCamera>, Without<LightLayer>)>,
 ) {
-    let (mut transform, material) = layer.into_inner();
     let center = camera.translation.truncate();
-    transform.translation = center.extend(z::LIGHTS - 0.5);
-    let night = &daylight.night;
+    let night = daylight.night;
 
     // (pos, radius, colour, casts shadows)
     let mut lights: Vec<(Vec2, f32, LinearRgba, bool)> = Vec::new();
@@ -219,7 +284,7 @@ fn draw_lights(
     }
     let (launch, age) = (*launch, *age);
     let (mut dot_at, mut dot_shown) = dot.into_inner();
-    let burning = *night > 0.45 && age < FLARE_LIFE;
+    let burning = night > 0.45 && age < FLARE_LIFE;
     dot_shown.set_if_neq(if burning { Visibility::Inherited } else { Visibility::Hidden });
     if burning {
         let pos = launch + Vec2::new(14.0 * age + 30.0 * (age * 0.9).sin(), -32.0 * age);
@@ -258,22 +323,30 @@ fn draw_lights(
 
     let corner = ((center - Vec2::new(OCC_W as f32, OCC_H as f32) * OCC_CELL / 2.0) / OCC_CELL).floor() * OCC_CELL;
     let map = &sim.0.map;
-    let Some(mut material) = materials.get_mut(&material.0) else { return };
-    if *built != Some((corner, map.seed, map.revision))
-        && let Some(mut image) = images.get_mut(&material.solid)
-    {
-        *built = Some((corner, map.seed, map.revision));
-        image.data = Some(solid_cells(map, corner));
+    let w = weather.0;
+    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - 0.3 * w.snow) * (1.0 - 0.4 * w.dust) * (1.0 - night) * (1.0 + 0.3 * daylight.day);
+    scene.0 = lights.iter().map(|&(pos, radius, c, _)| (pos, radius, Vec3::new(c.red, c.green, c.blue))).collect();
+    for (mut transform, material) in &mut layers {
+        transform.translation = center.extend(WORLD_DEPTH);
+        let Some(mut material) = materials.get_mut(&material.0) else { continue };
+        if *built != Some((corner, map.seed, map.revision))
+            && let Some(mut image) = images.get_mut(&material.solid)
+        {
+            *built = Some((corner, map.seed, map.revision));
+            image.data = Some(solid_cells(map, corner));
+        }
+        fill(&mut material.data, &lights, shadowed, center, corner, map, sun, night);
     }
-    let data = &mut material.data;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill(data: &mut LightData, lights: &[(Vec2, f32, LinearRgba, bool)], shadowed: usize, center: Vec2, corner: Vec2, map: &Map, sun: f32, night: f32) {
     for (i, (pos, radius, color, _)) in lights.iter().enumerate() {
         data.lights[i * 2] = pos.extend(*radius).extend(0.0);
         data.lights[i * 2 + 1] = color.to_vec4().with_w(0.0);
     }
-    let w = weather.0;
-    let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - 0.3 * w.snow) * (1.0 - 0.4 * w.dust) * (1.0 - *night) * (1.0 + 0.3 * daylight.day);
     data.solid = corner.extend(OCC_W as f32 * OCC_CELL).extend(OCC_H as f32 * OCC_CELL);
-    data.sun = SUN_DIR.normalize().extend(sun).extend(*night);
+    data.sun = SUN_DIR.normalize().extend(sun).extend(night);
     let start = center.x - (GROUND_SAMPLES / 2) as f32 * map.ground_step;
     for i in 0..GROUND_SAMPLES {
         data.ground[i / 4][i % 4] = map.ground_height(start + i as f32 * map.ground_step);

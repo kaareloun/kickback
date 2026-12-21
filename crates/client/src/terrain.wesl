@@ -9,7 +9,6 @@ import bevy_render::color_operations::linear_rgb_to_oklab;
 
 // Must match GRASS_OVERHANG in terrain.rs.
 const GRASS: f32 = 7.0;
-const RIM: vec3<f32> = vec3<f32>(0.95, 0.62, 0.38);
 // Cool sky seen in wet surfaces.
 const SHEEN: vec3<f32> = vec3<f32>(0.30, 0.36, 0.46);
 
@@ -19,7 +18,27 @@ const SHEEN: vec3<f32> = vec3<f32>(0.30, 0.36, 0.46);
 // The map's biomes, see Biomes in weather.rs: the share of each biome (autumn, winter, steppe, marsh) in the end,
 // middle and centre bands, the band edges, then what falls and the fog in each biome now.
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var<uniform> biome: array<vec4<f32>, 6>;
+// The brightest lights near the camera, two each: (x, y, radius, 0) and the colour. Last the colour of the sun or moon.
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var<uniform> lights: array<vec4<f32>, 9>;
 const SNOW: vec3<f32> = vec3<f32>(0.42, 0.44, 0.5);
+
+// The sun or the moon on edges that face it.
+fn rim_light() -> vec3<f32> {
+    return lights[8].rgb * 0.76;
+}
+
+// Light from flashes and lamps on the bumps of a surface. `slope` points out of the bumps, across the wall.
+fn relief(p: vec2<f32>, slope: vec2<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let l = lights[i * 2u];
+        let to = l.xy - p;
+        let d = length(to);
+        let near = clamp(1.0 - d / max(l.z, 1.0), 0.0, 1.0);
+        sum += lights[i * 2u + 1u].rgb * near * near * clamp(dot(slope, to / max(d, 1.0)), -0.6, 1.2);
+    }
+    return sum;
+}
 
 // Share of each biome at world x. Must match kickback_sim::biome.
 fn biomes(x: f32) -> vec4<f32> {
@@ -166,7 +185,7 @@ fn ground_color(p: vec2<f32>, d: f32, b: vec4<f32>) -> vec3<f32> {
     }
 
     // Rim light where the surface meets the sky.
-    col += RIM * 0.06 * (1.0 - smoothstep(0.0, 2.5, d));
+    col += rim_light() * 0.06 * (1.0 - smoothstep(0.0, 2.5, d));
 
     // Rain soaks the top soil: darker mud with a glossy skin and wet stones that catch the sky.
     let w = wetness(b) * (1.0 - smoothstep(10.0, 90.0, d));
@@ -199,7 +218,7 @@ fn grass(p: vec2<f32>, d: f32, b: vec4<f32>) -> vec3<f32> {
     // Snow drifts a little above the ground line, in soft humps.
     let drift = b.y * (1.5 + 2.0 * noise(vec2<f32>(p.x * 0.04, 2.0)));
     if up < drift {
-        return SNOW * (0.95 + 0.25 * up / max(drift, 0.001)) + RIM * 0.1 * (1.0 - smoothstep(0.0, 1.0, drift - up));
+        return SNOW * (0.95 + 0.25 * up / max(drift, 0.001)) + rim_light() * 0.1 * (1.0 - smoothstep(0.0, 1.0, drift - up));
     }
     if up > blade {
         discard;
@@ -208,7 +227,7 @@ fn grass(p: vec2<f32>, d: f32, b: vec4<f32>) -> vec3<f32> {
     var c = mix(vec3<f32>(0.030, 0.040, 0.015), vec3<f32>(0.11, 0.085, 0.035), dry);
     c = by_biome(b, c, mix(c, SNOW * 0.5, 0.5), mix(vec3<f32>(0.12, 0.085, 0.035), vec3<f32>(0.2, 0.15, 0.07), dry), mix(vec3<f32>(0.02, 0.045, 0.014), vec3<f32>(0.06, 0.07, 0.025), dry));
     c *= 0.6 + 0.6 * (up / GRASS);
-    c += RIM * 0.12 * (1.0 - smoothstep(0.0, 1.5, blade - up));
+    c += rim_light() * 0.12 * (1.0 - smoothstep(0.0, 1.5, blade - up));
     let w = wetness(b);
     c = mix(c, c * vec3<f32>(0.7, 0.85, 0.7), w) + SHEEN * 0.05 * w * (1.0 - smoothstep(0.0, 1.5, blade - up));
     return c;
@@ -254,7 +273,7 @@ fn platform_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
     if d < 4.0 {
         col = vec3<f32>(0.040, 0.042, 0.046) * (0.85 + 0.3 * noise(p * vec2<f32>(0.2, 2.0)));
         col *= 1.0 - 0.5 * smoothstep(2.8, 4.0, d);
-        col += RIM * 0.10 * (1.0 - smoothstep(0.0, 1.4, d));
+        col += rim_light() * 0.10 * (1.0 - smoothstep(0.0, 1.4, d));
     }
 
     // Ambient occlusion along the sides and bottom, not the sky-lit top.
@@ -281,7 +300,6 @@ fn platform_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
 const STOREY: f32 = 210.0;
 const WINDOW_EVERY: f32 = 150.0;
 const WINDOW: vec4<f32> = vec4<f32>(50.0, 85.0, 100.0, 165.0);
-const DAYLIGHT: vec3<f32> = vec3<f32>(0.95, 0.55, 0.30);
 
 // `d` is the height over the ground floor, `lx` the distance from the left wall.
 fn interior_color(p: vec2<f32>, d: f32, lx: f32) -> vec3<f32> {
@@ -336,7 +354,7 @@ fn interior_color(p: vec2<f32>, d: f32, lx: f32) -> vec3<f32> {
 
     if in_window {
         col = vec3<f32>(0.030, 0.020, 0.013) * (0.8 + 0.4 * noise(p * vec2<f32>(0.1, 0.6)));
-        col += DAYLIGHT * 0.05 * (1.0 - smoothstep(0.0, 1.5, frame));
+        col += rim_light() * 0.05 * (1.0 - smoothstep(0.0, 1.5, frame));
     }
 
     // Soot climbs from each floor, the top of each room is dark.
@@ -347,11 +365,11 @@ fn interior_color(p: vec2<f32>, d: f32, lx: f32) -> vec3<f32> {
         let sx = wx + drop * 0.45;
         let edge = min(sx - WINDOW.x, WINDOW.z - sx);
         let shaft = smoothstep(-4.0, 8.0, edge) * (1.0 - smoothstep(0.0, 95.0, drop));
-        col += DAYLIGHT * 0.035 * shaft * step(30.0, lx);
+        col += rim_light() * 0.035 * shaft * step(30.0, lx);
     }
     // Light from each window spreads round it.
     let glow = length(vec2<f32>(wx - 75.0, (sd - 125.0) * 1.3));
-    col += DAYLIGHT * 0.022 * (1.0 - smoothstep(30.0, 110.0, glow)) * step(30.0, lx);
+    col += rim_light() * 0.022 * (1.0 - smoothstep(30.0, 110.0, glow)) * step(30.0, lx);
     return col * 0.9;
 }
 
@@ -375,7 +393,7 @@ fn wood_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
     col *= mix(0.4, 1.0, smoothstep(0.2, 1.0, min(jx, joint_every - jx)));
     let nail = length(vec2<f32>(min(jx, joint_every - jx) - 3.0, plank - 4.5));
     if nail < 0.8 {
-        col = vec3<f32>(0.05, 0.045, 0.04) + RIM * 0.03;
+        col = vec3<f32>(0.05, 0.045, 0.04) + rim_light() * 0.03;
     }
     // Weathered silver-grey on the upper side of each board.
     col = mix(col, vec3<f32>(0.085, 0.08, 0.072) * tone, 0.25 * smoothstep(5.0, 9.0, plank) * noise(p * vec2<f32>(0.03, 0.4)));
@@ -385,7 +403,7 @@ fn wood_color(p: vec2<f32>, d: f32, e: f32) -> vec3<f32> {
         col = vec3<f32>(0.07, 0.045, 0.026) * (0.8 + 0.3 * noise(p * 0.3));
     }
     col *= mix(1.0, 0.6, smoothstep(0.0, 60.0, d));
-    col += RIM * 0.06 * (1.0 - smoothstep(0.0, 1.5, d));
+    col += rim_light() * 0.06 * (1.0 - smoothstep(0.0, 1.5, d));
     return col;
 }
 
@@ -440,6 +458,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             rgb = battered(rgb, p, d, level);
         }
     }
+    // Brighter means higher: its slope on screen stands in for the bumps.
+    let height = dot(rgb, vec3<f32>(0.4, 0.4, 0.2));
+    let slope = -vec2<f32>(dpdx(height), -dpdy(height)) / (height + 0.012);
+    rgb = max(rgb * (1.0 + relief(p, clamp(slope * 2.5, vec2<f32>(-1.0), vec2<f32>(1.0)))), vec3<f32>(0.0));
     var color = vec4<f32>(rgb, 1.0);
 
 @if(TONEMAP_IN_SHADER)

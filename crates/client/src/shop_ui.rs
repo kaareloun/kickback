@@ -122,9 +122,9 @@ fn demo(mut open: ResMut<ShopOpen>, mut tab: ResMut<Tab>, mut sim: ResMut<Sim>, 
 fn backdrop(alpha: f32) -> BackgroundGradient {
     // Dark behind the panel on the left, clear on the right, so the game stays in view.
     BackgroundGradient::from(LinearGradient::to_right(vec![
-        ColorStop::percent(SHADE.with_alpha(0.88 * alpha), 0.0),
-        ColorStop::percent(SHADE.with_alpha(0.72 * alpha), 45.0),
-        ColorStop::percent(SHADE.with_alpha(0.0), 80.0),
+        ColorStop::percent(SHADE.with_alpha(0.92 * alpha), 0.0),
+        ColorStop::percent(SHADE.with_alpha(0.84 * alpha), 60.0),
+        ColorStop::percent(SHADE.with_alpha(0.0), 88.0),
     ]))
 }
 
@@ -428,7 +428,7 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
             section_head(p, "PRIMARY", "FREE   1 TO 0, MINUS", accent, true);
             for (&kind, (_, key)) in WeaponKind::PRIMARIES.iter().zip(PICK_KEYS) {
                 let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
-                weapon_row(p, kind, key.to_string(), owned(kind), pick, "FREE".into(), accent, top);
+                weapon_row(p, kind, key.to_string(), owned(kind), pick, accent, top);
             }
         });
         p.spawn(column()).with_children(|p| {
@@ -436,7 +436,7 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
             let sidearms = WeaponKind::SECONDARIES;
             for (n, &kind) in sidearms.iter().enumerate() {
                 let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
-                weapon_row(p, kind, format!("S{}", n + 1), owned(kind), pick, "FREE".into(), accent, top);
+                weapon_row(p, kind, format!("S{}", n + 1), owned(kind), pick, accent, top);
             }
             p.spawn(Node { height: px(22), ..default() });
             section_head(p, "SPREE REWARD", "KILLS AND CAPTURES EARN POINTS", GOLD, false);
@@ -454,7 +454,7 @@ fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
 }
 
 fn column() -> Node {
-    Node { flex_grow: 1.0, flex_basis: px(0), flex_direction: FlexDirection::Column, row_gap: px(2), ..default() }
+    Node { flex_grow: 1.0, flex_basis: px(0), min_width: px(0), flex_direction: FlexDirection::Column, row_gap: px(2), ..default() }
 }
 
 /// A section title on a dark plate, with its accent line on top. Free sections show the stat column names.
@@ -467,9 +467,10 @@ fn section_head(p: &mut ChildSpawnerCommands, title: &str, keys: &str, accent: C
     .with_children(|p| {
         p.spawn((text(title, 15.0, INK), LetterSpacing::Px(3.0), TextLayout::no_wrap()));
         p.spawn((caps(keys, 10.0, DIM), TextLayout::no_wrap(), Node { flex_grow: 1.0, ..default() }));
-        p.spawn((Node { width: px(64), ..default() }, caps(if stats { "COST" } else { "" }, 10.0, DIM)));
-        for label in ["DMG", "RATE", "MAG"] {
-            p.spawn((Node { width: px(52), ..default() }, caps(if stats { label } else { "" }, 10.0, DIM)));
+        if stats {
+            for label in ["DMG", "RATE", "MAG"] {
+                p.spawn((Node { width: px(52), ..default() }, caps(label, 10.0, DIM)));
+            }
         }
     });
 }
@@ -498,14 +499,15 @@ fn shop_row<'a>(p: &'a mut ChildSpawnerCommands, owned: bool, pick: Option<Actio
 }
 
 #[allow(clippy::too_many_arguments)]
-fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, key: String, owned: bool, pick: Option<Action>, cost: String, accent: Color, top: [f32; 3]) {
+fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, key: String, owned: bool, pick: Option<Action>, accent: Color, top: [f32; 3]) {
     let stats = kind.stats();
     let ink = if owned || pick.is_some() { INK } else { DIM };
     shop_row(p, owned, pick, accent).with_children(|p| {
         p.spawn((Node { width: px(28), ..default() }, children![keycap(&key, DIM)]));
-        p.spawn((Node { flex_grow: 1.0, ..default() }, text(stats.name, 17.0, ink), TextLayout::no_wrap()));
-        let cost_color = if owned { ink } else if cost == "FREE" { DIM } else { accent.with_alpha(if pick.is_some() { 1.0 } else { 0.4 }) };
-        p.spawn((Node { width: px(64), ..default() }, caps(if owned { "IN KIT".to_string() } else { cost }, 11.0, cost_color)));
+        p.spawn(Node { flex_grow: 1.0, flex_basis: px(0), min_width: px(0), flex_direction: FlexDirection::Column, ..default() }).with_children(|p| {
+            p.spawn((text(stats.name, 17.0, ink), TextLayout::no_wrap()));
+            p.spawn((text(stats.note, 10.0, DIM), TextLayout::no_wrap()));
+        });
         for (value, max) in bars(&stats).into_iter().zip(top) {
             p.spawn((Node { width: px(52), height: px(3), ..default() }, BackgroundColor(FAINT))).with_child((
                 Node { width: percent((value / max).max(0.06) * 100.0), height: percent(100), ..default() },
