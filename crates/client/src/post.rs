@@ -4,18 +4,22 @@ use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::core_pipeline::{Core2d, Core2dSystems};
 use bevy::ecs::schedule::{ScheduleConfigs, ScheduleLabel};
 use bevy::ecs::system::BoxedSystem;
+use bevy::math::vec4;
 use bevy::prelude::*;
 use bevy::render::extract_component::ExtractComponent;
 use bevy::render::RenderApp;
 use bevy::render::render_resource::ShaderType;
 use bevy::shader::ShaderRef;
 use kickback_sim::Event;
+use kickback_sim::place::Place;
 use kickback_sim::grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS};
 
-use crate::{LocalPlayer, Sim, SimEvent, Suppression, camera::MainCamera, graphics::Graphics, weather::Daylight};
+use crate::{LocalPlayer, Sim, SimEvent, Suppression, camera::MainCamera, graphics::Graphics, lighting::Heat, weather::Daylight};
 
 const DAMAGE_DECAY: f32 = 2.2;
 const DEATH_RATE: f32 = 6.0;
+/// Seconds the picture takes to open from black after a spawn.
+const ARRIVE_SECONDS: f32 = 0.55;
 const SMOKE_RATE: f32 = 4.0;
 // Must match the sun in background.wesl.
 const CAM_REF_Y: f32 = 200.0;
@@ -25,6 +29,8 @@ const DAY_SUN_RISE: f32 = 260.0;
 /// Seconds the air shimmers over a blast.
 const HEAT_SECONDS: f32 = 3.0;
 const HEAT_RADIUS: f32 = 190.0;
+/// Fires and hot barrels on screen that shimmer. Must match post.wesl.
+const HAZE: usize = 6;
 
 /// Gameplay inputs for the screen pass.
 #[derive(Resource, Default)]
@@ -40,6 +46,8 @@ pub struct PostFx {
     pub smoke: f32,
     /// 1 at an artillery strike, fading: the screen burns out white.
     pub whiteout: f32,
+    /// 1 at a spawn, fading: the picture opens from black.
+    pub arrive: f32,
     /// Recent blasts: world position and age.
     heat: Vec<(Vec2, f32, f32)>,
 }
@@ -67,8 +75,14 @@ struct PostSettings {
     day: f32,
     night: f32,
     dawn: f32,
+    arrive: f32,
+    /// The film stock of the battlefield: shadow tint and contrast, highlight tint and saturation. See `mood`.
+    shadows: Vec4,
+    highlights: Vec4,
     /// Up to four hot spots: uv, radius in uv height, strength.
     heat: [Vec4; 4],
+    /// Fires and hot barrels: uv, radius in uv height, strength.
+    haze: [Vec4; HAZE],
 }
 
 impl FullscreenMaterial for PostSettings {
@@ -93,7 +107,8 @@ impl Plugin for PostPlugin {
         embedded_asset!(app, "post.wesl");
         app.add_plugins(FullscreenMaterialPlugin::<PostSettings>::default())
             .init_resource::<PostFx>()
-            .add_systems(Update, (update_fx, attach, sync).chain());
+            .add_systems(Update, (update_fx, attach).chain())
+            .add_systems(PostUpdate, sync);
     }
 }
 
@@ -107,12 +122,14 @@ fn update_fx(
     let dt = time.delta_secs();
     fx.damage = (fx.damage - DAMAGE_DECAY * dt).max(0.0);
     fx.whiteout = (fx.whiteout - dt / 1.6).max(0.0);
+    fx.arrive = (fx.arrive - dt / ARRIVE_SECONDS).max(0.0);
     for h in &mut fx.heat {
         h.1 += dt;
     }
     fx.heat.retain(|h| h.1 < HEAT_SECONDS);
     for SimEvent(event) in events.read() {
         match event {
+            Event::Spawned { id, .. } if *id == me.0 => (fx.arrive, fx.dead, fx.damage) = (1.0, 0.0, 0.0),
             Event::Explosion { pos, .. } => fx.heat.push((*pos, 0.0, HEAT_RADIUS)),
             Event::StrikeLanded { pos } => {
                 fx.heat.push((*pos, 0.0, HEAT_RADIUS * 4.0));
@@ -150,8 +167,32 @@ fn attach(mut commands: Commands, cameras: Query<Entity, (With<MainCamera>, With
     }
 }
 
+/// Tints and contrast that give each battlefield its own light at any hour.
+fn mood(place: Place) -> (Vec4, Vec4) {
+    match place {
+        // Dry gold grass and long warm light.
+        Place::Hill => (vec4(0.012, 0.004, -0.012, 0.3), vec4(0.03, 0.016, -0.03, 1.16)),
+        // Teal streets, amber windows.
+        Place::OldTown => (vec4(-0.02, 0.008, 0.02, 0.34), vec4(0.034, 0.01, -0.03, 1.18)),
+        // Cold, drained mud.
+        Place::Trenches => (vec4(-0.004, 0.01, -0.004, 0.36), vec4(0.008, 0.012, -0.014, 0.94)),
+        // Steel and concrete.
+        Place::HighRise => (vec4(-0.02, -0.002, 0.026, 0.36), vec4(0.0, 0.006, 0.012, 1.02)),
+        // Lavender shade, candle light.
+        Place::Village => (vec4(0.004, -0.003, 0.014, 0.3), vec4(0.034, 0.014, -0.022, 1.12)),
+        // Green river water.
+        Place::Bridges => (vec4(-0.018, 0.014, 0.01, 0.32), vec4(0.014, 0.018, -0.008, 1.1)),
+        // Coal smoke: brown shade under a rust sky.
+        Place::Yard => (vec4(0.006, 0.0, -0.004, 0.36), vec4(0.036, 0.008, -0.034, 1.08)),
+        // Thin mountain air: blue shade, clean pale light.
+        Place::Dam => (vec4(-0.022, 0.004, 0.028, 0.3), vec4(0.006, 0.012, 0.004, 1.06)),
+    }
+}
+
 fn sync(
     fx: Res<PostFx>,
+    sim: Res<Sim>,
+    hot: Res<Heat>,
     sup: Res<Suppression>,
     time: Res<Time>,
     graphics: Res<Graphics>,
@@ -170,7 +211,17 @@ fn sync(
         let uv = to_uv(*pos - cam);
         *slot = Vec4::new(uv.x, uv.y, radius / size.y, 1.0 - age / HEAT_SECONDS);
     }
+    let mut haze = [Vec4::ZERO; HAZE];
+    if *graphics != Graphics::Low {
+        let near = hot.0.iter().filter(|(p, _, _)| ((*p - cam).abs() * 2.0).cmplt(size + 200.0).all());
+        for (slot, &(pos, radius, power)) in haze.iter_mut().zip(near) {
+            let uv = to_uv(pos - cam);
+            *slot = Vec4::new(uv.x, uv.y, radius / size.y, power);
+        }
+    }
+    let (shadows, highlights) = mood(Place::of(sim.0.map.seed));
     for mut s in &mut settings {
+        (s.shadows, s.highlights, s.haze) = (shadows, highlights, haze);
         s.cinematic = (*graphics == Graphics::Ultra) as u8 as f32;
         s.whiteout = fx.whiteout;
         s.sun = to_uv(sun);
@@ -187,5 +238,6 @@ fn sync(
         s.day = daylight.day;
         s.night = daylight.night;
         s.dawn = daylight.dawn;
+        s.arrive = fx.arrive;
     }
 }

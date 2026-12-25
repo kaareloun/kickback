@@ -30,6 +30,11 @@ fn solid(p: vec2<f32>) -> f32 {
     return textureSampleLevel(solid_tex, solid_smp, uv, 0.0).r;
 }
 
+fn l_power(i: u32) -> f32 {
+    let c = data.lights[i * 2u + 1u].rgb;
+    return max(c.r, max(c.g, c.b));
+}
+
 // Share of light that gets from p to l. The first steps are skipped, so the lit face of a wall stays lit.
 fn reach(p: vec2<f32>, l: vec2<f32>) -> f32 {
     let d = l - p;
@@ -75,8 +80,19 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let fall = window / (1.0 + 6.0 * d * d);
         let light_depth = max(ground_at(l.x) - l.y, 0.0);
         var shade = exp(-max(depth - light_depth, 0.0) / SKIN);
+        // A beam: full in the middle, soft at its edge. Close to the lamp it spills all round.
+        let half_width = data.lights[i * 2u + 1u].w;
+        if half_width > 0.0 {
+            let to = (p - l.xy) / max(d * l.z, 1.0);
+            let off = acos(clamp(dot(to, vec2(cos(l.w), sin(l.w))), -1.0, 1.0));
+            shade *= max(1.0 - smoothstep(half_width * 0.65, half_width * 1.2, off), 0.25 * exp(-d * l.z / 30.0));
+            if shade < 0.004 {
+                continue;
+            }
+        }
 @if(!AIR)
-        if f32(i) < data.info.w {
+        // Tracing is the costly part; skip it where the light is too weak to show its shadows.
+        if f32(i) < data.info.w && fall * shade * l_power(i) > 0.02 {
             shade *= reach(p, l.xy);
         }
 @if(AIR)
@@ -84,11 +100,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         shade *= mix(0.07, 0.5, smoothstep(300.0, 1600.0, l.z));
         sum += data.lights[i * 2u + 1u].rgb * fall * shade;
     }
+    // Many lights at one spot do not add up without end, or a soldier by a fire would burn out white.
+    sum /= 1.0 + 0.16 * max(sum.r, max(sum.g, sum.b));
     // Sun shadows lie on the ground and what stands on it, not on the sky and far hills.
     var dark = 0.0;
 @if(!AIR)
     if data.sun.z > 0.0 {
-        let near_ground = exp(-abs(depth) / 160.0);
+        // It ends just under the ground line, or every hump would throw stripes down into the earth.
+        let near_ground = exp(-max(-depth / 160.0, depth / 14.0));
         dark = data.sun.z * near_ground * sun_shade(p, depth);
     }
     // Night darkens and cools everything the lights do not reach. The sky has its own night colours.

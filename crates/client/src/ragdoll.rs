@@ -7,6 +7,7 @@ use bevy::sprite_render::AlphaMode2d;
 use fastrand::f32 as rand;
 use kickback_sim::{Cause, Event, HitZone, Map, PlayerId, Team, WeaponKind};
 
+use crate::guns::GunArt;
 use crate::soldier_view::{SoldierArt, SoldierPose, SoldierRig};
 use crate::{Sim, SimEvent, z};
 
@@ -119,6 +120,8 @@ struct Pool {
 struct Ragdoll {
     serial: u64,
     victim: PlayerId,
+    /// Where the simulation has the body. It only moves when a teammate drags it.
+    body: Option<Vec2>,
     facing: f32,
     pts: Vec<Pt>,
     links: Vec<Link>,
@@ -167,6 +170,7 @@ fn spawn_ragdolls(
     mut events: MessageReader<SimEvent>,
     sim: Res<Sim>,
     art: Option<Res<SoldierArt>>,
+    (mut guns, mut meshes): (ResMut<GunArt>, ResMut<Assets<Mesh>>),
     gore: Res<GoreArt>,
     rigs: Query<(&SoldierRig, &SoldierPose)>,
     ragdolls: Query<(Entity, &Ragdoll)>,
@@ -198,7 +202,7 @@ fn spawn_ragdolls(
             commands.entity(live.swap_remove(i).0).despawn();
         }
         *serial += 1;
-        let kill = Kill { victim, weapon, cause, zone, vel, range, hits, team: soldier.team, gun: soldier.weapon.kind };
+        let kill = Kill { victim, weapon, cause, zone, vel, range, hits, team: soldier.team, gun: soldier.weapon.kind, gun_mesh: guns.whole(&mut meshes, (soldier.weapon.kind, soldier.weapon.mods)) };
         let root = build(&mut commands, &art, &gore, pose, &kill, *serial, &mut budget);
         live.push((root, *serial));
     }
@@ -214,6 +218,7 @@ struct Kill {
     hits: Vec<Hit>,
     team: Team,
     gun: WeaponKind,
+    gun_mesh: Handle<Mesh>,
 }
 
 fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &SoldierPose, kill: &Kill, serial: u64, budget: &mut usize) -> Entity {
@@ -301,7 +306,7 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     parts.push(part(&team.torso, HIPS, HIPS, NECK, vec2(0.0, 10.5), false));
     parts.push(part(&team.head, NECK, NECK, HEAD, vec2(0.6, 6.0), false));
     parts.extend(limbs(0, false));
-    parts.push(part(&art.guns[kill.gun as usize], BUTT, BUTT, MUZZLE, Vec2::X, false));
+    parts.push(part(&kill.gun_mesh, BUTT, BUTT, MUZZLE, Vec2::X, false));
     parts.extend(arm(0, false));
 
     // Velocity: the soldier's own motion plus a push along the killing shot. A bullet does not throw a body:
@@ -320,6 +325,8 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
         None => match kill.cause {
             Some(Cause::Artillery) => 640.0,
             Some(Cause::Grenade) => 480.0,
+            Some(Cause::Butt) => 190.0,
+            Some(Cause::Knife) => 40.0,
             _ => 0.0,
         },
     };
@@ -353,6 +360,7 @@ fn build(commands: &mut Commands, art: &SoldierArt, gore: &GoreArt, pose: &Soldi
     let mut rd = Ragdoll {
         serial,
         victim: kill.victim,
+        body: None,
         facing: f,
         pts,
         links,
@@ -553,7 +561,16 @@ fn step_ragdolls(
         // The body stays while the soldier is dead, so teammates can find it to revive.
         // It fades when they stand up again or the next round starts.
         match sim.0.soldier(rd.victim) {
-            Some(s) if !s.alive => rd.age = rd.age.min(STAY),
+            Some(s) if !s.alive => {
+                rd.age = rd.age.min(STAY);
+                let moved = rd.body.map_or(0.0, |b| s.pos.x - b.x);
+                rd.body = Some(s.pos);
+                if moved.abs() > 0.05 && moved.abs() < 40.0 {
+                    rd.asleep = false;
+                    rd.still = 0.0;
+                    rd.haul(s.pos + Vec2::Y * 8.0);
+                }
+            }
             Some(_) => rd.age = rd.age.max(STAY),
             None => {}
         }
@@ -617,6 +634,16 @@ fn draw(rd: &Ragdoll, set: &mut impl FnMut(Entity, Transform)) {
 }
 
 impl Ragdoll {
+    /// Pulls the shoulders to the hands of who drags the body. The rest trails behind.
+    fn haul(&mut self, to: Vec2) {
+        for i in [3, 4] {
+            let pt = &mut self.pts[i];
+            let step = ((to - pt.p) * 0.35).clamp_length_max(9.0);
+            pt.p += step;
+            pt.prev = pt.p;
+        }
+    }
+
     fn step(&mut self, map: &Map) {
         let g = Vec2::new(0.0, -GRAVITY * STEP * STEP);
         for pt in &mut self.pts {
@@ -676,7 +703,8 @@ fn collide(map: &Map, pt: &mut Pt) {
     if pt.p.y < ground {
         pt.p.y = ground + 0.5;
     }
-    let Some((push, n)) = map.push_out_circle(pt.p, pt.r) else { return };
+    let deck = map.deck_under(pt.p.x, pt.prev.y).filter(|y| pt.p.y < y + pt.r).map(|y| (Vec2::Y * (y + pt.r - pt.p.y), Vec2::Y));
+    let Some((push, n)) = map.push_out_circle(pt.p, pt.r).or(deck) else { return };
     let v = pt.p - pt.prev;
     pt.p += push;
     let vn = v.dot(n);
@@ -717,7 +745,7 @@ fn update_pool(
     if rd.pool.is_none() && rd.age > 0.5 {
         let pt = rd.pts[rd.pool_at];
         if pt.vel().length() < 40.0
-            && let Some(hit) = map.raycast(pt.p + Vec2::Y * 2.0, pt.p - Vec2::Y * (pt.r + 14.0))
+            && let Some(hit) = map.floor_ray(pt.p + Vec2::Y * 2.0, pt.p - Vec2::Y * (pt.r + 14.0))
             && hit.normal.y > 0.5
         {
             let root_z = z::SPLATS + 2.0 + (rd.serial % MAX_RAGDOLLS as u64) as f32 * 0.35;
@@ -776,7 +804,7 @@ fn update_drips(mut commands: Commands, time: Res<Time>, sim: Res<Sim>, mut drip
         let next = pos + d.vel * dt;
         let ground = map.ground_height(next.x);
         let hit = map
-            .raycast(pos, next)
+            .floor_ray(pos, next)
             .map(|h| (h.point, h.normal))
             .or_else(|| (next.y < ground).then(|| (vec2(next.x, ground), Vec2::Y)));
         let speed = d.vel.length();

@@ -17,14 +17,13 @@ pub(crate) fn flight_time(dist: f32, speed: f32) -> Option<f32> {
 const BULLET_DENT: f32 = 4.0;
 /// Long enough for a bullet shot straight up to come back down.
 const BULLET_LIFE: f32 = 20.0;
-const BLEED_SECONDS: f32 = 3.0;
+pub(crate) const BLEED_SECONDS: f32 = 3.0;
 const BLEED_DPS: f32 = 4.0;
 const BLEED_EVENT_TICKS: u64 = 9;
 /// A hit in the legs makes a soldier limp this long.
 const LIMP_SECONDS: f32 = 2.5;
 /// Damage left in a bullet that went through a wooden crate.
 const THROUGH_WOOD: f32 = 0.5;
-const SWITCH_SECONDS: f32 = 0.3;
 /// Launched rounds burst on impact; this only ends ones that fly off the map.
 const SHELL_FUSE: f32 = 12.0;
 /// The most a shooter's view is rewound, 200 ms.
@@ -78,7 +77,7 @@ pub fn steadiness(s: &Soldier) -> (f32, f32) {
     // A machine gun is wild until its weight rests on something.
     let (spread, kick) = if kind == WeaponKind::Lmg && s.grounded && (s.prone || s.crouching) { (spread * 0.3, kick * 0.5) } else { (spread, kick) };
     // The sights also take some of the kick.
-    let (spread, kick) = if s.aiming { (spread * kind.stats().aimed, kick * 0.75) } else { (spread, kick) };
+    let (spread, kick) = if s.aiming { (spread * s.held().stats().aimed, kick * 0.75) } else { (spread, kick) };
     let jolt = match kind {
         WeaponKind::Smg => 0.0,
         WeaponKind::Rifle => 0.4,
@@ -131,12 +130,12 @@ fn fire(world: &mut World) {
         if !s.alive {
             continue;
         }
-        if s.mount.is_none() {
+        if s.mount.is_none() && !s.hands_busy() {
             select(s, events);
         }
-        let primary = s.weapon.kind.stats();
-        let pistol = s.secondary.kind.stats();
-        let manned = s.mount.as_ref().map(|m| m.gun.kind.stats());
+        let primary = s.weapon.stats();
+        let pistol = s.secondary.stats();
+        let manned = s.mount.as_ref().map(|m| m.gun.stats());
         // All guns tick, so a primary reload goes on while the pistol is out.
         let mount = s.mount.as_mut().zip(manned.as_ref()).map(|(m, stats)| (&mut m.gun, stats));
         for (w, stats) in [(&mut s.weapon, &primary), (&mut s.secondary, &pistol)].into_iter().chain(mount) {
@@ -145,7 +144,13 @@ fn fire(world: &mut World) {
             }
             w.heat = (w.heat - crate::weapons::COOL_RATE * DT).max(0.0);
             w.overheated &= w.heat > crate::weapons::COOLED;
-            if w.reload_left > 0.0 {
+            if w.reload_left > 0.0 && w.kind.shell_fed() {
+                w.reload_left = (w.reload_left - DT).max(0.0);
+                let full = stats.mag.min(w.ammo + w.spare);
+                let put = full.saturating_sub(w.shells_left()).saturating_sub(w.ammo);
+                w.ammo += put;
+                w.spare -= put;
+            } else if w.reload_left > 0.0 {
                 w.reload_left -= DT;
                 if w.reload_left <= 0.0 {
                     w.reload_left = 0.0;
@@ -155,6 +160,7 @@ fn fire(world: &mut World) {
                 }
             }
         }
+        let hands_busy = s.hands_busy();
         let (spread_mult, kick_mult) = steadiness(s);
         let muzzle = s.muzzle();
         let dir = s.aim_dir();
@@ -163,13 +169,16 @@ fn fire(world: &mut World) {
             _ if s.using_secondary => (&mut s.secondary, &pistol),
             _ => (&mut s.weapon, &primary),
         };
+        if w.kind.shell_fed() && pressed && w.ammo > 0 {
+            w.reload_left = 0.0;
+        }
         // Sums of DT leave tiny float remainders; without the margin a shot slips one tick late.
         let ready = w.cooldown <= 1e-4;
         let law = w.kind == WeaponKind::Rocket;
         // The LAW is aimed crouched and held a second before it fires.
         s.law_aim = if law && held && s.crouching && s.holding.is_none() && ready && w.ammo > 0 && w.reload_left <= 0.0 { s.law_aim + DT } else { 0.0 };
         let pulled = if law { s.law_aim >= crate::weapons::LAW_AIM - 1e-4 } else if stats.automatic { held } else { pressed };
-        let trigger = s.holding.is_none() && !busy.contains(&s.id) && pulled;
+        let trigger = !hands_busy && s.holding.is_none() && !busy.contains(&s.id) && pulled;
         let can_fire = w.ammo > 0 && w.reload_left <= 0.0 && !w.overheated;
         if w.kind == WeaponKind::Minigun {
             use crate::weapons::{SPIN_DOWN, SPIN_UP};
@@ -207,6 +216,7 @@ fn fire(world: &mut World) {
                     damage: stats.damage,
                     life: BULLET_LIFE,
                     view_delay_ticks: s.view_delay_ticks,
+                    full_for: stats.range / stats.bullet_speed,
                 });
                 *next_id += 1;
             }
@@ -215,8 +225,8 @@ fn fire(world: &mut World) {
         } else if ready {
             s.recoil = (s.recoil - RECOIL_RECOVERY * DT).max(0.0);
         }
-        if w.reload_left <= 0.0 && w.spare > 0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
-            w.reload_left = stats.reload;
+        if !hands_busy && w.reload_left <= 0.0 && w.spare > 0 && (w.ammo == 0 || (s.input.reload && w.ammo < stats.mag)) {
+            w.reload_left = w.reload_seconds();
             events.push(Event::ReloadStarted { id: s.id });
         }
     }
@@ -232,7 +242,7 @@ fn select(s: &mut Soldier, events: &mut Vec<Event>) {
         s.holding = None;
         s.using_secondary = secondary;
         let w = if secondary { &mut s.secondary } else { &mut s.weapon };
-        w.cooldown = w.cooldown.max(SWITCH_SECONDS);
+        w.cooldown = w.cooldown.max(w.kind.draw_seconds());
         events.push(Event::WeaponSwitched { id: s.id, secondary });
     };
     let key = s.input.select;
@@ -385,9 +395,7 @@ fn hit(world: &mut World, i: usize, b: &Bullet, zone: HitZone, pos: Vec2) {
         HitZone::Torso => 1.0,
         HitZone::Legs => 0.6,
     };
-    let stats = b.kind.stats();
-    let flown = (BULLET_LIFE - b.life) * stats.bullet_speed;
-    let falloff = (1.5 - 0.5 * flown / stats.range).clamp(0.5, 1.0);
+    let falloff = (1.5 - 0.5 * (BULLET_LIFE - b.life) / b.full_for).clamp(0.5, 1.0);
     let damage = b.damage * zone_mult * falloff;
     let dir = b.vel.normalize_or_zero();
     let s = &mut world.soldiers[i];
@@ -424,6 +432,8 @@ fn bleed(world: &mut World) {
 pub(crate) fn kill(world: &mut World, i: usize, killer: Option<PlayerId>, weapon: Option<WeaponKind>, zone: Option<HitZone>, cause: Option<crate::Cause>, push: Vec2) {
     let v = &mut world.soldiers[i];
     v.alive = false;
+    (v.climb, v.on_ladder) = (None, false);
+    (v.swing_left, v.stagger, v.slide_left, v.settle) = (0.0, 0.0, 0.0, 0.0);
     v.bleed = 0.0;
     v.deaths += 1;
     v.spree = 0;
@@ -592,6 +602,25 @@ mod tests {
     }
 
     #[test]
+    fn a_shotgun_loads_shell_by_shell_and_a_shot_breaks_it_off() {
+        let mut w = duel();
+        let s = &mut w.soldiers[0];
+        s.weapon = crate::WeaponState { ammo: 0, spare: 10, ..crate::WeaponState::new(WeaponKind::Shotgun) };
+        s.using_secondary = false;
+        let all = s.weapon.reload_seconds();
+        for _ in 0..(all * 0.6 / DT) as u32 {
+            step(&mut w);
+        }
+        let gun = &w.soldiers[0].weapon;
+        assert!(gun.ammo > 0 && gun.ammo < 6 && gun.reload_left > 0.0 && gun.ammo + gun.spare == 10);
+        let loaded = gun.ammo;
+        w.soldiers[0].input.fire = true;
+        step(&mut w);
+        assert!(w.events.iter().any(|e| matches!(e, Event::Shot { .. })));
+        assert_eq!((w.soldiers[0].weapon.ammo, w.soldiers[0].weapon.reload_left), (loaded - 1, 0.0));
+    }
+
+    #[test]
     fn pistol_fires_while_primary_reloads() {
         let mut w = duel();
         let chest = chest(&w.soldiers[1]);
@@ -610,7 +639,7 @@ mod tests {
         assert!(w.soldiers[0].using_secondary);
         assert!(w.events.iter().any(|e| matches!(e, Event::WeaponSwitched { secondary: true, .. })));
         assert!(!w.events.iter().any(|e| matches!(e, Event::Shot { .. })), "fired during the switch");
-        for _ in 0..20 {
+        for _ in 0..26 {
             tick(&mut w, Default::default());
         }
         tick(&mut w, fire);
@@ -703,7 +732,7 @@ mod tests {
         let damage = |crate_between: bool| {
             let mut w = duel();
             if crate_between {
-                w.map.platforms.push(crate::map::Platform { points: vec![Vec2::new(140.0, 0.0), Vec2::new(180.0, 0.0), Vec2::new(180.0, 60.0), Vec2::new(140.0, 60.0)], material: Material::Wood, hp: 60.0, broken: false, building: None });
+                w.map.platforms.push(crate::map::Platform { points: vec![Vec2::new(140.0, 0.0), Vec2::new(180.0, 0.0), Vec2::new(180.0, 60.0), Vec2::new(140.0, 60.0)], material: Material::Wood, hp: 60.0, broken: false, building: None, part: crate::map::Part::Loose });
                 w.map.build_segments();
             }
             let legs = w.soldiers[1].pos + Vec2::Y * 10.0;

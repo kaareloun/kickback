@@ -205,145 +205,8 @@ def on_gun(h, g_pos, g_ang, kind):
     return add(g_pos, rot((base[0] + dx, base[1] + dy), g_ang))
 
 
-POUCH = (-3.0, -15.0)
 HOLD = ((2.0, -1.0), 0.0)
 LOW = ((1.0, -2.5), -0.45)
-
-
-def reload_mag(kind, beats):
-    """Magazine swap; `beats` are the times of release, out, in, slap and charge (see reload_beats in audio.rs)."""
-    rel, out, mag_in, slap, charge = beats
-    k = dict(kind=kind)
-    keys = [
-        (0.0, dict(k, gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)), item=0)),
-        (rel - 0.02, dict(gun=LOW, hands=(("grip", 0, 0), ("mag", 0, -1)))),
-        (out, dict(gun=((1.0, -2.5), -0.5), hands=(("grip", 0, 0), ("mag", 0, -9)), item=1)),
-        (out + 0.08, dict(hands=(("grip", 0, 0), (2.0, -16.0)), item=0)),
-        (out + 0.2, dict(hands=(("grip", 0, 0), POUCH), item=1)),
-        (mag_in - 0.08, dict(gun=((1.0, -2.0), -0.4), hands=(("grip", 0, 0), ("mag", 0, -8)))),
-        (mag_in, dict(hands=(("grip", 0, 0), ("mag", 0, -1)), item=0)),
-    ]
-    if slap:
-        keys += [(slap - 0.04, dict(hands=(("grip", 0, 0), ("mag", 0, -6)))), (slap, dict(gun=((1.0, -2.2), -0.33), hands=(("grip", 0, 0), ("mag", 0, -1.5))))]
-    keys += [
-        (charge - 0.07, dict(gun=((1.5, -1.5), -0.1), hands=(("grip", 0, 0), ("handle", 0, 0)))),
-        (charge, dict(hands=(("grip", 0, 0), ("handle", -6, 0)))),
-        (charge + 0.06, dict(gun=((1.8, -1.2), -0.04), hands=(("grip", 0, 0), ("handle", -3, 5)))),
-        (1.0, dict(gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)))),
-    ]
-    return keys
-
-
-def reload_bolt():
-    k = dict(kind="long")
-    up = ("handle", 1, 1)
-    return [
-        (0.0, dict(k, gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)), item=0)),
-        (0.05, dict(gun=((1.5, -1.5), -0.15), hands=(("grip", 0, 0), up))),
-        (0.08, dict(hands=(("grip", 0, 0), ("handle", 1, 4)))),
-        (0.15, dict(hands=(("grip", 0, 0), ("handle", -6, 4)))),
-        (0.2, dict(gun=LOW, hands=(("grip", 0, 0), ("mag", 0, -1)))),
-        (0.27, dict(hands=(("grip", 0, 0), ("mag", 0, -8)), item=1)),
-        (0.35, dict(hands=(("grip", 0, 0), (2.0, -16.0)), item=0)),
-        (0.48, dict(hands=(("grip", 0, 0), POUCH), item=1)),
-        (0.58, dict(hands=(("grip", 0, 0), ("mag", 0, -7)))),
-        (0.64, dict(hands=(("grip", 0, 0), ("mag", 0, -1)), item=0)),
-        (0.72, dict(gun=((1.5, -1.5), -0.12), hands=(("grip", 0, 0), ("handle", -6, 4)))),
-        (0.8, dict(hands=(("grip", 0, 0), ("handle", 1, 4)))),
-        (0.88, dict(hands=(("grip", 0, 0), up))),
-        (1.0, dict(gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)))),
-    ]
-
-
-def reload_shells(count):
-    """Tube magazine: a shell from the belt into the port under the gun, again and again, then a pump."""
-    k = dict(kind="shotgun")
-    tilt = ((1.0, -2.0), -0.3)
-    keys = [(0.0, dict(k, gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)), item=0)), (0.04, dict(gun=tilt))]
-    for i in range(count):
-        t = 0.06 + i * 0.68 / count
-        step = 0.68 / count
-        keys += [(t, dict(hands=(("grip", 0, 0), POUCH), item=2)), (t + step * 0.45, dict(hands=(("grip", 0, 0), ("mag", -1, -3)))), (t + step * 0.55, dict(hands=(("grip", 0, 0), ("mag", 1, -1)), item=0))]
-    keys += [
-        (0.78, dict(gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)))),
-        (0.82, dict(gun=((1.0, -0.8), 0.04), hands=(("grip", 0, 0), ("fore", -6, 0)))),
-        (0.9, dict(gun=((2.0, -1.0), 0.02), hands=(("grip", 0, 0), ("fore", 0, 0)))),
-        (1.0, dict(gun=HOLD)),
-    ]
-    return keys
-
-
-def reload_break(kind, shells, item):
-    """Break action: the barrel drops, spent shells fall out, new rounds go in, a flick shuts it."""
-    k = dict(kind=kind)
-    open_ = ((1.0, -2.0), -0.75)
-    keys = [
-        (0.0, dict(k, gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)), item=0)),
-        (0.08, dict(gun=open_, hands=(("grip", 0, 0), ("fore", 0, 0)))),
-        (0.18, dict(gun=((1.0, -1.0), -0.95))),
-        (0.3, dict(hands=(("grip", 0, 0), POUCH), item=item)),
-    ]
-    for i, t in enumerate(shells):
-        keys += [(t - 0.06, dict(hands=(("grip", 0, 0), ("grip", 4, 3)), item=item)), (t, dict(hands=(("grip", 0, 0), ("grip", 6, 1)), item=0))]
-        if i + 1 < len(shells):
-            keys.append((t + 0.04, dict(hands=(("grip", 0, 0), POUCH), item=item)))
-    keys += [
-        (0.76, dict(gun=open_, hands=(("grip", 0, 0), ("fore", 0, 0)), item=0)),
-        (0.82, dict(gun=((2.0, -0.8), 0.08))),
-        (1.0, dict(gun=HOLD)),
-    ]
-    return keys
-
-
-def reload_cylinder():
-    k = dict(kind="pistol")
-    return [
-        (0.0, dict(k, gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)), item=0)),
-        (0.08, dict(gun=((1.0, -2.0), -0.3), hands=(("grip", 0, 0), ("mag", -1, 0)))),
-        (0.14, dict(gun=((0.0, 1.0), 1.1), hands=(("grip", 0, 0), ("mag", 0, 2)))),
-        (0.22, dict(gun=((0.0, 1.5), 1.25), hands=(("grip", 0, 0), ("muzzle", -6, 0)))),
-        (0.4, dict(gun=((0.5, -2.0), -0.9), hands=(("grip", 0, 0), POUCH), item=1)),
-        (0.56, dict(hands=(("grip", 0, 0), ("mag", 0, -5)))),
-        (0.62, dict(hands=(("grip", 0, 0), ("mag", 0, -1)), item=0)),
-        (0.78, dict(gun=((1.0, -2.0), -0.4), hands=(("grip", 0, 0), ("mag", -1, 1)))),
-        (0.84, dict(gun=((2.0, -1.0), 0.1))),
-        (1.0, dict(gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)))),
-    ]
-
-
-def reload_belt():
-    k = dict(kind="rifle")
-    lid = ("handle", 3, 2)
-    return [
-        (0.0, dict(k, gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)), item=0)),
-        (0.08, dict(gun=((1.5, -1.5), -0.12), hands=(("grip", 0, 0), lid))),
-        (0.12, dict(hands=(("grip", 0, 0), ("handle", 2, 8)))),
-        (0.18, dict(gun=LOW, hands=(("grip", 0, 0), ("mag", 0, -1)))),
-        (0.24, dict(hands=(("grip", 0, 0), ("mag", 0, -9)), item=1)),
-        (0.32, dict(hands=(("grip", 0, 0), (2.0, -16.0)), item=0)),
-        (0.44, dict(hands=(("grip", 0, 0), POUCH), item=1)),
-        (0.58, dict(hands=(("grip", 0, 0), ("mag", 0, -1)), item=0)),
-        (0.68, dict(gun=((1.5, -1.5), -0.12), hands=(("grip", 0, 0), ("handle", 4, 1)))),
-        (0.76, dict(hands=(("grip", 0, 0), ("handle", 2, 8)))),
-        (0.8, dict(hands=(("grip", 0, 0), lid))),
-        (0.88, dict(hands=(("grip", 0, 0), ("handle", 0, 0)))),
-        (0.92, dict(hands=(("grip", 0, 0), ("handle", -6, 0)))),
-        (1.0, dict(gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)))),
-    ]
-
-
-def reload_tube():
-    """A round from the back, pushed into the front of the tube, then the lock."""
-    k = dict(kind="long")
-    return [
-        (0.0, dict(k, gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)), item=0)),
-        (0.12, dict(gun=((2.0, 0.0), 0.35), hands=(("grip", 0, 0), POUCH), item=3)),
-        (0.3, dict(hands=(("grip", 0, 0), ("muzzle", 6, 4)))),
-        (0.48, dict(hands=(("grip", 0, 0), ("muzzle", -2, 1)), item=0)),
-        (0.62, dict(hands=(("grip", 0, 0), ("fore", 0, 0)))),
-        (0.78, dict(gun=((2.0, -0.5), 0.05), hands=(("grip", 0, 0), ("fore", -3, 0)))),
-        (1.0, dict(gun=HOLD, hands=(("grip", 0, 0), ("fore", 0, 0)))),
-    ]
 
 
 def crawl():
@@ -415,6 +278,209 @@ def land():
     ]
 
 
+STAND = (((3.5, 1.5), 0.0), ((-3.0, 1.5), 0.0))
+HELD, REST = ("grip", 0, 0), ("fore", 0, 0)
+# Where a long gun hangs on the back and a pistol sits in the holster, from the shoulder. SLUNG and HOLSTER in soldier_view.rs match.
+SLUNG = ((-6.5, -13.0), 1.72)
+HOLSTER = ((-3.5, -9.0), -1.75)
+
+
+def vault():
+    """Over a low wall: the off hand takes the weight, the hips pass low and sideways, both legs swing through in front."""
+    tucked = ((0.0, -4.0), 0.55)
+    return [
+        (0.0, dict(hip=(1.0, 19.5), lean=-0.34, head=-0.05, gun=((1.0, -3.0), 0.2), hands=(HELD, (9.0, -10.0)), feet=(((5.0, 3.0), -0.1), ((-9.0, 2.5), -0.6)))),
+        (0.16, dict(hip=(0.0, 17.0), lean=-0.62, head=0.05, gun=tucked, feet=(((9.0, 8.0), 0.25), ((-11.0, 1.0), -1.0)))),
+        (0.34, dict(hip=(-1.0, 14.0), lean=-0.55, head=0.15, feet=(((12.0, 9.5), 0.35), ((-7.0, 7.5), -1.1)))),
+        (0.5, dict(hip=(0.5, 13.0), lean=-0.22, head=0.05, gun=((0.5, -3.0), 0.75), hands=(HELD, (-8.0, -15.0)), feet=(((15.0, 6.0), 0.3), ((7.0, 8.5), -0.2)))),
+        (0.66, dict(hip=(0.5, 16.0), lean=0.06, head=-0.05, gun=((1.0, -2.0), 0.6), hands=(HELD, (-13.0, -5.0)), feet=(((13.0, 0.5), 0.1), ((9.0, 5.0), -0.1)))),
+        (0.82, dict(hip=(1.0, 18.0), lean=-0.12, head=-0.1, gun=((1.5, -2.5), 0.1), hands=(HELD, (0.0, -9.0)), feet=(((8.0, 1.0), 0.0), ((0.5, 2.5), -0.35)))),
+        (0.92, dict(hip=(0.5, 14.5), lean=-0.48, head=0.15, hands=(HELD, REST), feet=(((7.0, 1.5), 0.0), ((-6.0, 1.5), -0.35)))),
+        (1.0, dict(hip=(1.0, 17.0), lean=-0.4, head=0.1, gun=HOLD, feet=(((8.0, 1.5), 0.0), ((-7.0, 2.0), -0.5)))),
+    ]
+
+
+def mount():
+    """Up onto something waist high: a hand on top, a knee over it, then a push off that leg."""
+    return [
+        (0.0, dict(hip=(1.0, 19.5), lean=-0.3, head=0.0, gun=((1.0, -3.0), 0.2), hands=(HELD, (9.0, -8.0)), feet=(((5.0, 2.0), 0.0), ((-8.0, 2.0), -0.5)))),
+        (0.25, dict(hip=(0.0, 18.0), lean=-0.55, head=0.15, gun=((0.0, -4.0), 0.5), feet=(((9.0, 13.0), 0.2), ((-7.0, 0.5), -0.8)))),
+        (0.5, dict(hip=(1.0, 15.0), lean=-0.85, head=0.35, feet=(((8.0, 6.0), 0.1), ((-11.0, -3.0), -1.2)))),
+        (0.75, dict(hip=(2.0, 14.0), lean=-0.7, head=0.3, hands=(HELD, (6.0, -9.0)), feet=(((7.0, 1.5), 0.0), ((-9.0, 5.0), -1.1)))),
+        (1.0, dict(hip=(1.0, 19.5), lean=-0.25, head=0.05, gun=HOLD, hands=(HELD, REST), feet=(((6.0, 1.5), 0.0), ((-5.0, 2.0), -0.3)))),
+    ]
+
+
+def pull_up():
+    """Hands on a high edge. The body drops into the arms and swings, the boots scrape for grip, the chest comes over, a knee follows."""
+    up = ((5.0, 19.0), (6.0, 18.0))
+    return [
+        (0.0, dict(hip=(0.0, 18.0), lean=-0.1, head=0.45, gun=SLUNG, hands=((8.0, 12.0), (9.0, 11.0)), feet=(((3.0, 1.5), 0.0), ((-5.0, 1.5), -0.2)))),
+        (0.14, dict(hip=(1.0, 24.0), lean=0.06, head=0.6, hands=up, feet=(((0.0, -1.0), -0.8), ((-5.0, 0.0), -1.0)))),
+        (0.26, dict(hip=(-3.0, 23.0), lean=0.2, head=0.5, feet=(((4.0, 2.0), -0.6), ((-1.0, -0.5), -0.9)))),
+        (0.36, dict(hip=(-1.0, 22.5), lean=0.02, head=0.45, feet=(((5.0, 8.0), 0.5), ((-6.0, 0.0), -1.0)))),
+        (0.5, dict(hip=(-2.0, 21.5), lean=-0.08, head=0.4, feet=(((5.5, 1.0), 0.3), ((4.5, 10.0), 0.6)))),
+        (0.62, dict(hip=(-2.5, 20.0), lean=-0.3, head=0.35, hands=((8.0, 2.0), (9.0, 1.0)), feet=(((5.0, 9.0), 0.5), ((3.0, 1.5), -0.3)))),
+        (0.76, dict(hip=(-1.0, 19.0), lean=-0.75, head=0.4, hands=((8.0, -12.0), (9.0, -13.0)), feet=(((3.0, 15.0), 0.1), ((-4.0, -2.0), -1.0)))),
+        (0.88, dict(hip=(0.0, 14.0), lean=-0.95, head=0.5, hands=((9.0, -13.0), (7.0, -14.0)), feet=(((7.0, 4.0), 0.0), ((-11.0, 1.0), -1.3)))),
+        (1.0, dict(hip=(0.0, 14.5), lean=-0.6, head=0.25, hands=((6.0, -10.0), (6.0, -11.0)), feet=(((8.0, 1.5), 0.0), ((-9.0, 3.5), -0.8)))),
+    ]
+
+
+def ladder():
+    """Two rungs per loop. A hand and the other foot hold while the other two reach; a held rung sinks as fast as the body climbs."""
+    keys = []
+    for i in range(17):
+        u = i / 16
+
+        def hold(o):
+            """Height against the middle of the stroke, and how far the limb is off its rung."""
+            v = (u + o) % 1.0
+            if v < 0.5:
+                return 7.0 - 28.0 * v, 0.0
+            w = (v - 0.5) * 2.0
+            return -7.0 + 14.0 * w * w * (3.0 - 2.0 * w), math.sin(w * math.pi)
+
+        (hf, of), (hb, ob) = hold(0.0), hold(0.5)
+        side = math.sin(u * 2 * math.pi)
+        hip = (-4.5 + 0.8 * abs(side), 22.0 + 0.8 * math.sin(u * 4 * math.pi))
+        lean = 0.06 + 0.05 * side
+        sh = shoulder_of(hip, lean)
+        hand = lambda h, o: (6.5 - 3.5 * o - sh[0], 34.5 + h - sh[1])
+        foot = lambda h, o: ((4.0 - 5.0 * o, 8.0 + h), 0.12 - 0.7 * o)
+        keys.append((u, dict(hip=hip, lean=lean, head=0.28 - 0.06 * side, gun=SLUNG, hands=(hand(hf, of), hand(hb, ob)), feet=(foot(hb, ob), foot(hf, of)))))
+    return keys
+
+
+def ladder_top():
+    """Off the last rungs: hands on the edge, a leg over it, then the weight follows."""
+    return [
+        (0.0, dict(hip=(-4.0, 22.0), lean=0.04, head=0.35, gun=SLUNG, hands=((10.0, 14.0), (10.0, 12.0)), feet=(((4.0, 12.0), 0.1), ((3.0, 2.0), 0.1)))),
+        (0.3, dict(hip=(-3.5, 21.0), lean=-0.2, head=0.35, hands=((10.0, 1.0), (10.0, -1.0)), feet=(((4.0, 5.0), 0.1), ((3.5, 11.0), 0.1)))),
+        (0.5, dict(hip=(-2.0, 18.0), lean=-0.55, head=0.35, hands=((9.0, -10.0), (9.0, -11.0)), feet=(((9.0, 13.0), 0.3), ((-3.0, 1.0), -0.6)))),
+        (0.7, dict(hip=(0.0, 14.5), lean=-0.7, head=0.35, hands=((4.0, -14.0), (2.0, -14.0)), feet=(((11.0, 5.0), 0.1), ((-9.0, 5.0), -0.9)))),
+        (0.86, dict(hip=(1.0, 16.0), lean=-0.45, head=0.2, hands=((4.0, -10.0), (5.0, -10.0)), feet=(((8.0, 1.5), 0.0), ((-3.0, 7.0), -0.6)))),
+        (1.0, dict(hip=(0.5, 18.5), lean=-0.25, head=0.1, feet=(((6.0, 1.5), 0.0), ((-5.0, 1.5), -0.1)))),
+    ]
+
+
+def slide():
+    """Feet first on the thigh of the folded leg, chest back, then the momentum lifts the body into a crouch."""
+    return [
+        (0.0, dict(hip=(1.0, 18.0), lean=-0.15, head=0.0, feet=(((9.0, 5.0), 0.3), ((-8.0, 2.0), -0.5)))),
+        (0.14, dict(hip=(-3.0, 8.5), lean=0.42, head=-0.15, feet=(((17.0, 3.0), 0.5), ((3.0, 3.0), -1.0)))),
+        (0.4, dict(hip=(-4.0, 6.5), lean=0.58, head=-0.25, feet=(((17.5, 2.0), 0.6), ((2.0, 2.0), -1.25)))),
+        (0.72, dict(hip=(-3.5, 7.0), lean=0.4, head=-0.15, feet=(((16.0, 2.0), 0.45), ((1.0, 2.0), -1.2)))),
+        (0.88, dict(hip=(-1.0, 10.0), lean=-0.15, head=0.0, feet=(((11.0, 1.5), 0.1), ((-6.0, 2.5), -1.0)))),
+        (1.0, dict(hip=(-1.0, 12.5), lean=-0.5, head=0.0, feet=(((7.5, 1.5), 0.0), ((-13.0, 4.5), -0.75)))),
+    ]
+
+
+PRONE = dict(hip=(-3.0, 6.0), lean=-1.45, head=-1.1, feet=(((-25.0, 2.5), -1.3), ((-25.0, 4.0), -1.3)))
+
+
+def prone_down():
+    """A knee, a hand, then the chest. The gun stays up out of the dirt."""
+    carry = ((3.0, -3.0), 0.35)
+    return [
+        (0.0, dict(hip=(0.0, 21.0), lean=-0.15, head=0.0, gun=HOLD, hands=(HELD, REST), feet=(((5.0, 1.5), 0.0), ((-5.0, 1.5), -0.2)))),
+        (0.3, dict(hip=(-1.0, 12.5), lean=-0.62, head=0.2, gun=carry, hands=(HELD, (11.0, -12.0)), feet=(((8.0, 1.5), 0.0), ((-14.0, 2.0), -1.1)))),
+        (0.52, dict(hip=(-2.0, 10.5), lean=-1.0, head=0.0, gun=((5.0, -2.0), 0.4), hands=(HELD, (8.0, -13.5)), feet=(((-4.0, 2.5), -0.6), ((-19.0, 2.5), -1.25)))),
+        (0.74, dict(hip=(-3.0, 7.5), lean=-1.3, head=-0.6, gun=((6.0, -2.0), 0.25), hands=(HELD, (10.0, -8.0)), feet=(((-18.0, 3.0), -1.1), ((-24.0, 4.0), -1.3)))),
+        (0.88, dict(PRONE, hip=(-3.0, 5.0), head=-0.9, hands=(HELD, REST), gun=((3.0, -2.5), 0.1))),
+        (1.0, dict(PRONE, gun=HOLD)),
+    ]
+
+
+def prone_up():
+    """A push off the hand, a foot under the body, then the thigh lifts all of it."""
+    carry = ((4.0, -3.0), 0.3)
+    return [
+        (0.0, dict(PRONE, gun=HOLD, hands=(HELD, REST))),
+        (0.22, dict(hip=(-4.0, 9.0), lean=-1.12, head=-0.4, gun=carry, hands=(HELD, (7.0, -13.0)), feet=(((-15.0, 3.0), -0.9), ((-24.0, 3.0), -1.3)))),
+        (0.46, dict(hip=(-3.0, 12.5), lean=-0.85, head=0.1, hands=(HELD, (9.0, -14.0)), feet=(((5.0, 2.0), 0.05), ((-17.0, 2.5), -1.2)))),
+        (0.66, dict(hip=(-0.5, 15.0), lean=-0.7, head=0.25, gun=((2.0, -4.0), 0.1), hands=(HELD, (9.0, -8.0)), feet=(((6.0, 1.5), 0.0), ((-12.0, 2.0), -0.9)))),
+        (0.85, dict(hip=(0.5, 20.5), lean=-0.3, head=0.1, hands=(HELD, REST), feet=(((5.0, 1.5), 0.0), ((-5.0, 2.0), -0.4)))),
+        (1.0, dict(hip=STAND_HIP, lean=0.0, head=0.0, gun=HOLD, feet=STAND)),
+    ]
+
+
+def butt():
+    """The blow lands at 0.42. The butt drops back past the hip, then comes up through the target with the whole body behind it."""
+    return [
+        (0.0, dict(gun=HOLD, hands=(HELD, REST), feet=STAND)),
+        (0.16, dict(hip=(-3.0, 21.0), lean=0.16, head=-0.1, gun=((-4.0, -5.0), 0.8), feet=(((4.0, 1.5), 0.0), ((-8.0, 1.5), -0.1)))),
+        (0.3, dict(hip=(-4.0, 19.5), lean=0.22, head=-0.15, gun=((-7.0, -8.0), 1.15), feet=(((6.0, 4.5), 0.2), ((-9.0, 1.5), -0.1)))),
+        (0.37, dict(hip=(1.0, 19.5), lean=-0.1, head=-0.05, gun=((5.0, -8.0), 1.75), feet=(((13.0, 3.0), 0.2), ((-9.0, 2.0), -0.4)))),
+        (0.42, dict(hip=(6.0, 18.5), lean=-0.42, head=0.1, gun=((17.0, 0.0), 2.5), feet=(((14.0, 1.5), 0.0), ((-8.5, 3.0), -0.7)))),
+        (0.5, dict(hip=(7.0, 18.0), lean=-0.55, head=0.15, gun=((17.5, 5.0), 2.85), feet=(((14.0, 1.5), 0.0), ((-8.0, 3.5), -0.8)))),
+        (0.62, dict(hip=(6.0, 18.5), lean=-0.45, head=0.1, gun=((13.0, 2.0), 2.4))),
+        (0.8, dict(hip=(2.0, 20.5), lean=-0.15, head=0.0, gun=((3.0, -4.0), 0.9), feet=(((8.0, 1.5), 0.0), ((-5.0, 1.5), -0.2)))),
+        (1.0, dict(hip=STAND_HIP, lean=0.0, head=0.0, gun=HOLD, feet=STAND)),
+    ]
+
+
+def knife():
+    """The off hand pulls the knife from the vest and drives it in at 0.38. The pistol stays close to the chest."""
+    close = ((-4.0, -4.0), 0.45)
+    return [
+        (0.0, dict(kind="pistol", gun=HOLD, hands=(HELD, REST), feet=STAND, item=0)),
+        (0.1, dict(gun=close, hands=(HELD, (2.0, -5.0)), lean=0.05)),
+        (0.13, dict(item=4)),
+        (0.27, dict(hip=(-3.0, 20.5), lean=0.2, head=-0.1, hands=(HELD, (-11.0, -4.0)), feet=(((6.0, 3.5), 0.2), ((-8.0, 1.5), -0.1)))),
+        (0.38, dict(hip=(5.0, 18.5), lean=-0.42, head=0.1, hands=(HELD, (20.0, -1.0)), feet=(((13.0, 1.5), 0.0), ((-8.0, 3.0), -0.7)))),
+        (0.48, dict(hip=(6.0, 18.0), lean=-0.5, head=0.12, hands=(HELD, (19.5, 1.5)))),
+        (0.66, dict(hip=(3.0, 20.0), lean=-0.2, head=0.0, hands=(HELD, (6.0, -6.0)), feet=(((8.0, 1.5), 0.0), ((-5.0, 1.5), -0.2)))),
+        (0.8, dict(hands=(HELD, (2.0, -5.0)), item=0)),
+        (1.0, dict(hip=STAND_HIP, lean=0.0, head=0.0, gun=HOLD, hands=(HELD, REST), feet=STAND)),
+    ]
+
+
+def stagger():
+    """Knocked off balance: head and chest go back, the gun flies up, two steps to catch the weight."""
+    return [
+        (0.0, dict(gun=HOLD, hands=(HELD, REST), feet=STAND)),
+        (0.12, dict(hip=(-3.0, 21.0), lean=0.5, head=0.55, gun=((-1.0, 1.0), 1.0), hands=(HELD, (6.0, 9.0)), feet=(((5.0, 3.5), 0.3), ((-6.0, 1.5), 0.0)))),
+        (0.32, dict(hip=(-4.0, 18.0), lean=0.42, head=0.25, gun=((-1.0, -2.0), 0.7), hands=(HELD, (12.0, 3.0)), feet=(((3.0, 1.5), 0.0), ((-12.0, 1.5), -0.2)))),
+        (0.56, dict(hip=(-3.0, 17.0), lean=-0.25, head=-0.35, gun=((0.0, -5.0), -0.5), hands=(HELD, (7.0, -8.0)))),
+        (0.8, dict(hip=(-1.0, 20.0), lean=-0.2, head=-0.1, gun=LOW, hands=(HELD, REST), feet=(((4.0, 1.5), 0.0), ((-7.0, 1.5), -0.1)))),
+        (1.0, dict(hip=STAND_HIP, lean=0.0, head=0.0, gun=HOLD, feet=STAND)),
+    ]
+
+
+def draw_long():
+    """A long gun off the back: it comes up past the ear, tips over the shoulder and drops into both hands."""
+    return [
+        (0.0, dict(gun=SLUNG, hands=(HELD, (8.0, -9.0)))),
+        (0.2, dict(gun=((-7.5, -7.0), 1.68), lean=-0.1)),
+        (0.45, dict(gun=((-3.0, -2.0), 1.35), lean=0.08, hands=(HELD, (11.0, 2.0)))),
+        (0.68, dict(gun=((1.0, -1.0), 0.6), lean=0.05, hands=(HELD, REST))),
+        (0.84, dict(gun=((2.5, -4.0), -0.12), lean=-0.06)),
+        (1.0, dict(gun=HOLD, lean=0.0)),
+    ]
+
+
+def draw_side():
+    """A pistol out of the holster: up along the ribs, then out into both hands."""
+    return [
+        (0.0, dict(kind="pistol", gun=HOLSTER, hands=(HELD, (7.0, -7.0)))),
+        (0.3, dict(gun=((-5.0, -3.0), -1.35), lean=0.04)),
+        (0.55, dict(gun=((-2.0, -4.0), -0.5), hands=(HELD, (6.0, -6.0)))),
+        (0.8, dict(gun=((2.5, -1.5), 0.1), lean=-0.05, hands=(HELD, REST))),
+        (1.0, dict(gun=HOLD, lean=0.0)),
+    ]
+
+
+def carry():
+    """The gun across the body on the run. It drops with every step and swings from side to side."""
+    keys = []
+    for i in range(9):
+        u = i / 8
+        side, step = math.sin(u * 2 * math.pi), math.cos(u * 4 * math.pi + 0.6)
+        keys.append((u, dict(gun=((-2.5 + 1.6 * side, -7.0 + 1.1 * step), 0.42 + 0.1 * side - 0.05 * step), hands=(HELD, REST), lean=-0.05 + 0.03 * side)))
+    return keys
+
+
 def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -427,17 +493,20 @@ def main():
     keyed_action(arm, "throw", throw(), seconds=1.0)
     keyed_action(arm, "air", air(), seconds=0.5)
     keyed_action(arm, "land", land(), seconds=0.5)
-    rifle = (0.06, 0.12, 0.58, 0.66, 0.8)
-    keyed_action(arm, "reload_rifle", reload_mag("rifle", rifle), seconds=2.2)
-    keyed_action(arm, "reload_smg", reload_mag("pistol", (0.06, 0.12, 0.6, None, 0.78)), seconds=1.8)
-    keyed_action(arm, "reload_pistol", reload_mag("pistol", (0.08, 0.14, 0.62, 0.7, 0.86)), seconds=1.4)
-    keyed_action(arm, "reload_belt", reload_belt(), seconds=4.5)
-    keyed_action(arm, "reload_bolt", reload_bolt(), seconds=3.2)
-    keyed_action(arm, "reload_shells", reload_shells(6), seconds=3.0)
-    keyed_action(arm, "reload_break", reload_break("shotgun", (0.5, 0.62), 2), seconds=2.0)
-    keyed_action(arm, "reload_grenade", reload_break("long", (0.58,), 3), seconds=2.2)
-    keyed_action(arm, "reload_cylinder", reload_cylinder(), seconds=2.4)
-    keyed_action(arm, "reload_tube", reload_tube(), seconds=3.5)
+    keyed_action(arm, "vault", vault(), seconds=0.68)
+    keyed_action(arm, "mount", mount(), seconds=0.6)
+    keyed_action(arm, "pull_up", pull_up(), seconds=1.15)
+    keyed_action(arm, "ladder", ladder(), loop=True, stride=28.0, seconds=1.0)
+    keyed_action(arm, "ladder_top", ladder_top(), seconds=0.9)
+    keyed_action(arm, "slide", slide(), seconds=0.75)
+    keyed_action(arm, "prone_down", prone_down(), seconds=0.6)
+    keyed_action(arm, "prone_up", prone_up(), seconds=0.6)
+    keyed_action(arm, "butt", butt(), seconds=1.0)
+    keyed_action(arm, "knife", knife(), seconds=0.72)
+    keyed_action(arm, "stagger", stagger(), seconds=0.85)
+    keyed_action(arm, "draw_long", draw_long(), seconds=0.6)
+    keyed_action(arm, "draw_side", draw_side(), seconds=0.4)
+    keyed_action(arm, "carry", carry(), loop=True, seconds=0.6)
     arm.animation_data.action = bpy.data.actions["run"]
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(HERE, "soldier.blend"))
 

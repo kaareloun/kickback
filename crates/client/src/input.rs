@@ -2,7 +2,12 @@ use bevy::{
     prelude::*,
     window::{CursorOptions, PrimaryWindow},
 };
-use kickback_sim::{Input, artillery, net::ClientMsg, rules::STRIKE_COST};
+use kickback_sim::{
+    Input, artillery,
+    net::ClientMsg,
+    rules::STRIKE_COST,
+    squads::{self, Order, OrderKind},
+};
 
 use crate::{
     LocalPlayer, Sim, TickSet,
@@ -16,7 +21,7 @@ impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, hide_cursor)
             .add_systems(FixedUpdate, send_input.in_set(TickSet::Input))
-            .add_systems(Update, (spectate, call_strike));
+            .add_systems(Update, (spectate, call_strike, give_order));
     }
 }
 
@@ -73,7 +78,9 @@ fn send_input(
         // The buy menu uses the number keys itself.
         select: if overlay { 0 } else { number },
         use_key: keys.pressed(KeyCode::KeyE),
-        throw: keys.pressed(KeyCode::Space) && !overlay,
+        // A tap shorter than a slow frame counts too.
+        throw: (keys.pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Space)) && !overlay,
+        melee: keys.pressed(KeyCode::KeyV) && !overlay,
         aim: cursor.0,
     };
     sim.0.set_input(me.0, input);
@@ -128,5 +135,33 @@ fn call_strike(
         out.write(ToServer(ClientMsg::Strike { x: cursor.0.x }));
     } else {
         artillery::call(&mut sim.0, me.0, cursor.0.x);
+    }
+}
+
+/// The keys of the squad orders.
+pub const ORDER_KEYS: [(OrderKind, KeyCode, &str, &str); 3] =
+    [(OrderKind::Follow, KeyCode::KeyZ, "Z", "FOLLOW"), (OrderKind::Hold, KeyCode::KeyC, "C", "HOLD"), (OrderKind::Attack, KeyCode::KeyG, "G", "ATTACK")];
+/// The same order this close to the last one takes it back.
+const SAME_PLACE: f32 = 160.0;
+
+/// Z calls the squad along, C holds the place the player stands on, G sends it to the cursor.
+fn give_order(
+    keys: Res<ButtonInput<KeyCode>>,
+    cursor: Res<CursorWorld>,
+    me: Res<LocalPlayer>,
+    mut sim: ResMut<Sim>,
+    online: Option<Res<NetStatus>>,
+    mut out: MessageWriter<ToServer>,
+) {
+    let Some(kind) = ORDER_KEYS.iter().find(|k| keys.just_pressed(k.1)).map(|k| k.0) else { return };
+    let Some(s) = sim.0.soldier(me.0).filter(|s| s.alive) else { return };
+    let Some(squad) = squads::squad_of(&sim.0, me.0).filter(|q| q.leader == me.0 && q.members.len() > 1) else { return };
+    let at = if kind == OrderKind::Attack { cursor.0 } else { s.pos };
+    let again = squad.order.is_some_and(|o| o.kind == kind && (kind == OrderKind::Follow || (o.at.x - at.x).abs() < SAME_PLACE));
+    let order = (!again).then_some(Order { kind, at });
+    if online.is_some() {
+        out.write(ToServer(ClientMsg::Order(order)));
+    } else {
+        squads::give_order(&mut sim.0, me.0, order);
     }
 }

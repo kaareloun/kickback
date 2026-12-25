@@ -33,12 +33,15 @@ const SWITCH_SECS: f32 = 1.5;
 /// How much wider the view gets at the height of an artillery strike.
 const BLAST_PULL: f32 = 0.9;
 /// Seconds the camera stays where you died, before it moves to your killer or a teammate.
-const DEATH_HOLD: f32 = 1.6;
+const DEATH_HOLD: f32 = 1.3;
 /// Seconds the camera then stays on your killer before it moves to a teammate.
 const KILL_CAM: f32 = 3.0;
 /// While dead, the camera glides to a new target this slowly instead of jumping.
-const GLIDE_RATE: f32 = 2.2;
+const GLIDE_RATE: f32 = 3.0;
 const GLIDE_SECS: f32 = 1.4;
+/// A new life starts this much closer in, and the view settles back out over `ARRIVE_SECONDS`.
+const ARRIVE_ZOOM: f32 = 0.12;
+const ARRIVE_SECONDS: f32 = 0.9;
 /// How much wider the view gets in the break after a round.
 const ROUND_PULL: f32 = 0.45;
 /// Game speed right after the round-deciding moment. It eases back to full over `SLOW_SECONDS`.
@@ -137,7 +140,7 @@ impl Plugin for CameraPlugin {
             .init_resource::<FreeLook>()
             .add_systems(Startup, spawn_camera)
             .add_systems(PreUpdate, (fit_render_size, update_cursor_world).chain())
-            .add_systems(PreUpdate, toggle_bloom.run_if(resource_changed::<Graphics>))
+            .add_systems(PreUpdate, set_quality.run_if(resource_changed::<Graphics>))
             .add_systems(Update, (wheel_zoom, pick_fighter.run_if(resource_exists::<FollowAction>), follow).chain())
             .add_systems(Update, slow_motion);
     }
@@ -173,7 +176,8 @@ fn spawn_camera(mut commands: Commands, window: Option<Single<(), With<PrimaryWi
     commands.spawn((ScreenImage, Sprite::default(), RenderLayers::layer(SCREEN_LAYER), Pickable::IGNORE));
 }
 
-fn toggle_bloom(graphics: Res<Graphics>, camera: Single<Entity, With<MainCamera>>, mut commands: Commands) {
+fn set_quality(graphics: Res<Graphics>, camera: Single<Entity, With<MainCamera>>, mut commands: Commands) {
+    commands.entity(*camera).insert(graphics.msaa());
     if !graphics.bloom() {
         commands.entity(*camera).remove::<Bloom>();
         return;
@@ -287,7 +291,8 @@ pub(crate) fn follow(
     mut drama: Local<Drama>,
 ) {
     let (focus, look) = &mut *aim;
-    let Drama { killer, round_pull, dead_for, watching, glide, ads } = &mut *drama;
+    let Drama { killer, round_pull, dead_for, watching, glide, ads, arrive } = &mut *drama;
+    *arrive = (*arrive - time.delta_secs() / ARRIVE_SECONDS).max(0.0);
     // Aiming down the sights leans the view out toward the cursor and closes in a little.
     let aiming = sim.0.soldier(me.0).is_some_and(|s| s.alive && s.aiming);
     ads.smooth_nudge(&if aiming { 1.0 } else { 0.0 }, 8.0, time.delta_secs());
@@ -297,6 +302,11 @@ pub(crate) fn follow(
             && by != me.0
         {
             *killer = Some((by, 0.0));
+        }
+        // A cut to the new life, not a race across the map.
+        if matches!(event, Event::Spawned { id, .. } if *id == me.0) {
+            *focus = None;
+            *arrive = 1.0;
         }
     }
     *killer = killer.map(|(id, t)| (id, t + time.delta_secs())).filter(|&(id, t)| {
@@ -358,7 +368,7 @@ pub(crate) fn follow(
     round_pull.smooth_nudge(&if sim.0.round_over_in > 0.0 { 1.0 } else { 0.0 }, 1.5, time.delta_secs());
     // The kill cam leans in on the killer.
     let kill_cam = if killer.is_some() && *dead_for >= DEATH_HOLD { -0.15 } else { 0.0 };
-    let scale = 1.0 + BLAST_PULL * pull + ROUND_PULL * *round_pull + kill_cam - AIM_ZOOM * *ads;
+    let scale = 1.0 + BLAST_PULL * pull + ROUND_PULL * *round_pull + kill_cam - AIM_ZOOM * *ads - ARRIVE_ZOOM * arrive.powi(2);
     if let Projection::Orthographic(o) = &mut **projection {
         o.scale = scale;
         o.scaling_mode = ScalingMode::FixedHorizontal { viewport_width: width };
@@ -426,6 +436,8 @@ pub(crate) struct Drama {
     glide: f32,
     /// 0..1, how far into aiming down the sights the view is.
     ads: f32,
+    /// 1 at a spawn, down to 0.
+    arrive: f32,
 }
 
 /// Smooth noise in -1..1 from sines: a slow sway under a fast rattle.

@@ -5,7 +5,7 @@ use bevy::{
     window::{CursorOptions, PrimaryWindow},
 };
 use kickback_sim::{
-    Event, PlayerId, Soldier, Team, WeaponKind, World,
+    Event, Fits, Mods, PlayerId, Soldier, Team, WeaponKind, World,
     net::ClientMsg,
     rules::{MAX_SPREE, STRIKE_COST},
     shop::{self, Cosmetic, Loadout, Slot},
@@ -14,20 +14,23 @@ use kickback_sim::{
 
 use crate::{
     LocalPlayer, Sim, SimEvent,
+    bench::{self, Bench, PART_KEYS, picked},
     net_client::{NetStatus, ToServer},
     progress::{self, Profile},
 };
 
-const INK: Color = Color::srgb(0.93, 0.92, 0.88);
-const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
-const FAINT: Color = Color::srgba(0.93, 0.92, 0.88, 0.16);
+pub const INK: Color = Color::srgb(0.93, 0.92, 0.88);
+pub const DIM: Color = Color::srgba(0.93, 0.92, 0.88, 0.55);
+pub const FAINT: Color = Color::srgba(0.93, 0.92, 0.88, 0.16);
 const RUST: Color = Color::srgb(0.84, 0.38, 0.27);
 const SLATE: Color = Color::srgb(0.5, 0.62, 0.84);
 const GOLD: Color = Color::srgb(0.93, 0.74, 0.36);
-const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
+pub const PANEL: Color = Color::srgba(0.025, 0.03, 0.04, 0.72);
 const SHADE: Color = Color::srgb(0.02, 0.025, 0.03);
 const OPEN_TIME: f32 = 0.2;
 const CLOSE_TIME: f32 = 0.14;
+/// After a death the loadout waits this long, so the fall and the killer show first. B opens it sooner.
+const DEATH_WAIT: f32 = 3.4;
 
 pub struct ShopUiPlugin;
 
@@ -46,7 +49,7 @@ impl Plugin for ShopUiPlugin {
 pub struct ShopOpen(pub bool);
 
 #[derive(Resource, Default, Clone, Copy, PartialEq)]
-enum Tab {
+pub enum Tab {
     #[default]
     Weapons,
     Cosmetics,
@@ -64,7 +67,7 @@ impl Tab {
 }
 
 #[derive(Clone, Copy)]
-enum Action {
+pub enum Action {
     /// Unlocks a look and puts it on.
     Wear(Cosmetic),
     BuyWeapon(WeaponKind),
@@ -72,14 +75,18 @@ enum Action {
 }
 
 #[derive(Clone, Copy)]
-enum Press {
+pub enum Press {
     Tab(Tab),
     Act(Action),
+    /// Puts the primary (false) or the sidearm (true) on the bench.
+    Bench(bool),
+    /// Fits a part to this gun or takes it off.
+    Fit(WeaponKind, Mods),
 }
 
 /// What a click does, the background while hovered and the background otherwise.
 #[derive(Component)]
-pub struct ShopButton(Press, Color, Color);
+pub struct ShopButton(pub Press, pub Color, pub Color);
 
 /// How far the menu has slid in, 0 to 1.
 #[derive(Component)]
@@ -119,12 +126,13 @@ fn demo(mut open: ResMut<ShopOpen>, mut tab: ResMut<Tab>, mut sim: ResMut<Sim>, 
     act(&mut sim.0, me.0, Action::BuyWeapon(WeaponKind::Rifle));
 }
 
-fn backdrop(alpha: f32) -> BackgroundGradient {
-    // Dark behind the panel on the left, clear on the right, so the game stays in view.
+fn backdrop(alpha: f32, tab: Tab) -> BackgroundGradient {
+    // The looks leave the right side clear, so the player sees the man who wears them.
+    let right = if tab == Tab::Weapons { 0.8 } else { 0.0 };
     BackgroundGradient::from(LinearGradient::to_right(vec![
         ColorStop::percent(SHADE.with_alpha(0.92 * alpha), 0.0),
         ColorStop::percent(SHADE.with_alpha(0.84 * alpha), 60.0),
-        ColorStop::percent(SHADE.with_alpha(0.0), 88.0),
+        ColorStop::percent(SHADE.with_alpha(right * alpha), 88.0),
     ]))
 }
 
@@ -140,12 +148,12 @@ fn setup(mut commands: Commands) {
             display: Display::None,
             ..default()
         },
-        backdrop(0.0),
+        backdrop(0.0, Tab::Weapons),
         GlobalZIndex(100),
     ));
 }
 
-/// B opens and closes it. It also opens when the player dies, and closes again when the player is back up. On the first
+/// B opens and closes it. It also opens `DEATH_WAIT` after the player dies, and closes again when the player is back up. On the first
 /// spawn without a primary it opens too, and closes once a primary is picked.
 #[allow(clippy::too_many_arguments)]
 fn toggle(
@@ -154,6 +162,8 @@ fn toggle(
     mut events: MessageReader<SimEvent>,
     me: Res<LocalPlayer>,
     sim: Res<Sim>,
+    time: Res<Time>,
+    mut wait: Local<Option<f32>>,
     mut opened_on_death: Local<bool>,
     mut opened_on_spawn: Local<bool>,
     mut greeted: Local<Option<PlayerId>>,
@@ -165,8 +175,19 @@ fn toggle(
     #[cfg(not(feature = "menu"))]
     let in_game = true;
     let me_soldier = sim.0.soldier(me.0);
-    if events.read().any(|e| matches!(e.0, Event::Killed { victim, .. } if victim == me.0)) && !open.0 {
-        (open.0, *opened_on_death, *opened_on_spawn) = (true, true, false);
+    if events.read().any(|e| matches!(e.0, Event::Killed { victim, .. } if victim == me.0)) {
+        *wait = Some(DEATH_WAIT);
+    } else if me_soldier.is_some_and(|s| s.alive) {
+        *wait = None;
+    }
+    if let Some(left) = wait.as_mut() {
+        *left -= time.delta_secs();
+    }
+    if wait.is_some_and(|left| left <= 0.0) {
+        *wait = None;
+        if !open.0 {
+            (open.0, *opened_on_death, *opened_on_spawn) = (true, true, false);
+        }
     } else if *opened_on_death && me_soldier.is_some_and(|s| s.alive) {
         (open.0, *opened_on_death) = (false, false);
     } else if *opened_on_spawn && me_soldier.is_some_and(|s| s.has_primary()) {
@@ -178,7 +199,9 @@ fn toggle(
         }
     }
     if keys.just_pressed(KeyCode::KeyB) {
-        (*opened_on_death, *opened_on_spawn) = (false, false);
+        // Opened while down, it still closes on the way back.
+        *opened_on_death = !open.0 && me_soldier.is_some_and(|s| !s.alive);
+        (*wait, *opened_on_spawn) = (None, false);
         open.0 = !open.0;
     } else if open.0 && keys.just_pressed(KeyCode::Escape) {
         (open.0, *opened_on_spawn) = (false, false);
@@ -191,16 +214,16 @@ fn toggle(
 }
 
 /// Slides the menu in from the left and fades the backdrop with it.
-fn slide(time: Res<Time>, open: Res<ShopOpen>, root: Single<(&mut ShopRoot, &mut Node, &mut BackgroundGradient)>) {
+fn slide(time: Res<Time>, open: Res<ShopOpen>, tab: Res<Tab>, root: Single<(&mut ShopRoot, &mut Node, &mut BackgroundGradient)>) {
     let (mut root, mut node, mut gradient) = root.into_inner();
     let step = time.delta_secs() / if open.0 { OPEN_TIME } else { -CLOSE_TIME };
     let t = (root.0 + step).clamp(0.0, 1.0);
-    if t == root.0 {
+    if t == root.0 && !tab.is_changed() {
         return;
     }
     root.0 = t;
     node.display = if t > 0.0 { Display::Flex } else { Display::None };
-    *gradient = backdrop(ease(t));
+    *gradient = backdrop(ease(t), *tab);
 }
 
 fn ease(t: f32) -> f32 {
@@ -224,12 +247,15 @@ fn hover(mut buttons: Query<(&ShopButton, &Hovered, &mut BackgroundColor), Chang
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_click(
     mut click: On<PointerClick>,
     buttons: Query<&ShopButton>,
     mut tab: ResMut<Tab>,
     mut sim: ResMut<Sim>,
     me: Res<LocalPlayer>,
+    mut bench: ResMut<Bench>,
+    mut profile: ResMut<Profile>,
     online: Option<Res<NetStatus>>,
     mut to_server: MessageWriter<ToServer>,
 ) {
@@ -237,8 +263,22 @@ fn on_click(
     click.propagate(false);
     match button.0 {
         Press::Tab(t) => *tab = t,
-        Press::Act(action) => apply(&mut sim.0, me.0, action, online.is_some(), &mut to_server),
+        Press::Act(action) => {
+            if let Action::BuyWeapon(kind) = action {
+                bench.sidearm = kind.is_secondary();
+            }
+            apply(&mut sim.0, me.0, action, online.is_some(), &mut to_server);
+        }
+        Press::Bench(sidearm) => bench.sidearm = sidearm,
+        Press::Fit(kind, part) => fit(&mut profile, kind, part),
     }
+}
+
+/// The parts are kept with the player's progress. `bench::keep_fits` and the net client pass them on.
+fn fit(profile: &mut Profile, kind: WeaponKind, part: Mods) {
+    let mods = &mut profile.fits[kind as usize];
+    *mods = mods.toggle(part);
+    profile.save();
 }
 
 /// Online the server decides. The change is also made here so the menu answers at once.
@@ -250,7 +290,7 @@ fn apply(world: &mut World, me: PlayerId, action: Action, online: bool, to_serve
 }
 
 /// Keys that pick the primaries in order, and their labels.
-const PICK_KEYS: [(KeyCode, &str); 11] = [
+const PICK_KEYS: [(KeyCode, &str); 10] = [
     (KeyCode::Digit1, "1"),
     (KeyCode::Digit2, "2"),
     (KeyCode::Digit3, "3"),
@@ -261,16 +301,18 @@ const PICK_KEYS: [(KeyCode, &str); 11] = [
     (KeyCode::Digit8, "8"),
     (KeyCode::Digit9, "9"),
     (KeyCode::Digit0, "0"),
-    (KeyCode::Minus, "-"),
 ];
 
-/// Left and right arrows switch tabs. On the weapons tab 1 to 0 and minus pick a primary, Shift with a number a sidearm.
+/// Left and right arrows switch tabs. On the weapons tab 1 to 0 pick a primary, Shift with a number a sidearm, and `PART_KEYS` fit parts.
+#[allow(clippy::too_many_arguments)]
 fn keys_pick(
     keys: Res<ButtonInput<KeyCode>>,
     open: Res<ShopOpen>,
     mut tab: ResMut<Tab>,
     mut sim: ResMut<Sim>,
     me: Res<LocalPlayer>,
+    mut bench: ResMut<Bench>,
+    mut profile: ResMut<Profile>,
     online: Option<Res<NetStatus>>,
     mut to_server: MessageWriter<ToServer>,
 ) {
@@ -285,6 +327,15 @@ fn keys_pick(
     if *tab != Tab::Weapons {
         return;
     }
+    if let Some(n) = PART_KEYS.iter().position(|&(k, _)| keys.just_pressed(k))
+        && let Some(s) = sim.0.soldier(me.0)
+    {
+        let (primary, secondary) = picked(s);
+        let kind = bench.gun(primary, secondary);
+        if kind.takes(Mods::EVERY[n]) {
+            fit(&mut profile, kind, Mods::EVERY[n]);
+        }
+    }
     let Some(n) = PICK_KEYS.iter().position(|&(k, _)| keys.just_pressed(k)) else { return };
     let action = if keys.pressed(KeyCode::ShiftLeft) {
         WeaponKind::SECONDARIES.get(n).map(|&kind| Action::BuyWeapon(kind))
@@ -292,6 +343,7 @@ fn keys_pick(
         WeaponKind::PRIMARIES.get(n).map(|&kind| Action::BuyWeapon(kind))
     };
     if let Some(action) = action {
+        bench.sidearm = keys.pressed(KeyCode::ShiftLeft);
         apply(&mut sim.0, me.0, action, online.is_some(), &mut to_server);
     }
 }
@@ -317,20 +369,24 @@ struct Shown {
     secondary: WeaponKind,
     /// Looks unlock with the player's rank.
     rank: u32,
+    sidearm: bool,
+    fits: Fits,
 }
 
 impl Shown {
-    fn of(tab: Tab, s: &Soldier, can_buy: bool, rank: u32) -> Shown {
+    fn of(tab: Tab, s: &Soldier, can_buy: bool, profile: &Profile, bench: &Bench) -> Shown {
+        let (primary, secondary) = picked(s);
         Shown {
             tab,
-            rank,
+            rank: progress::rank(profile.xp).0,
+            sidearm: bench.sidearm,
+            fits: profile.fits,
             loadout: s.loadout.clone(),
             spree: s.spree,
             team: s.team,
             can_pick: can_buy || !s.alive,
-            // A dead soldier sees the gear of the next spawn.
-            primary: if s.alive { s.has_primary().then_some(s.weapon.kind) } else { (s.kit.primary != WeaponKind::Pistol).then_some(s.kit.primary) },
-            secondary: if s.alive { s.secondary.kind } else { s.kit.secondary },
+            primary,
+            secondary,
         }
     }
 }
@@ -343,11 +399,12 @@ fn rebuild(
     sim: Res<Sim>,
     me: Res<LocalPlayer>,
     profile: Res<Profile>,
+    bench: Res<Bench>,
     root: Single<(Entity, &ShopRoot)>,
     mut last: Local<Option<Shown>>,
 ) {
     let Some(s) = sim.0.soldier(me.0) else { return };
-    let shown = Shown::of(*tab, s, kickback_sim::rules::can_buy(&sim.0, s), progress::rank(profile.xp).0);
+    let shown = Shown::of(*tab, s, kickback_sim::rules::can_buy(&sim.0, s), &profile, &bench);
     let (root, ShopRoot(t)) = *root;
     let sliding = *t > 0.0 && *t < 1.0;
     if *t == 0.0 || (!sliding && last.as_ref() == Some(&shown)) {
@@ -358,7 +415,7 @@ fn rebuild(
     let accent = if shown.team == Team::Red { RUST } else { SLATE };
     let shift = -36.0 * (1.0 - ease(*t));
 
-    let panel = Node { width: percent(100), max_width: px(1040), height: percent(100), flex_direction: FlexDirection::Column, ..default() };
+    let panel = Node { width: percent(100), max_width: px(if tab == Tab::Weapons { 1500 } else { 1040 }), height: percent(100), flex_direction: FlexDirection::Column, ..default() };
     commands.entity(root).despawn_children().with_children(|p| {
         p.spawn((panel, UiTransform::from_translation(Val2::px(shift, 0.0)))).with_children(|p| {
             p.spawn((
@@ -386,7 +443,7 @@ fn rebuild(
 
             p.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, padding: UiRect::vertical(px(22)), ..default() })
                 .with_children(|p| match tab {
-                    Tab::Weapons => weapons(p, &shown, accent),
+                    Tab::Weapons => weapons(p, &shown, &bench, accent),
                     Tab::Cosmetics => cosmetics(p, &shown.loadout, shown.rank, accent),
                 });
 
@@ -416,39 +473,45 @@ fn spree_meter(p: &mut ChildSpawnerCommands, spree: u32) {
     });
 }
 
-fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, accent: Color) {
+fn weapons(p: &mut ChildSpawnerCommands, shown: &Shown, bench: &Bench, accent: Color) {
     let all = WeaponKind::PRIMARIES.iter().chain(&WeaponKind::SECONDARIES).map(|k| k.stats());
     let top = all.fold([0.0f32; 3], |m, st| {
         let v = bars(&st);
         [m[0].max(v[0]), m[1].max(v[1]), m[2].max(v[2])]
     });
     let owned = |kind: WeaponKind| shown.primary == Some(kind) || shown.secondary == kind;
-    p.spawn(Node { column_gap: px(28), ..default() }).with_children(|p| {
+    let press = |kind: WeaponKind| match owned(kind) {
+        true => Some(Press::Bench(kind.is_secondary())),
+        false => shown.can_pick.then_some(Press::Act(Action::BuyWeapon(kind))),
+    };
+    p.spawn(Node { column_gap: px(24), ..default() }).with_children(|p| {
         p.spawn(column()).with_children(|p| {
-            section_head(p, "PRIMARY", "FREE   1 TO 0, MINUS", accent, true);
+            section_head(p, "PRIMARY", "1 TO 0", accent, stat_names);
             for (&kind, (_, key)) in WeaponKind::PRIMARIES.iter().zip(PICK_KEYS) {
-                let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
-                weapon_row(p, kind, key.to_string(), owned(kind), pick, accent, top);
+                weapon_row(p, kind, key.to_string(), owned(kind), press(kind), accent, top);
             }
         });
         p.spawn(column()).with_children(|p| {
-            section_head(p, "SIDEARM", "FREE   SHIFT 1 TO 9", accent, true);
+            section_head(p, "SIDEARM", "SHIFT 1 TO 5", accent, stat_names);
             let sidearms = WeaponKind::SECONDARIES;
             for (n, &kind) in sidearms.iter().enumerate() {
-                let pick = (shown.can_pick && !owned(kind)).then_some(Action::BuyWeapon(kind));
-                weapon_row(p, kind, format!("S{}", n + 1), owned(kind), pick, accent, top);
+                weapon_row(p, kind, format!("S{}", n + 1), owned(kind), press(kind), accent, top);
             }
             p.spawn(Node { height: px(22), ..default() });
-            section_head(p, "SPREE REWARD", "KILLS AND CAPTURES EARN POINTS", GOLD, false);
+            section_head(p, "SPREE REWARD", "FROM KILLS AND CAPTURES", GOLD, |_| {});
             let ready = shown.spree >= STRIKE_COST;
             shop_row(p, false, None, GOLD).with_children(|p| {
                 p.spawn((Node { width: px(28), ..default() }, children![keycap("T", if ready { GOLD } else { DIM })]));
                 p.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, row_gap: px(2), ..default() }).with_children(|p| {
                     p.spawn((text("ARTILLERY BARRAGE", 17.0, if ready { INK } else { DIM }), TextLayout::no_wrap()));
-                    p.spawn(caps("SHELLS RAIN ON THE AREA UNDER YOUR CURSOR", 10.0, DIM));
+                    p.spawn(caps("SHELLS FALL UNDER YOUR CURSOR", 10.0, DIM));
                 });
-                p.spawn((Node { width: px(64), ..default() }, caps(format!("{STRIKE_COST} PTS"), 11.0, GOLD.with_alpha(if ready { 1.0 } else { 0.4 }))));
+                p.spawn((Node { width: px(48), ..default() }, caps(format!("{STRIKE_COST} PTS"), 11.0, GOLD.with_alpha(if ready { 1.0 } else { 0.4 }))));
             });
+        });
+        p.spawn(Node { flex_grow: 1.35, ..column() }).with_children(|p| {
+            let gun = bench.gun(shown.primary, shown.secondary);
+            bench::column(p, bench, shown.primary, shown.secondary, shown.fits[gun as usize], accent);
         });
     });
 }
@@ -457,21 +520,25 @@ fn column() -> Node {
     Node { flex_grow: 1.0, flex_basis: px(0), min_width: px(0), flex_direction: FlexDirection::Column, row_gap: px(2), ..default() }
 }
 
-/// A section title on a dark plate, with its accent line on top. Free sections show the stat column names.
-fn section_head(p: &mut ChildSpawnerCommands, title: &str, keys: &str, accent: Color, stats: bool) {
+const STAT_WIDTH: f32 = 38.0;
+
+fn stat_names(p: &mut ChildSpawnerCommands) {
+    for label in ["DMG", "RATE", "MAG"] {
+        p.spawn((Node { width: px(STAT_WIDTH), ..default() }, caps(label, 10.0, DIM)));
+    }
+}
+
+/// A section title on a dark plate, with its accent line on top. `right` fills its right end.
+pub fn section_head(p: &mut ChildSpawnerCommands, title: &str, keys: &str, accent: Color, right: impl FnOnce(&mut ChildSpawnerCommands)) {
     p.spawn((
-        Node { align_items: AlignItems::Center, column_gap: px(14), padding: UiRect::new(px(12), px(10), px(9), px(9)), border: UiRect::top(px(2)), margin: UiRect::bottom(px(4)), ..default() },
+        Node { align_items: AlignItems::Center, column_gap: px(10), height: px(38), padding: UiRect::horizontal(px(12)), border: UiRect::top(px(2)), margin: UiRect::bottom(px(4)), ..default() },
         BackgroundColor(PANEL),
         BorderColor::all(accent),
     ))
     .with_children(|p| {
         p.spawn((text(title, 15.0, INK), LetterSpacing::Px(3.0), TextLayout::no_wrap()));
         p.spawn((caps(keys, 10.0, DIM), TextLayout::no_wrap(), Node { flex_grow: 1.0, ..default() }));
-        if stats {
-            for label in ["DMG", "RATE", "MAG"] {
-                p.spawn((Node { width: px(52), ..default() }, caps(label, 10.0, DIM)));
-            }
-        }
+        right(p);
     });
 }
 
@@ -482,34 +549,34 @@ fn bars(stats: &WeaponStats) -> [f32; 3] {
 }
 
 /// A row that can be picked is a button. An owned row is filled with the accent colour. Others are dimmed.
-fn shop_row<'a>(p: &'a mut ChildSpawnerCommands, owned: bool, pick: Option<Action>, accent: Color) -> EntityCommands<'a> {
+pub fn shop_row<'a>(p: &'a mut ChildSpawnerCommands, owned: bool, press: Option<Press>, accent: Color) -> EntityCommands<'a> {
     let base = if owned { accent.with_alpha(0.12) } else { PANEL.with_alpha(0.35) };
     let node = Node {
         align_items: AlignItems::Center,
-        column_gap: px(14),
-        padding: UiRect::new(px(10), px(10), px(7), px(7)),
+        column_gap: px(10),
+        padding: UiRect::new(px(10), px(12), px(7), px(7)),
         border: UiRect::left(px(2)),
         ..default()
     };
     let mut row = p.spawn((node, BorderColor::all(if owned { accent } else { Color::NONE }), BackgroundColor(base)));
-    if let Some(action) = pick {
-        row.insert((ShopButton(Press::Act(action), INK.with_alpha(0.035), base), Hovered::default()));
+    if let Some(press) = press {
+        row.insert((ShopButton(press, INK.with_alpha(0.035), base), Hovered::default()));
     }
     row
 }
 
 #[allow(clippy::too_many_arguments)]
-fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, key: String, owned: bool, pick: Option<Action>, accent: Color, top: [f32; 3]) {
+fn weapon_row(p: &mut ChildSpawnerCommands, kind: WeaponKind, key: String, owned: bool, press: Option<Press>, accent: Color, top: [f32; 3]) {
     let stats = kind.stats();
-    let ink = if owned || pick.is_some() { INK } else { DIM };
-    shop_row(p, owned, pick, accent).with_children(|p| {
+    let ink = if press.is_some() { INK } else { DIM };
+    shop_row(p, owned, press, accent).with_children(|p| {
         p.spawn((Node { width: px(28), ..default() }, children![keycap(&key, DIM)]));
         p.spawn(Node { flex_grow: 1.0, flex_basis: px(0), min_width: px(0), flex_direction: FlexDirection::Column, ..default() }).with_children(|p| {
             p.spawn((text(stats.name, 17.0, ink), TextLayout::no_wrap()));
             p.spawn((text(stats.note, 10.0, DIM), TextLayout::no_wrap()));
         });
         for (value, max) in bars(&stats).into_iter().zip(top) {
-            p.spawn((Node { width: px(52), height: px(3), ..default() }, BackgroundColor(FAINT))).with_child((
+            p.spawn((Node { width: px(STAT_WIDTH), height: px(3), ..default() }, BackgroundColor(FAINT))).with_child((
                 Node { width: percent((value / max).max(0.06) * 100.0), height: percent(100), ..default() },
                 BackgroundColor(if owned { accent } else { ink.with_alpha(0.75) }),
             ));
@@ -533,7 +600,7 @@ fn cosmetics(p: &mut ChildSpawnerCommands, loadout: &Loadout, rank: u32, accent:
                     let needs = progress::unlock_rank(cosmetic);
                     let open = needs <= rank;
                     let action = if loadout.owns(cosmetic) { Action::Equip(cosmetic) } else { Action::Wear(cosmetic) };
-                    shop_row(p, worn, (!worn && open).then_some(action), accent).with_children(|p| {
+                    shop_row(p, worn, (!worn && open).then_some(Press::Act(action)), accent).with_children(|p| {
                         p.spawn((Node { flex_grow: 1.0, ..default() }, text(*name, 17.0, if open { INK } else { DIM })));
                         let (label, color) = match (worn, open) {
                             (true, _) => ("WORN".to_string(), INK),
@@ -556,15 +623,15 @@ fn slot_name(slot: Slot) -> &'static str {
     }
 }
 
-fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
+pub fn text(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
     (Text::new(value), crate::ui_font(size), TextColor(color))
 }
 
-fn caps(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
+pub fn caps(value: impl Into<String>, size: f32, color: Color) -> impl Bundle {
     (text(value, size, color), LetterSpacing::Px(1.8))
 }
 
-fn keycap(key: &str, color: Color) -> impl Bundle {
+pub fn keycap(key: &str, color: Color) -> impl Bundle {
     (
         Node { min_width: px(18), justify_content: JustifyContent::Center, padding: UiRect::axes(px(4), px(1)), border: px(1).all(), ..default() },
         BorderColor::all(color),

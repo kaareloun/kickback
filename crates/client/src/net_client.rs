@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use bevy::prelude::*;
 use kickback_sim::net::{self, ClientMsg, PlayerInfo, ServerMsg};
-use kickback_sim::{DT, Input, World, movement};
+use kickback_sim::{DT, Fits, Input, WeaponKind, World, movement};
 
 use crate::{LocalPlayer, PrevPositions, Sim, SimEvent, TickSet};
 
@@ -43,6 +43,7 @@ struct Net {
     last_ping: f32,
     /// The rank last told to the server.
     rank_sent: u16,
+    fits_sent: Fits,
 }
 
 impl Plugin for NetClientPlugin {
@@ -154,6 +155,7 @@ fn net_tick(
         return;
     }
 
+    world.coast();
     let id = me.0;
     // Read before the snapshot: apply_snapshot overwrites the soldier with the server's.
     let input = world.soldier(id).map(|s| s.input);
@@ -175,6 +177,13 @@ fn net_tick(
     if net.rank_sent != rank {
         net.rank_sent = rank;
         conn.send(net::encode_client(&ClientMsg::Rank { rank }));
+    }
+    for weapon in WeaponKind::EVERY {
+        let mods = profile.fits[weapon as usize];
+        if net.fits_sent[weapon as usize] != mods {
+            net.fits_sent[weapon as usize] = mods;
+            conn.send(net::encode_client(&ClientMsg::Fit { weapon, mods }));
+        }
     }
     if time.elapsed_secs() - net.last_ping >= 1.0 {
         net.last_ping = time.elapsed_secs();
@@ -215,7 +224,7 @@ fn net_tick(
         // Snapshots come every other tick. In between, others move on their last velocity.
         None => {
             for s in world.soldiers.iter_mut().filter(|s| s.alive && s.id != id) {
-                s.pos += s.vel * DT;
+                movement::coast(s);
             }
             for b in &mut world.bullets {
                 b.pos += b.vel * DT;

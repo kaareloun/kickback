@@ -13,13 +13,16 @@ struct Atmos {
 // The map's biomes, see Biomes in weather.rs: the share of each biome (autumn, winter, steppe, marsh) in the end,
 // middle and centre bands, the band edges, then what falls and the fog in each biome now.
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var<uniform> biome: array<vec4<f32>, 6>;
+// The boxes under a roof near the camera: min, max. And how many.
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var<uniform> rooms: array<vec4<f32>, 16>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var<uniform> room_count: vec4<f32>;
 
 // Sun placement from background.wesl, so the mist glows toward the drawn sun.
 const CAM_REF_Y: f32 = 200.0;
 const SKY_PARALLAX: f32 = 0.03;
 const SUN_Y: f32 = 455.0;
 
-const WIND: vec2<f32> = vec2(-34.0, -20.0);
+const WIND: vec2<f32> = vec2(34.0, -20.0);
 const ASH: vec3<f32> = vec3(0.27, 0.21, 0.18);
 const PAPER: vec3<f32> = vec3(0.36, 0.33, 0.28);
 const SNOW: vec3<f32> = vec3(0.78, 0.8, 0.86);
@@ -71,6 +74,16 @@ fn fbm(p: vec2<f32>, octaves: i32) -> f32 {
         a *= 0.5;
     }
     return v;
+}
+
+// 0 under a roof, 1 in the open. A few flakes and drops still blow in at the edges.
+fn open_sky(p: vec2<f32>) -> f32 {
+    var out = 1.0;
+    for (var i = 0u; i < u32(room_count.x); i++) {
+        let r = rooms[i];
+        out = min(out, smoothstep(-26.0, 2.0, max(max(r.x - p.x, p.x - r.z), max(r.y - p.y, p.y - r.w))));
+    }
+    return out;
 }
 
 fn sun_rel(cam_y: f32) -> vec2<f32> {
@@ -138,18 +151,18 @@ fn flakes(rel: vec2<f32>, cam: vec2<f32>, cell: f32, p: f32, size: f32, density:
 }
 
 fn snow_vel() -> vec2<f32> {
-    return vec2(-25.0 - 190.0 * storm.x, -70.0);
+    return vec2(25.0 + 190.0 * storm.x, -70.0);
 }
 
 fn dust_vel() -> vec2<f32> {
-    return vec2(-280.0 - 420.0 * storm.x, -12.0);
+    return vec2(280.0 + 420.0 * storm.x, -12.0);
 }
 
 // Dust carried along in long streaks. Returns how thick it is at this world point.
 fn dust_cloud(world: vec2<f32>) -> f32 {
     let t = globals.time;
-    let n = fbm(vec2(world.x / 520.0 + t * (0.35 + 0.6 * storm.x), world.y / 90.0), 3);
-    let streak = noise(vec2(world.x / 140.0 + t * (1.2 + 2.0 * storm.x), world.y / 9.0));
+    let n = fbm(vec2(world.x / 520.0 - t * (0.35 + 0.6 * storm.x), world.y / 90.0), 3);
+    let streak = noise(vec2(world.x / 140.0 - t * (1.2 + 2.0 * storm.x), world.y / 9.0));
     return smoothstep(0.32, 0.75, n) * (0.65 + 0.35 * streak);
 }
 
@@ -158,7 +171,7 @@ fn rain(rel: vec2<f32>, cam: vec2<f32>, cell: f32, p: f32, density: f32, seed: f
     if density <= 0.0 {
         return 0.0;
     }
-    let dir = normalize(vec2(-0.12 - 0.5 * storm.x, -1.0));
+    let dir = normalize(vec2(0.12 + 0.5 * storm.x, -1.0));
     let q = rel + cam * p;
     let across = dot(q, vec2(-dir.y, dir.x));
     let along = dot(q, dir) - 1500.0 * p * globals.time;
@@ -198,7 +211,8 @@ fn air(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     let valley = clamp(in.uv.x / 160.0, 0.0, 1.0);
     let sun = sun_rel(cam.y);
 
-    let here = local_weather(world.x);
+    let roofless = open_sky(world);
+    let here = local_weather(world.x) * vec4(roofless, roofless, 1.0, 1.0);
     let b = biomes(world.x);
 
     // Ground mist: pools in valleys, a thin rolling band on the ridges. The marsh breathes more of it.
@@ -253,7 +267,8 @@ fn particles(in: VertexOutput, cam: vec2<f32>) -> vec4<f32> {
     }
     // Fog, near rain, snow and dust close in from the edges of the view: the middle stays clear for the fight.
     let world = in.world_position.xy;
-    let here = local_weather(world.x);
+    let roofless = open_sky(world);
+    let here = local_weather(world.x) * vec4(roofless, roofless, 1.0, 1.0);
     let b = biomes(world.x);
     let far = smoothstep(150.0, 1100.0, length(rel * vec2(1.0, 1.7)));
     let wet = rain(rel, cam, 8.0, 1.0, 0.2 * here.x, 71.0) * 0.25 + rain(rel, cam, 15.0, 1.35, 0.12 * here.x, 91.0) * 0.15;

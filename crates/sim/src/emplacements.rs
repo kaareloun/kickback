@@ -7,7 +7,9 @@ use crate::{Event, Map, Vec2, WeaponKind, WeaponState, World, map::FOBS};
 pub const MAN_REACH: f32 = 45.0;
 /// Offsets from the FOB pole. The supply hut stands right of the pole and the crates left of it.
 const SPOTS: [(WeaponKind, f32); 2] = [(WeaponKind::Minigun, -190.0), (WeaponKind::Mortar, 200.0)];
+/// Guns of the FOBs. The two on the train come after them.
 pub const COUNT: usize = FOBS * SPOTS.len();
+pub const MOST: usize = COUNT + 2;
 /// The mortar never fires flatter or steeper than this, in radians from the ground.
 const MORTAR_FLAT: f32 = 0.8;
 const MORTAR_STEEP: f32 = 1.48;
@@ -16,12 +18,18 @@ const MORTAR_STEEP: f32 = 1.48;
 pub struct Emplacement {
     pub kind: WeaponKind,
     pub x: f32,
+    /// The car of the train it stands on.
+    pub car: Option<usize>,
     /// The gun while nobody mans it. It keeps its heat and magazine between crews.
     pub gun: Option<WeaponState>,
 }
 
 impl Emplacement {
+    /// Deep under the map while its train is away.
     pub fn pos(&self, map: &Map) -> Vec2 {
+        if let Some(car) = self.car {
+            return crate::train::gun_at(map, car).unwrap_or(Vec2::new(0.0, -1e5));
+        }
         Vec2::new(self.x, map.ground_height(self.x))
     }
 }
@@ -34,7 +42,10 @@ pub struct Mount {
 }
 
 pub fn build(map: &Map) -> Vec<Emplacement> {
-    map.fobs.iter().flat_map(|f| SPOTS.map(|(kind, dx)| Emplacement { kind, x: f.x + dx, gun: Some(WeaponState::new(kind)) })).collect()
+    let new = |kind, x, car| Emplacement { kind, x, car, gun: Some(WeaponState::new(kind)) };
+    let cars = map.track.map(|_| [0, crate::train::CARS - 1]);
+    let on_train = cars.into_iter().flatten().map(|car| new(WeaponKind::Minigun, map.width * 0.5, Some(car)));
+    map.fobs.iter().flat_map(|f| SPOTS.map(|(kind, dx)| new(kind, f.x + dx, None))).chain(on_train).collect()
 }
 
 /// Puts a manned gun back, as when its crew dies or leaves.
@@ -58,7 +69,7 @@ pub fn step(world: &mut World) {
         let busy = crate::rules::patient_of(world, s).is_some()
             || world.drops.iter().any(|d| d.pos.distance(s.pos + Vec2::Y * 10.0) < crate::drops::PICKUP_REACH);
         let near = |e: &Emplacement| e.gun.is_some() && e.pos(&world.map).distance(s.pos) < MAN_REACH;
-        let Some(at) = world.emplacements.iter().position(near).filter(|_| s.grounded && !busy) else { continue };
+        let Some(at) = world.emplacements.iter().position(near).filter(|_| s.grounded && !busy && !s.hands_busy()) else { continue };
         let pos = world.emplacements[at].pos(&world.map);
         let mut gun = world.emplacements[at].gun.take().expect("near() checked it");
         gun.spare = gun.kind.full_spare();

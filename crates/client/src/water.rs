@@ -38,6 +38,9 @@ const CLEAR_TOP: Vec4 = vec4(0.008, 0.014, 0.017, 0.94);
 const CLEAR_DEEP: Vec4 = vec4(0.004, 0.008, 0.01, 0.97);
 const MUD_TOP: Vec4 = vec4(0.06, 0.045, 0.026, 0.95);
 const MUD_DEEP: Vec4 = vec4(0.034, 0.025, 0.015, 0.98);
+/// Silty water out of the broken dam. It hides legs, but it is lighter than the ground.
+const FLOOD_TOP: Vec4 = vec4(0.062, 0.112, 0.122, 0.97);
+const FLOOD_DEEP: Vec4 = vec4(0.016, 0.036, 0.042, 0.98);
 /// Wet mud on the ground, at its foot and its top.
 const MUD_LOW: Vec4 = vec4(0.03, 0.021, 0.013, 0.98);
 const MUD_HIGH: Vec4 = vec4(0.062, 0.044, 0.027, 0.98);
@@ -513,6 +516,20 @@ fn water(
     for (j, f) in w.foam.iter_mut().enumerate() {
         *f = if at(j as f32 * STEP).is_some() { (*f - dt * 0.5).max(0.0) } else { 0.0 };
     }
+    // The flood from the dam runs outward in white waves that calm with the distance.
+    let flood = sim.0.dam.and_then(|d| d.front());
+    if let Some(front) = flood {
+        for (j, (f, wave)) in w.foam.iter_mut().zip(&mut w.waves).enumerate() {
+            let off = (j as f32 * STEP - map.width * 0.5).abs();
+            if off > front.min(1900.0) {
+                continue;
+            }
+            let run = (off * 0.021 - t * 3.1).sin() * 0.55 + (off * 0.057 - t * 5.2 + j as f32).sin() * 0.45;
+            let rough = (1.0 - off / 2100.0).max(0.12);
+            *f = f.max((run * 1.3 - 0.25).clamp(0.0, 1.0) * rough).max(1.0 - (front - off) / 160.0);
+            wave.y += run * 90.0 * rough * dt;
+        }
+    }
     w.drops.extend(pops);
     let wet: Vec<bool> = (0..w.waves.len()).map(|j| at(j as f32 * STEP).is_some()).collect();
     ripple(&mut w.waves, &wet, dt);
@@ -525,7 +542,7 @@ fn water(
     });
 
     let bright = 0.55 + 0.45 * light.day - 0.5 * light.night;
-    let (back, front) = build(map, &depth, w, t, weather.rain, bright, view);
+    let (back, front) = build(map, &depth, w, t, weather.rain, bright, view, flood);
     w.shown = depth;
     // The water behind the ground, so the ground hides its edges. A thin veil of it in front of the soldiers,
     // so who wades in it is in it, with the drops and the wet edges.
@@ -569,7 +586,8 @@ impl Quads {
 }
 
 /// The water behind the ground, and what goes in front of the soldiers. `bright` scales the mirrored sky with the time of day.
-fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, view: Option<(Vec2, Vec2)>) -> (Mesh, Mesh) {
+#[allow(clippy::too_many_arguments)]
+fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, view: Option<(Vec2, Vec2)>, flood: Option<f32>) -> (Mesh, Mesh) {
     let mut back_quads = Quads::default();
     let mut front_quads = Quads::default();
     let mut quad = |p: [Vec2; 4], c: [Vec4; 4]| back_quads.quad(p, c);
@@ -649,9 +667,12 @@ fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, vi
         let mirror = sky(x0);
         let mud = w.silt.get((x0 / STEP) as usize).copied().unwrap_or(0.0);
         // Clear water shows the world behind it, tinted; muddy water hides it. The sky lights the top a little.
-        let top = CLEAR_TOP.lerp(MUD_TOP, mud);
-        let deep = CLEAR_DEEP.lerp(MUD_DEEP, mud);
-        let line = (mirror * 1.3 + Vec3::splat(0.04)).extend(0.0);
+        let off = |x: f32| (x - map.width * 0.5).abs();
+        let flooded = flood.map_or(0.0, |f| ((f - off(x0)) / 80.0).clamp(0.0, 1.0));
+        let top = CLEAR_TOP.lerp(MUD_TOP, mud).lerp(FLOOD_TOP, flooded);
+        let deep = CLEAR_DEEP.lerp(MUD_DEEP, mud).lerp(FLOOD_DEEP, flooded);
+        let mud = mud.max(0.75 * flooded);
+        let line = (mirror * 1.3 + Vec3::splat(0.04 + 0.16 * flooded)).extend(0.0);
         let icy = frozen(map, x0);
         let parts = (step / STEP).ceil() as usize;
         for k in 0..parts {
@@ -725,7 +746,27 @@ fn build(map: &Map, depth: &[f32], w: &Water, t: f32, rain: f32, bright: f32, vi
             let froth = w.foam.get((x / STEP) as usize).copied().unwrap_or(0.0);
             if froth > 0.02 {
                 let white = (line.truncate() * 1.2 + Vec3::splat(0.06)).extend(0.55 * froth);
-                front([Vec2::new(x, y0 - 2.5), Vec2::new(nx, y1 - 2.5), Vec2::new(nx, y1 + 0.8), Vec2::new(x, y0 + 0.8)], [white.with_w(0.0), white.with_w(0.0), white, white]);
+                let thick = 2.5 + 5.0 * flooded;
+                front([Vec2::new(x, y0 - thick), Vec2::new(nx, y1 - thick), Vec2::new(nx, y1 + 0.8), Vec2::new(x, y0 + 0.8)], [white.with_w(0.0), white.with_w(0.0), white, white]);
+            }
+            // Foam drawn out into long streaks shows how the flood runs away from the wall.
+            if flooded > 0.0 {
+                for row in 0..4 {
+                    let r = row as f32;
+                    let streak = |x: f32| {
+                        let run = off(x) - t * (150.0 - 22.0 * r);
+                        ((run * 0.019 + r * 2.1).sin() * (run * 0.0083 + r * 4.3).sin() - 0.22).max(0.0) * flooded
+                    };
+                    let (s0, s1) = (streak(x), streak(nx));
+                    if s0.max(s1) <= 0.0 {
+                        continue;
+                    }
+                    let y = |b: f32, y: f32, x: f32| b + (y - b) * (0.84 - 0.23 * r) + (x * 0.017 + t + r).sin() * 1.5;
+                    let (c0, c1) = (y(b0, y0, x), y(b1, y1, nx));
+                    let pale = |s: f32| Vec4::new(0.34, 0.43, 0.45, 0.62 * s);
+                    let thick = 1.1 + 0.5 * r;
+                    front([Vec2::new(x, c0 - thick * s0), Vec2::new(nx, c1 - thick * s1), Vec2::new(nx, c1 + thick * s1), Vec2::new(x, c0 + thick * s0)], [pale(s0), pale(s1), pale(s1), pale(s0)]);
+                }
             }
             // The sky mirrored in the top of the water, fading with depth.
             let band = (mirror * 0.8).extend(0.32);

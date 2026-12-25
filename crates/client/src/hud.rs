@@ -10,6 +10,7 @@ use kickback_sim::place::Place;
 use kickback_sim::{
     Cause, Event, GrenadeKind, HitZone, MAX_HEALTH, PlayerId, Team, WeaponKind,
     rules::{self, MAX_SPREE, STRIKE_COST},
+    squads::{self, OrderKind},
 };
 
 use crate::{
@@ -46,8 +47,8 @@ const FEED_FADE: f32 = 0.6;
 const FEED_SLIDE: f32 = 0.18;
 const FEED_ROWS: usize = 5;
 /// The FOB strip under the clock stands for the whole map, this wide.
-const STRIP_WIDTH: f32 = 620.0;
-const BADGE: f32 = 34.0;
+pub(crate) const STRIP_WIDTH: f32 = 620.0;
+pub(crate) const BADGE: f32 = 34.0;
 
 pub struct HudPlugin;
 
@@ -56,7 +57,7 @@ impl Plugin for HudPlugin {
         app.init_resource::<Flash>().add_systems(Startup, setup).add_systems(
             Update,
             (
-                (read_events, (health, weapon, slots, score, spree, feed, crosshair, overlay, banner, (mvp, mvp_fade).chain(), objective, fob_strip, damage_arcs, accents)).chain(),
+                (read_events, (health, weapon, (slots, squad), score, spree, feed, crosshair, overlay, banner, (mvp, mvp_fade).chain(), objective, fob_strip, damage_arcs, accents)).chain(),
                 ticker,
                 (damage_numbers, grenade_tags),
                 strike_ready,
@@ -88,7 +89,7 @@ struct Ticker;
 struct TickerLine(f32);
 
 #[derive(Component)]
-struct HudRoot;
+pub(crate) struct HudRoot;
 /// Health, gun and spree. Hidden for spectators.
 #[derive(Component)]
 struct SoldierOnly;
@@ -145,7 +146,7 @@ struct FeedEdge(Color);
 #[derive(Component)]
 struct Crosshair;
 
-/// Grenade windup under the crosshair. It fills while fire is held with a grenade out.
+/// Under the crosshair: how far the LAW is aimed or the minigun has spun up.
 #[derive(Component)]
 struct WindupBar;
 /// Outward direction of one crosshair line.
@@ -169,6 +170,9 @@ struct DeathShade;
 #[derive(Component)]
 struct FlashWhite;
 /// The weapons the player carries, each with the number key that takes it in hand.
+/// The player's squad under the score plate: who is up, and the orders.
+#[derive(Component)]
+struct SquadList;
 #[derive(Component)]
 struct SlotsRow;
 #[derive(Component)]
@@ -278,12 +282,13 @@ fn setup(mut commands: Commands) {
             DeathShade,
             Node {
                 flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 row_gap: px(4),
+                // Over the body and the killer, under the callouts.
+                padding: UiRect::top(percent(20)),
                 ..full_screen()
             },
-            BackgroundColor(Color::srgba(0.02, 0.02, 0.03, 0.25)),
+            BackgroundColor(Color::srgba(0.02, 0.02, 0.03, 0.12)),
             Visibility::Hidden,
         ))
         .with_children(|p| {
@@ -518,6 +523,7 @@ fn setup(mut commands: Commands) {
                     p.spawn(caps("LOADOUT", 10.0, GOLD));
                 });
             });
+            p.spawn((SquadList, Node { flex_direction: FlexDirection::Column, row_gap: px(4), margin: UiRect::top(px(6)), ..default() }));
         });
 
     commands.spawn((
@@ -677,11 +683,15 @@ fn read_events(
                     (None, Some(Cause::Artillery)) => "ARTILLERY".to_string(),
                     (None, Some(Cause::Bleeding)) => "BLED OUT".to_string(),
                     (None, Some(Cause::Drowned)) => "DROWNED".to_string(),
+                    (None, Some(Cause::Butt)) => "RIFLE BUTT".to_string(),
+                    (None, Some(Cause::Knife)) => "KNIFE".to_string(),
+                    (None, Some(Cause::Crushed)) => "CRUSHED".to_string(),
+                    (None, Some(Cause::Train)) => "THE TRAIN".to_string(),
                     (None, None) => "BOUNDS".to_string(),
                 };
                 if victim == me.0 {
                     let how = if zone == Some(HitZone::Head) { "HEADSHOT" } else { "KILLED" };
-                    let armed = weapon.is_some() || matches!(died, Some(Cause::Grenade | Cause::Artillery));
+                    let armed = weapon.is_some() || matches!(died, Some(Cause::Grenade | Cause::Artillery | Cause::Butt | Cause::Knife));
                     let with = if armed { format!(" WITH {cause}") } else { String::new() };
                     flash.killed_by = killer.as_ref().map(|(n, c)| (format!("{how} BY {n}{with}"), *c));
                 }
@@ -810,6 +820,41 @@ fn slots(mut commands: Commands, sim: Res<Sim>, me: Res<LocalPlayer>, row: Singl
                 p.spawn(caps(name.clone(), 12.0, ink));
             });
         }
+    });
+    *last = now;
+}
+
+/// The bots of the player's squad with their health, and the three orders, lit while they stand.
+fn squad(mut commands: Commands, sim: Res<Sim>, me: Res<LocalPlayer>, list: Single<Entity, With<SquadList>>, mut last: Local<Option<(Vec<(String, u8)>, Option<OrderKind>)>>) {
+    let squad = squads::squad_of(&sim.0, me.0).filter(|q| q.leader == me.0);
+    let mates = squad.iter().flat_map(|q| &q.members).filter(|&&id| id != me.0).filter_map(|&id| sim.0.soldier(id));
+    let rows: Vec<(String, u8)> = mates.map(|s| (s.name.clone(), if s.alive { (s.health / MAX_HEALTH * 12.0).ceil().max(1.0) as u8 } else { 0 })).collect();
+    let now = Some((rows, squad.and_then(|q| q.order).map(|o| o.kind)));
+    if *last == now {
+        return;
+    }
+    let (rows, order) = now.as_ref().unwrap();
+    commands.entity(*list).despawn_children().with_children(|p| {
+        if rows.is_empty() {
+            return;
+        }
+        for (name, health) in rows {
+            p.spawn(Node { align_items: AlignItems::Center, column_gap: px(8), ..default() }).with_children(|p| {
+                let color = if *health == 0 { BLOOD } else if *health < 5 { GOLD } else { INK };
+                p.spawn(bar(36.0, 3.0)).with_child((Node { width: percent(*health as f32 / 12.0 * 100.0), height: percent(100), ..default() }, BackgroundColor(color)));
+                p.spawn(caps(name.to_uppercase(), 10.0, if *health == 0 { BLOOD } else { DIM }));
+                if *health == 0 {
+                    p.spawn(caps("DOWN", 10.0, BLOOD));
+                }
+            });
+        }
+        p.spawn(Node { align_items: AlignItems::Center, column_gap: px(6), margin: UiRect::top(px(4)), ..default() }).with_children(|p| {
+            for (kind, _, key, word) in crate::input::ORDER_KEYS {
+                let on = *order == Some(kind);
+                p.spawn(keycap(key, if on { GOLD } else { DIM }));
+                p.spawn((caps(word, 10.0, if on { GOLD } else { DIM }), Node { margin: UiRect::right(px(6)), ..default() }));
+            }
+        });
     });
     *last = now;
 }
@@ -968,7 +1013,7 @@ fn crosshair(
     cross.0.left = px(screen.x);
     cross.0.top = px(screen.y);
 
-    let spread = s.held().kind.stats().spread * kickback_sim::combat::steadiness(s).0;
+    let spread = s.held().stats().spread * kickback_sim::combat::steadiness(s).0;
     // Online the server times the LAW and the minigun spin, so the bar times the held trigger here.
     use kickback_sim::weapons::{LAW_AIM, SPIN_DOWN, SPIN_UP};
     let held = s.held();
@@ -982,7 +1027,7 @@ fn crosshair(
     } else {
         (*spin - dt / SPIN_DOWN).max(0.0)
     };
-    let charge = (s.grenade_charge / kickback_sim::grenades::WINDUP_SECONDS).max(*law / LAW_AIM);
+    let charge = *law / LAW_AIM;
     windup.width = px(40.0 * if *spin < 1.0 { charge.max(*spin) } else { charge });
     let target = (4.0 + spread * 500.0 + s.recoil * 40.0).min(60.0);
     *gap += (target - *gap) * (1.0 - (-20.0 * time.delta_secs()).exp());
@@ -1113,7 +1158,7 @@ fn strike_ready(
             .spawn((
                 ChildOf(*root),
                 ReadyBanner(0.0),
-                Node { position_type: PositionType::Absolute, top: percent(30), width: percent(100), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(4), ..default() },
+                Node { position_type: PositionType::Absolute, top: percent(48), width: percent(100), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(4), ..default() },
                 UiTransform::default(),
             ))
             .with_children(|p| {
@@ -1123,7 +1168,8 @@ fn strike_ready(
     }
     for (e, mut banner, mut ui) in &mut banners {
         banner.0 += time.delta_secs();
-        if banner.0 > READY_SECONDS {
+        // A death takes the strike away.
+        if banner.0 > READY_SECONDS || sim.0.soldier(me.0).is_some_and(|s| !s.alive) {
             commands.entity(e).despawn();
             continue;
         }
@@ -1362,18 +1408,16 @@ fn overlay(
         shade.set_if_neq(Visibility::Hidden);
         return;
     };
-    let hurt = flash.hurt / HURT_TIME;
     // Pinned down: the edges darken a little. The screen pass blurs and drains them, so the middle stays readable.
     let pinned = sup.level;
     let dark = pinned * 0.45 + sup.snap * 0.15;
-    let edge = Color::BLACK.mix(&BLOOD, hurt / (hurt + pinned).max(0.01));
     vignette.0 = vec![Gradient::Radial(RadialGradient::new(
         UiPosition::CENTER,
         RadialGradientShape::FarthestCorner,
         vec![
-            ColorStop::percent(edge.with_alpha(0.0), 55.0 - 12.0 * pinned),
-            ColorStop::percent(edge.with_alpha((0.28 * hurt).max(dark * 0.5)), 80.0 - 6.0 * pinned),
-            ColorStop::percent(edge.with_alpha((0.28 * hurt).max(dark)), 100.0),
+            ColorStop::percent(Color::BLACK.with_alpha(0.0), 55.0 - 12.0 * pinned),
+            ColorStop::percent(Color::BLACK.with_alpha(dark * 0.5), 80.0 - 6.0 * pinned),
+            ColorStop::percent(Color::BLACK.with_alpha(dark), 100.0),
         ],
     ))];
     white.0 = Color::WHITE.with_alpha((s.flashed / 1.2).min(0.9));
@@ -1393,7 +1437,7 @@ fn overlay(
         _ => (String::new(), INK),
     };
     killer.0.set_if_neq(Text::new(by));
-    killer.1.set_if_neq(TextColor(color));
+    killer.1.set_if_neq(TextColor(color.mix(&Color::WHITE, 0.35)));
     if !s.alive {
         goals.set_if_neq(Text::new(crate::progress::goals(&profile, s.weapon.kind)));
     }

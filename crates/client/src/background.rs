@@ -8,6 +8,11 @@ use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use bevy::transform::TransformSystems;
 
+#[path = "farland.rs"]
+mod farland;
+
+use kickback_sim::place::Place;
+
 use crate::{Sim, camera::MainCamera, weather::{Biomes, Daylight, FarShell}, z};
 
 /// Camera height at which the layers sit where they were generated. Must match background.wesl.
@@ -17,6 +22,7 @@ const SKY: f32 = 0.0;
 const LAYER: f32 = 1.0;
 const FIRE: f32 = 2.0;
 const BATTLE: f32 = 3.0;
+const WINDOWS: f32 = 4.0;
 /// The lowest the bottom of the view goes. Must match LOWEST_VIEW in camera.rs.
 const LOWEST_BOTTOM: f32 = 60.0;
 
@@ -26,8 +32,7 @@ impl Plugin for BackgroundPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "background.wesl");
         app.add_plugins(Material2dPlugin::<Backdrop>::default())
-            .add_systems(Startup, spawn)
-            .add_systems(Update, (apply_biomes, light_sky.run_if(resource_changed::<FarShell>)))
+            .add_systems(Update, ((spawn, apply_biomes).chain(), light_sky.run_if(resource_changed::<FarShell>)))
             .add_systems(PostUpdate, follow_camera.before(TransformSystems::Propagate));
     }
 }
@@ -36,13 +41,15 @@ impl Plugin for BackgroundPlugin {
 struct Backdrop {
     #[uniform(0)]
     color: LinearRgba,
-    /// Kind (sky, layer, fire, battle), parallax, haze, fire seed or layer ground height.
+    /// Kind (sky, layer, fire, battle, windows), parallax, haze, fire seed or layer ground height.
     #[uniform(0)]
     params: Vec4,
-    /// How much it is day, night and dawn, see `Daylight`. For the sky w is the power of the last far shell, and
-    /// `params` z and w are where and when it fell.
+    /// How much it is day, night and dawn, see `Daylight`.
     #[uniform(0)]
     day: Vec4,
+    /// The last far shell: where across the sky, when, how strong.
+    #[uniform(0)]
+    shell: Vec4,
     /// See `Biomes`.
     #[uniform(1)]
     biome: [Vec4; 6],
@@ -55,26 +62,24 @@ impl Material2d for Backdrop {
 
     fn alpha_mode(&self) -> AlphaMode2d {
         // The layers in front of the soldiers blend, so they leave no depth and the light pass does not touch them.
-        if self.params.x >= FIRE || self.params.y > 1.0 { AlphaMode2d::Blend } else { AlphaMode2d::Opaque }
+        // Masked meshes are drawn after the opaque terrain, so what a wall hides costs nothing.
+        if self.params.x >= FIRE || self.params.y > 1.0 { AlphaMode2d::Blend } else { AlphaMode2d::Mask(0.5) }
     }
 }
 
-fn apply_biomes(biomes: Res<Biomes>, daylight: Res<Daylight>, mut materials: ResMut<Assets<Backdrop>>) {
-    if !biomes.is_changed() && !daylight.is_changed() {
+fn apply_biomes(biomes: Res<Biomes>, daylight: Res<Daylight>, fresh: Query<(), Added<Parallax>>, mut materials: ResMut<Assets<Backdrop>>) {
+    if !biomes.is_changed() && !daylight.is_changed() && fresh.is_empty() {
         return;
     }
     for (_, m) in materials.iter_mut() {
         m.biome = biomes.0;
-        m.day = Vec4::new(daylight.day, daylight.night, daylight.dawn, m.day.w);
+        m.day = Vec4::new(daylight.day, daylight.night, daylight.dawn, 0.0);
     }
 }
 
 fn light_sky(shell: Res<FarShell>, mut materials: ResMut<Assets<Backdrop>>) {
-    let skies: Vec<_> = materials.iter().filter(|(_, m)| m.params.x == SKY).map(|(id, _)| id).collect();
-    for id in skies {
-        let Some(mut m) = materials.get_mut(id) else { continue };
-        m.params = Vec4::new(SKY, 0.0, shell.side * 1500.0, shell.at);
-        m.day.w = shell.power;
+    for (_, m) in materials.iter_mut() {
+        m.shell = Vec4::new(shell.side * 1500.0, shell.at, shell.power, 0.0);
     }
 }
 
@@ -96,21 +101,50 @@ fn follow_camera(cameras: Query<(&Transform, &Projection), (With<MainCamera>, Wi
     }
 }
 
-fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<Backdrop>>) {
+/// Which far land a map has: its own at the rail yard and the dam, the common one elsewhere.
+fn land(place: Place) -> Place {
+    if matches!(place, Place::Yard | Place::Dam) { place } else { Place::Hill }
+}
+
+fn spawn(
+    mut commands: Commands,
+    sim: Res<Sim>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<Backdrop>>,
+    old: Query<Entity, With<Parallax>>,
+    mut drawn: Local<Option<Place>>,
+) {
+    let place = land(Place::of(sim.0.map.seed));
+    if drawn.replace(place) == Some(place) {
+        return;
+    }
+    for layer in &old {
+        commands.entity(layer).despawn();
+    }
     let map_width = sim.0.map.width;
     let mut rng = fastrand::Rng::with_seed(sim.0.map.seed ^ 0x6261_636b);
 
+    // Bevy draws meshes in the order of their ids. The nearest layer gets the first one, so it hides the others before
+    // their pixels are worked out. The sky comes last.
+    let mut handles: Vec<Handle<Mesh>> = (0..12).map(|_| meshes.reserve_handle()).collect();
+    let mut put = |meshes: &mut Assets<Mesh>, mesh: Mesh| {
+        let handle = handles.pop().unwrap();
+        _ = meshes.insert(&handle, mesh);
+        handle
+    };
+    let mut sky = Shape::default();
+    sky.rect(-20000.0, -20000.0, 20000.0, 20000.0);
     commands.spawn((
         Parallax(0.0),
-        Mesh2d(meshes.add(Rectangle::new(40000.0, 40000.0))),
-        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(SKY, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6], day: Vec4::ZERO })),
+        Mesh2d(put(&mut meshes, sky.into_mesh())),
+        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(SKY, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6], day: Vec4::ZERO, shell: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::SKY),
     ));
     // The far battle, just in front of the ridge at parallax 0.12 so the fights sit on it.
     commands.spawn((
         Parallax(0.0),
         Mesh2d(meshes.add(Rectangle::new(40000.0, 40000.0))),
-        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(BATTLE, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6], day: Vec4::ZERO })),
+        MeshMaterial2d(materials.add(Backdrop { color: LinearRgba::BLACK, params: Vec4::new(BATTLE, 0.0, 0.0, 0.0), biome: [Vec4::ZERO; 6], day: Vec4::ZERO, shell: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::PARALLAX + 2.0 * 2.0 + 1.0),
     ));
 
@@ -134,11 +168,14 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
         let x1 = parallax * map_width + 2500.0 * parallax.max(1.0);
         let mut shape = Shape::default();
         let mut fires = Vec::new();
+        let mut windows = Shape::default();
+        let own = farland::paint(place, i, &mut shape, &mut windows, &mut fires, &mut rng, x0, x1);
         match i {
+            _ if own => {}
             0 => ridge(&mut shape, &mut rng, x0, x1, 290.0, 170.0, 700.0, None),
             1 => mountains(&mut shape, &mut rng, x0, x1),
             2 => ridge(&mut shape, &mut rng, x0, x1, 245.0, 130.0, 520.0, Some((14.0, 26.0, 0.5))),
-            3 => city(&mut shape, &mut fires, &mut rng, x0, x1),
+            3 => city(&mut shape, &mut windows, &mut fires, &mut rng, x0, x1),
             4 => ridge(&mut shape, &mut rng, x0, x1, 205.0, 95.0, 460.0, Some((24.0, 42.0, 0.6))),
             5 => hills(&mut shape, &mut fires, &mut rng, x0, x1),
             6 => ridge(&mut shape, &mut rng, x0, x1, 170.0, 70.0, 380.0, Some((40.0, 70.0, 0.35))),
@@ -152,16 +189,30 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
         commands
             .spawn((
                 Parallax(parallax),
-                Mesh2d(meshes.add(shape.into_mesh())),
+                Mesh2d(put(&mut meshes, shape.into_mesh())),
                 MeshMaterial2d(materials.add(Backdrop {
                     color: LinearRgba::rgb(color[0], color[1], color[2]),
                     params: Vec4::new(LAYER, parallax, haze, ground),
                     biome: [Vec4::ZERO; 6],
                     day: Vec4::ZERO,
+                    shell: Vec4::ZERO,
                 })),
                 Transform::from_xyz(0.0, 0.0, z),
             ))
             .with_children(|layer| {
+                if !windows.positions.is_empty() {
+                    layer.spawn((
+                        Mesh2d(meshes.add(windows.into_mesh())),
+                        MeshMaterial2d(materials.add(Backdrop {
+                            color: LinearRgba::BLACK,
+                            params: Vec4::new(WINDOWS, parallax, 0.0, 0.0),
+                            biome: [Vec4::ZERO; 6],
+                            day: Vec4::ZERO,
+                            shell: Vec4::ZERO,
+                        })),
+                        Transform::from_xyz(0.0, 0.0, 0.5),
+                    ));
+                }
                 for (pos, size) in fires {
                     layer.spawn((
                         Mesh2d(meshes.add(Rectangle::from_size(size))),
@@ -170,6 +221,7 @@ fn spawn(mut commands: Commands, sim: Res<Sim>, mut meshes: ResMut<Assets<Mesh>>
                             params: Vec4::new(FIRE, 0.0, 0.0, rng.f32() * 100.0),
                             biome: [Vec4::ZERO; 6],
                             day: Vec4::ZERO,
+                            shell: Vec4::ZERO,
                         })),
                         // Behind its own layer, so roofs and hills hide the base of the flames.
                         Transform::from_xyz(pos.x, pos.y + size.y * 0.45, -1.0),
@@ -299,7 +351,28 @@ fn pine(shape: &mut Shape, rng: &mut fastrand::Rng, base: Vec2, h: f32) {
     }
 }
 
-fn city(shape: &mut Shape, fires: &mut Vec<(Vec2, Vec2)>, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
+/// Panes of light in a far house. Whole floors stay dark, and a few neighbours burn together.
+fn panes(windows: &mut Shape, rng: &mut fastrand::Rng, x0: f32, x1: f32, y0: f32, y1: f32) {
+    let share = if rng.f32() < 0.35 { 0.0 } else { 0.05 + 0.16 * rng.f32() };
+    let mut y = y0;
+    while y + 7.0 < y1 {
+        let mut run = 0;
+        let mut x = x0 + 6.0;
+        while x + 5.0 < x1 - 4.0 {
+            if run == 0 && rng.f32() < share {
+                run = 1 + rng.usize(..3);
+            }
+            if run > 0 {
+                run -= 1;
+                windows.rect(x, y, x + 4.2, y + 5.6);
+            }
+            x += 9.0;
+        }
+        y += 14.0;
+    }
+}
+
+fn city(shape: &mut Shape, windows: &mut Shape, fires: &mut Vec<(Vec2, Vec2)>, rng: &mut fastrand::Rng, x0: f32, x1: f32) {
     let t = table(rng);
     let ground = |x: f32| 195.0 + 18.0 * fbm(&t, x / 300.0, 3);
     let pts: Vec<Vec2> = (0..=((x1 - x0) / 20.0) as i32).map(|i| x0 + i as f32 * 20.0).map(|x| Vec2::new(x, ground(x))).collect();
@@ -316,13 +389,16 @@ fn city(shape: &mut Shape, fires: &mut Vec<(Vec2, Vec2)>, rng: &mut fastrand::Rn
             let h = 60.0 + rng.f32() * 150.0;
             let top = base + 30.0 + h;
             let mut tops = vec![Vec2::new(x, top), Vec2::new(x + w, top)];
+            let mut lit = (x + w, top);
             if rng.bool() {
                 let cut = w * (0.3 + rng.f32() * 0.4);
                 let drop = 20.0 + rng.f32() * h * 0.5;
+                lit = (x + w - cut, top - 8.0);
                 tops = jagged(rng, x, x + w - cut, top, 6.0);
                 tops.extend(jagged(rng, x + w - cut, x + w, top - drop, 14.0));
             }
             shape.profile(&tops, base);
+            panes(windows, rng, x, lit.0, base + 52.0, lit.1);
             if rng.f32() < 0.4 {
                 let bw = w * (0.15 + rng.f32() * 0.2);
                 let bx = x + rng.f32() * (w - bw);
@@ -339,6 +415,7 @@ fn city(shape: &mut Shape, fires: &mut Vec<(Vec2, Vec2)>, rng: &mut fastrand::Rn
             let top = base + 30.0 + 200.0 + rng.f32() * 130.0;
             let tops = jagged(rng, x, x + w, top, 55.0);
             shape.profile(&tops, base);
+            panes(windows, rng, x, x + w, base + 60.0, top - 90.0);
             for _ in 0..2 + rng.usize(..3) {
                 let bx = x + rng.f32() * w;
                 let a = FRAC_PI_2 + (rng.f32() - 0.5) * 1.1;

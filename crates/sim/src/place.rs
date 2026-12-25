@@ -11,9 +11,11 @@ pub enum Place {
     HighRise,
     Village,
     Bridges,
+    Yard,
+    Dam,
 }
 
-pub const ALL: [Place; 6] = [Place::Hill, Place::OldTown, Place::Trenches, Place::HighRise, Place::Village, Place::Bridges];
+pub const ALL: [Place; 8] = [Place::Hill, Place::OldTown, Place::Trenches, Place::HighRise, Place::Village, Place::Bridges, Place::Yard, Place::Dam];
 
 /// The left half of a battlefield. Every x is a distance from the end of the map; the right half is its mirror.
 pub struct Plan {
@@ -34,6 +36,10 @@ pub struct Plan {
     /// Share of the ditches that are wide enough to fight from.
     pub trenches: f32,
     pub wrecks: &'static [(f32, WreckKind)],
+    /// Free-standing brick walls: left edge and height. Low ones are vaulted, high ones climbed.
+    pub walls: &'static [(f32, f32)],
+    /// Tall brick chimneys: middle and height. A blast at the foot brings one down across the street.
+    pub stacks: &'static [(f32, f32)],
     /// Belts of barbed wire.
     pub wires: &'static [f32],
     /// Banks of a river with a broken bridge over it.
@@ -55,6 +61,26 @@ impl Place {
             Place::HighRise => &HIGH_RISE,
             Place::Village => &VILLAGE,
             Place::Bridges => &BRIDGES,
+            Place::Yard => &YARD,
+            Place::Dam => &DAM,
+        }
+    }
+
+    /// Where the flat valley round the centre starts.
+    pub fn valley(self) -> Option<f32> {
+        match self {
+            Place::Yard => Some(5700.0),
+            Place::Dam => Some(5460.0),
+            _ => None,
+        }
+    }
+
+    /// Left edge and width of the steel halls.
+    pub(crate) fn halls(self) -> &'static [(f32, f32)] {
+        match self {
+            Place::Yard => &[(1060.0, 660.0)],
+            Place::Dam => &[(3240.0, 760.0)],
+            _ => &[],
         }
     }
 }
@@ -70,6 +96,8 @@ const OLD_TOWN: Plan = Plan {
     gap: (120.0, 300.0),
     trenches: 0.45,
     wrecks: &[(3230.0, Car), (5080.0, Tank)],
+    walls: &[(1500.0, 42.0), (1640.0, 92.0), (2560.0, 42.0), (3880.0, 92.0), (4240.0, 42.0), (5900.0, 42.0)],
+    stacks: &[(4020.0, 430.0)],
     wires: &[],
     river: None,
     ruin: true,
@@ -87,6 +115,8 @@ const HILL: Plan = Plan {
     gap: (120.0, 260.0),
     trenches: 0.6,
     wrecks: &[(3420.0, Tank)],
+    walls: &[(1360.0, 42.0), (2700.0, 88.0), (4200.0, 42.0), (4990.0, 92.0)],
+    stacks: &[],
     wires: &[6270.0],
     river: None,
     ruin: true,
@@ -103,6 +133,8 @@ const TRENCHES: Plan = Plan {
     gap: (50.0, 150.0),
     trenches: 0.85,
     wrecks: &[(6720.0, Tank)],
+    walls: &[(1700.0, 42.0), (3700.0, 42.0), (4130.0, 88.0)],
+    stacks: &[],
     wires: &[1440.0, 3440.0, 5940.0, 6570.0],
     river: None,
     ruin: false,
@@ -119,6 +151,8 @@ const HIGH_RISE: Plan = Plan {
     gap: (200.0, 500.0),
     trenches: 0.2,
     wrecks: &[(1500.0, Car), (2960.0, Car), (3760.0, Tank), (5560.0, Car)],
+    walls: &[(1420.0, 42.0), (1720.0, 92.0), (3000.0, 42.0), (4080.0, 92.0), (4900.0, 42.0), (5700.0, 92.0)],
+    stacks: &[(3950.0, 520.0)],
     wires: &[],
     river: None,
     ruin: true,
@@ -135,6 +169,8 @@ const VILLAGE: Plan = Plan {
     gap: (100.0, 220.0),
     trenches: 0.4,
     wrecks: &[(6680.0, Car)],
+    walls: &[(1660.0, 42.0), (1800.0, 92.0), (2480.0, 42.0), (3560.0, 42.0), (4120.0, 92.0), (4260.0, 42.0), (5520.0, 42.0), (6080.0, 42.0)],
+    stacks: &[(4420.0, 330.0)],
     wires: &[],
     river: None,
     ruin: true,
@@ -151,7 +187,47 @@ const BRIDGES: Plan = Plan {
     gap: (120.0, 280.0),
     trenches: 0.5,
     wrecks: &[(1560.0, Car)],
+    walls: &[(1420.0, 42.0), (1720.0, 92.0), (4560.0, 42.0), (5180.0, 42.0), (5680.0, 92.0)],
+    stacks: &[(4960.0, 400.0)],
     wires: &[2560.0],
     river: Some((2820.0, 3820.0)),
     ruin: true,
+};
+
+/// A hill with a tunnel on each side, and a trestle over the yard between them.
+const YARD: Plan = Plan {
+    name: "THE RAIL YARD",
+    bands: Some([Autumn, Steppe, Steppe]),
+    relief: &[(2920.0, 0.0), (3640.0, 400.0), (4800.0, 400.0), (5660.0, 0.0)],
+    houses: &[(2560.0, 1), (3700.0, 2)],
+    bunkers: &[],
+    dugouts: &[],
+    fobs: [2180.0, 4460.0],
+    gap: (120.0, 260.0),
+    trenches: 0.5,
+    wrecks: &[(1840.0, Car)],
+    walls: &[(1900.0, 42.0), (5030.0, 42.0)],
+    stacks: &[],
+    wires: &[],
+    river: None,
+    ruin: false,
+};
+
+/// Two banks with a machine hall each, and a deep valley under the wall.
+const DAM: Plan = Plan {
+    name: "THE DAM",
+    bands: Some([Autumn, Autumn, Marsh]),
+    relief: &[(2380.0, 0.0), (2760.0, 190.0), (4980.0, 190.0), (5420.0, 0.0)],
+    houses: &[(980.0, 2), (2800.0, 1)],
+    bunkers: &[1560.0],
+    dugouts: &[],
+    fobs: [2060.0, 4460.0],
+    gap: (120.0, 280.0),
+    trenches: 0.5,
+    wrecks: &[(4080.0, Car)],
+    walls: &[(1460.0, 42.0), (3130.0, 42.0), (4860.0, 42.0)],
+    stacks: &[],
+    wires: &[],
+    river: None,
+    ruin: false,
 };

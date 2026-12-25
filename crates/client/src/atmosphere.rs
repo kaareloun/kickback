@@ -7,7 +7,7 @@ use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipe
 use bevy::transform::TransformSystems;
 use kickback_sim::map::Map;
 
-use crate::{Sim, camera::MainCamera, graphics::Graphics, weather::{Biomes, Daylight, Weather}, z};
+use crate::{Sim, camera::MainCamera, graphics::Graphics, sight::{ROOMS, rooms_near}, weather::{Biomes, Daylight, Weather}, z};
 
 const AIR: f32 = 0.0;
 const PARTICLES: f32 = 1.0;
@@ -19,7 +19,6 @@ const AIR_HEIGHT: f32 = 4000.0;
 const MIST_SINK: f32 = 24.0;
 /// How far left and right a valley looks for its rims.
 const VALLEY_REACH: f32 = 700.0;
-
 
 pub struct AtmospherePlugin;
 
@@ -47,6 +46,11 @@ struct Atmos {
     /// See `Biomes`.
     #[uniform(3)]
     biome: [Vec4; 6],
+    /// Boxes under a roof near the camera, where no rain and snow falls, and how many there are.
+    #[uniform(4)]
+    rooms: [Vec4; ROOMS],
+    #[uniform(5)]
+    room_count: Vec4,
 }
 
 impl Material2d for Atmos {
@@ -85,13 +89,15 @@ fn spawn_particles(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
     commands.spawn((
         FollowCamera,
         Mesh2d(meshes.add(quad.with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0f32; 4]; count]))),
-        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(PARTICLES, 0.0, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO, biome: [Vec4::ZERO; 6] })),
+        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(PARTICLES, 0.0, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO, biome: [Vec4::ZERO; 6], rooms: [Vec4::ZERO; ROOMS], room_count: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::PARTICLES + 2.0),
     ));
 }
 
-fn apply_weather(weather: Res<Weather>, biomes: Res<Biomes>, graphics: Res<Graphics>, daylight: Res<Daylight>, mut materials: ResMut<Assets<Atmos>>) {
+fn apply_weather(sim: Res<Sim>, camera: Single<&Transform, With<MainCamera>>, weather: Res<Weather>, biomes: Res<Biomes>, graphics: Res<Graphics>, daylight: Res<Daylight>, mut materials: ResMut<Assets<Atmos>>) {
+    let (rooms, count) = rooms_near(&sim.0.map, camera.translation.x);
     for (_, m) in materials.iter_mut() {
+        (m.rooms, m.room_count) = (rooms, Vec4::splat(count as f32));
         m.biome = biomes.0;
         m.params.z = graphics.ash() as u8 as f32;
         m.weather = Vec4::new(weather.gloom, weather.flash, daylight.day, daylight.night);
@@ -119,7 +125,7 @@ fn rebuild(
     commands.spawn((
         SeedBuilt,
         Mesh2d(meshes.add(air_mesh(map))),
-        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(AIR, seed, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO, biome: [Vec4::ZERO; 6] })),
+        MeshMaterial2d(materials.add(Atmos { params: Vec4::new(AIR, seed, 0.0, 0.0), weather: Vec4::ZERO, storm: Vec4::ZERO, biome: [Vec4::ZERO; 6], rooms: [Vec4::ZERO; ROOMS], room_count: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, z::SPLATS + 0.5),
     ));
 }

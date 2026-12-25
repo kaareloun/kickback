@@ -81,7 +81,7 @@ fn setup(mut commands: Commands) {
         Stage,
         Node {
             position_type: PositionType::Absolute,
-            top: percent(15),
+            top: percent(17),
             width: percent(100),
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
@@ -121,6 +121,11 @@ struct Watch {
     lead_at: f32,
     wipe_at: f32,
     strike_at: f32,
+    /// The lamps were red, the train lay wrecked, and the dam had cracked and broken.
+    red: bool,
+    wrecked: bool,
+    cracked: bool,
+    broken: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +183,8 @@ fn watch(
                         let sub = if one_short { "ONE MORE FOB WINS THE ROUND".into() } else { format!("WE HOLD {count} OF {FOBS}") };
                         say(title, sub, Tone::Gain, team_color(w, team));
                     }
+                    // The enemy taking its own far end of the map is only a line in the feed.
+                    Some(t) if before != Some(t) && !one_short && ear.is_none_or(|e| (e.x - w.map.fobs[k].x).abs() > STRIKE_REACH) => {}
                     Some(t) => {
                         let title = if before == Some(t) { format!("FOB {name} LOST") } else { format!("ENEMY TOOK FOB {name}") };
                         let sub = if one_short { "ONE MORE AND THEY WIN THE ROUND".into() } else { format!("ENEMY HOLDS {count} OF {FOBS}") };
@@ -237,6 +244,27 @@ fn watch(
             Some(_) => say("ENEMY NEAR VICTORY".into(), "TAKE FOBS TO STOP THEIR POINTS".into(), Tone::Loss, team_color(w, team)),
             None => say(format!("{} NEAR VICTORY", rules::team_name(w, team)), left, Tone::Gain, team_color(w, team)),
         }
+    }
+
+    if let Some(train) = &w.train {
+        let (red, wrecked) = (train.warns(), train.wreck.is_some());
+        if live && red && !was.red {
+            say("TRAIN COMING".into(), "GET OFF THE TRACK. IT STOPS OVER FOB C".into(), Tone::Alert, AMBER);
+        }
+        if live && train.wreck.is_some_and(|t| t < 1.0) && !was.wrecked {
+            say("TRAIN WRECKED".into(), "NO MORE TRAINS THIS ROUND".into(), Tone::Alert, AMBER);
+        }
+        (was.red, was.wrecked) = (red, wrecked);
+    }
+    if let Some(dam) = &w.dam {
+        let (cracked, broken) = (dam.burst.is_some(), dam.front().is_some());
+        if live && dam.burst.is_some_and(|t| t < 1.0) && !was.cracked {
+            say("THE DAM IS BREAKING".into(), "GET OUT OF THE VALLEY OR UP ON THE WALKWAYS".into(), Tone::Alert, AMBER);
+        }
+        if live && broken && was.cracked && !was.broken {
+            say("FLOOD".into(), "THE WATER RISES OVER YOUR HEAD".into(), Tone::Loss, SLATE);
+        }
+        (was.cracked, was.broken) = (cracked, broken);
     }
 
     if live && was.round_left > 60.0 && w.round_left <= 60.0 {
@@ -359,7 +387,7 @@ fn show(
     glow.0 = vec![Gradient::Radial(RadialGradient::new(
         UiPosition::CENTER,
         RadialGradientShape::FarthestCorner,
-        vec![ColorStop::percent(c.color.with_alpha(0.0), 50.0), ColorStop::percent(c.color.with_alpha(0.4 * pulse), 100.0)],
+        vec![ColorStop::percent(c.color.with_alpha(0.0), 70.0), ColorStop::percent(c.color.with_alpha(0.2 * pulse), 100.0)],
     ))];
 
     let leave = ease((life - t) / OUT);

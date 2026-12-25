@@ -36,6 +36,16 @@ impl Graphics {
         }
     }
 
+    /// Four samples a pixel cost a third of the frame on a laptop GPU. The screen pass smooths the edges on every
+    /// level, so the lower ones do without.
+    pub fn msaa(self) -> Msaa {
+        match self {
+            Graphics::Low | Graphics::Medium => Msaa::Off,
+            Graphics::High => Msaa::Sample2,
+            Graphics::Ultra => Msaa::Sample4,
+        }
+    }
+
     pub fn bloom(self) -> bool {
         self != Graphics::Low
     }

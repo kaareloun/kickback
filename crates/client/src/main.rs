@@ -12,6 +12,8 @@ mod blood;
 mod callout;
 mod camera;
 #[cfg(feature = "fx")]
+mod fixtures;
+#[cfg(feature = "fx")]
 mod fx;
 #[cfg(feature = "atmosphere")]
 mod atmosphere;
@@ -25,6 +27,8 @@ mod hud;
 mod lighting;
 mod input;
 mod install;
+#[cfg(feature = "fx")]
+mod litter;
 #[cfg(feature = "music")]
 mod music;
 #[cfg(feature = "nature")]
@@ -36,25 +40,46 @@ mod menu;
 #[cfg(feature = "post")]
 mod post;
 mod progress;
+#[cfg(feature = "fx")]
+mod rail;
+mod halls;
+mod dam;
+mod setpiece;
 #[cfg(feature = "ragdoll")]
 mod ragdoll;
 #[cfg(feature = "scoreboard")]
+mod roofs;
 mod scoreboard;
 #[cfg(feature = "shop_ui")]
+mod bench;
+#[cfg(feature = "shop_ui")]
 mod shop_ui;
+#[cfg(feature = "nature")]
+mod underground;
 mod settings;
 mod shot;
 mod sight;
+#[cfg(feature = "fx")]
+mod collapse_view;
+#[cfg(feature = "fx")]
+mod interior;
+#[cfg(feature = "fx")]
+mod street;
 #[cfg(feature = "soldier_view")]
 mod anim;
 #[cfg(feature = "soldier_view")]
 mod clips;
 #[cfg(feature = "soldier_view")]
 mod soldier_view;
+mod guns;
 #[cfg(feature = "terrain")]
 mod terrain;
+#[cfg(feature = "fx")]
+mod walls;
 mod water;
 mod weather;
+#[cfg(feature = "fx")]
+mod works;
 
 use std::collections::HashMap;
 
@@ -239,7 +264,7 @@ fn near_misses(
     *last = now;
 }
 
-/// Debris only the client knows about: window glass and leaves. Fx draws it, audio plays it.
+/// Debris only the client knows about: glass, leaves, splinters and the dust of a falling house. Fx draws it, audio plays the glass and the leaves.
 #[derive(Message, Clone, Copy)]
 pub struct Scatter {
     pub kind: ScatterKind,
@@ -254,6 +279,50 @@ pub enum ScatterKind {
     Glass,
     /// Leaves of this linear colour.
     Leaves(Vec3),
+    /// Broken wood of this linear colour.
+    Splinters(Vec3),
+    /// Lumps of clay, plaster or stone of this linear colour.
+    Shards(Vec3),
+    /// Dust and crumbs that trickle down from a ceiling.
+    Trickle,
+    /// A cloud of dust where masonry hits the ground.
+    Dust,
+    /// The dust of a fallen house rolling out along the ground from `min.x` to `max.x`.
+    Wave,
+}
+
+/// A sound of something coming down that the sim has no event for.
+#[derive(Message, Clone, Copy)]
+pub struct Noise {
+    pub kind: NoiseKind,
+    pub pos: Vec2,
+    pub volume: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum NoiseKind {
+    /// Beams and walls about to give way.
+    Creak,
+    /// Thick wood breaking.
+    Crack,
+    /// Something heavy hitting the ground.
+    Thud,
+    /// Masonry coming down.
+    Fall,
+    /// Roof tiles sliding and breaking.
+    Tiles,
+    /// One stroke of a crossing bell.
+    Bell,
+    /// The two-tone horn of the train.
+    Horn,
+    /// Wheels over a rail joint.
+    Clack,
+    /// The siren on the dam.
+    Siren,
+    /// The wall of the dam gives way.
+    Burst,
+    /// A second of falling water.
+    Rush,
 }
 
 /// One sim event, sent after each tick. Read it with `MessageReader<SimEvent>`.
@@ -306,6 +375,7 @@ fn main() {
         .add_message::<SimEvent>()
         .add_message::<NearMiss>()
         .add_message::<Scatter>()
+        .add_message::<Noise>()
         .configure_sets(FixedUpdate, (TickSet::Input, TickSet::Step).chain())
         .add_systems(FixedUpdate, step_sim.in_set(TickSet::Step).run_if(not(resource_exists::<net_client::NetStatus>)))
         .add_plugins(net_client::NetClientPlugin)
@@ -321,19 +391,19 @@ fn main() {
     #[cfg(feature = "blood")]
     app.add_plugins(blood::BloodPlugin);
     #[cfg(feature = "fx")]
-    app.add_plugins(fx::FxPlugin);
+    app.add_plugins((fx::FxPlugin, fixtures::FixturesPlugin, litter::LitterPlugin, walls::WallsPlugin, collapse_view::CollapseViewPlugin, interior::InteriorPlugin, street::StreetPlugin, roofs::RoofsPlugin, rail::RailPlugin, halls::HallPlugin, dam::DamPlugin));
     #[cfg(feature = "glass")]
     app.add_plugins(glass::GlassPlugin);
     #[cfg(feature = "hud")]
-    app.add_plugins(hud::HudPlugin);
+    app.add_plugins((hud::HudPlugin, setpiece::SetPiecePlugin));
     #[cfg(feature = "nature")]
-    app.add_plugins(nature::NaturePlugin);
+    app.add_plugins((nature::NaturePlugin, underground::UndergroundPlugin));
     #[cfg(feature = "music")]
     app.add_plugins(music::MusicPlugin);
     #[cfg(feature = "ragdoll")]
     app.add_plugins(ragdoll::RagdollPlugin);
     #[cfg(feature = "shop_ui")]
-    app.add_plugins(shop_ui::ShopUiPlugin);
+    app.add_plugins((shop_ui::ShopUiPlugin, bench::BenchPlugin));
     #[cfg(feature = "soldier_view")]
     app.add_plugins(soldier_view::SoldierViewPlugin);
     #[cfg(feature = "terrain")]

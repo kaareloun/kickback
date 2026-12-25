@@ -25,9 +25,10 @@ const OCC_H: usize = 128;
 const OCC_CELL: f32 = 16.0;
 /// Low evening sun up to the right, so houses throw long shadows to the left.
 const SUN_DIR: Vec2 = Vec2::new(0.86, 0.5);
-/// A parachute flare burns this long, and the next one goes up this long after.
-const FLARE_LIFE: f32 = 14.0;
-const FLARE_GAP: f32 = 6.0;
+/// Shadow lights kept free for flashes, so a gunshot never takes the shadows of a lamp away for a moment.
+const FLASH_SLOTS: usize = 3;
+/// Smaller lights cast no shadows.
+const SHADOWS_FROM: f32 = 180.0;
 /// Between the parallax layers and the back walls. Light falls in full on what is in front of this depth.
 /// The sky and the far hills behind it only get the glow in the air.
 const WORLD_DEPTH: f32 = -50.0;
@@ -41,7 +42,9 @@ impl Plugin for LightingPlugin {
             .add_message::<LightFlash>()
             .init_resource::<Flashes>()
             .init_resource::<SceneLights>()
+            .init_resource::<Heat>()
             .add_systems(Startup, spawn_light_layer)
+            .add_systems(PreUpdate, |mut heat: ResMut<Heat>| heat.0.clear())
             .add_systems(Update, collect_flashes)
             .add_systems(PostUpdate, draw_lights.before(TransformSystems::Propagate));
     }
@@ -55,7 +58,13 @@ pub struct LightFlash {
     pub color: LinearRgba,
     pub radius: f32,
     pub life: f32,
+    /// World angle and half width of a beam. Half width 0 shines all round.
+    pub cone: Vec2,
 }
+
+/// Hot air over fires and barrels this frame: where it rises from, how wide, how strong. The screen pass bends the picture there.
+#[derive(Resource, Default)]
+pub struct Heat(pub Vec<(Vec2, f32, f32)>);
 
 #[derive(Resource, Default)]
 struct Flashes(Vec<(LightFlash, f32)>);
@@ -76,7 +85,7 @@ impl SceneLights {
 
 #[derive(ShaderType, Clone)]
 struct LightData {
-    /// Two per light: (x, y, radius, 0) and (r, g, b, 0).
+    /// Two per light: (x, y, radius, cone angle) and (r, g, b, cone half width).
     lights: [Vec4; MAX_LIGHTS * 2],
     ground: [Vec4; GROUND_SAMPLES / 4],
     /// x: light count, y: x of the first ground sample, z: ground step, w: lights that cast shadows.
@@ -173,17 +182,12 @@ impl Material2d for LightMaterial {
 #[derive(Component)]
 struct LightLayer;
 
-/// The burning flare itself. Bloom makes the small hot square a round glow.
-#[derive(Component)]
-struct FlareDot;
-
 fn spawn_light_layer(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<LightMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    commands.spawn((FlareDot, Sprite::from_color(Color::linear_rgb(9.0, 7.5, 5.0), Vec2::splat(5.0)), Transform::from_xyz(0.0, 0.0, z::LIGHTS + 1.0), Visibility::Hidden));
     let data = LightData {
         lights: [Vec4::ZERO; MAX_LIGHTS * 2],
         ground: [Vec4::ZERO; GROUND_SAMPLES / 4],
@@ -225,7 +229,7 @@ fn collect_flashes(
     });
     for SimEvent(event) in events.read() {
         match *event {
-            Event::Shot { muzzle, dir, weapon, .. } => {
+            Event::Shot { shooter, muzzle, dir, weapon } if !crate::guns::quiet(&sim.0, shooter) => {
                 let (radius, power) = match weapon {
                     WeaponKind::Smg | WeaponKind::Pistol | WeaponKind::MachinePistol | WeaponKind::Revolver | WeaponKind::Vector => (220.0, 5.0),
                     WeaponKind::Rifle | WeaponKind::Lmg | WeaponKind::Dmr | WeaponKind::Ak | WeaponKind::Aug | WeaponKind::Minigun => (260.0, 6.0),
@@ -234,23 +238,39 @@ fn collect_flashes(
                 };
                 let power = power * fastrand::f32().mul_add(0.3, 0.85);
                 let color = LinearRgba::rgb(1.0, 0.58, 0.24) * power;
-                flashes.0.push((LightFlash { pos: muzzle + dir * 12.0, color, radius, life: 0.06 }, 0.0));
+                flashes.0.push((LightFlash { pos: muzzle + dir * 12.0, color, radius, life: 0.06, cone: Vec2::ZERO }, 0.0));
             }
             Event::Impact { pos, normal, .. } => {
                 let color = LinearRgba::rgb(1.0, 0.68, 0.36) * 3.0;
-                flashes.0.push((LightFlash { pos: pos + normal * 6.0, color, radius: 110.0, life: 0.08 }, 0.0));
+                flashes.0.push((LightFlash { pos: pos + normal * 6.0, color, radius: 110.0, life: 0.08, cone: Vec2::ZERO }, 0.0));
             }
             // A taken FOB lights up in the new owner's colour.
             Event::Captured { fob, team } => {
                 let w = &sim.0;
                 let color = if team == w.attackers { LinearRgba::rgb(1.0, 0.36, 0.2) } else { LinearRgba::rgb(0.35, 0.55, 1.0) };
                 let pos = w.map.fobs[fob as usize] + Vec2::Y * 140.0;
-                flashes.0.push((LightFlash { pos, color: color * 7.0, radius: 1300.0, life: 1.6 }, 0.0));
+                flashes.0.push((LightFlash { pos, color: color * 7.0, radius: 1300.0, life: 1.6, cone: Vec2::ZERO }, 0.0));
             }
             _ => {}
         }
     }
     flashes.0.extend(written.read().map(|f| (*f, 0.0)));
+}
+
+/// One light of this frame. Steady ones keep their shadows, flashes share the rest.
+struct Lit {
+    pos: Vec2,
+    radius: f32,
+    color: LinearRgba,
+    cone: Vec2,
+    shadows: bool,
+}
+
+impl Lit {
+    /// How much it matters for a view round `center`.
+    fn weight(&self, center: Vec2) -> f32 {
+        self.color.to_vec3().max_element() * self.radius / (self.radius + self.pos.distance(center))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -259,73 +279,65 @@ fn draw_lights(
     graphics: Res<Graphics>,
     flashes: Res<Flashes>,
     weather: Res<Weather>,
-    time: Res<Time>,
-    camera: Single<&Transform, With<MainCamera>>,
+    camera: Single<(&Transform, &Projection), With<MainCamera>>,
     mut layers: Query<(&mut Transform, &MeshMaterial2d<LightMaterial>), (With<LightLayer>, Without<MainCamera>)>,
     mut scene: ResMut<SceneLights>,
     mut materials: ResMut<Assets<LightMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut built: Local<Option<(Vec2, u64, u32)>>,
     daylight: Res<Daylight>,
-    mut flare: Local<Option<(Vec2, f32)>>,
-    dot: Single<(&mut Transform, &mut Visibility), (With<FlareDot>, Without<MainCamera>, Without<LightLayer>)>,
 ) {
-    let center = camera.translation.truncate();
+    let center = camera.0.translation.truncate();
+    let Projection::Orthographic(view) = camera.1 else { return };
+    let half = view.area.size() * 0.5;
     let night = daylight.night;
 
-    // (pos, radius, colour, casts shadows)
-    let mut lights: Vec<(Vec2, f32, LinearRgba, bool)> = Vec::new();
-    // At night a parachute flare now and then drifts down over the fight. Its shadows swing with it.
-    let fresh = || (center + Vec2::new(fastrand::f32() * 1000.0 - 500.0, 340.0), 0.0);
-    let (launch, age) = flare.get_or_insert_with(fresh);
-    *age += time.delta_secs();
-    if *age > FLARE_LIFE + FLARE_GAP {
-        (*launch, *age) = fresh();
-    }
-    let (launch, age) = (*launch, *age);
-    let (mut dot_at, mut dot_shown) = dot.into_inner();
-    let burning = night > 0.45 && age < FLARE_LIFE;
-    dot_shown.set_if_neq(if burning { Visibility::Inherited } else { Visibility::Hidden });
-    if burning {
-        let pos = launch + Vec2::new(14.0 * age + 30.0 * (age * 0.9).sin(), -32.0 * age);
-        // Over the roofs: in a side view a flare inside a house would light it from within.
-        let roof = sim.0.map.raycast(pos + Vec2::Y * 3000.0, Vec2::new(pos.x, -2000.0)).map_or(f32::MIN, |h| h.point.y);
-        let pos = Vec2::new(pos.x, pos.y.max(roof + 90.0));
-        let burn = (age * 3.0).min(1.0) * ((FLARE_LIFE - age) / 1.5).min(1.0);
-        let flicker = 0.85 + 0.15 * fastrand::f32();
-        lights.push((pos, 1500.0, LinearRgba::rgb(1.0, 0.86, 0.62) * 2.2 * burn * flicker, true));
-        dot_at.translation = pos.extend(z::LIGHTS + 1.0);
-        dot_at.scale = Vec3::splat(burn * flicker);
-    }
+    let mut steady: Vec<Lit> = Vec::new();
     // A lamp on each FOB flag in the colour of the team that holds it.
     for (fob, &control) in sim.0.map.fobs.iter().zip(&sim.0.territory) {
-        if (fob.x - center.x).abs() < 1600.0 {
-            let holder = if control > 0.0 { Team::Red } else { Team::Blue };
-            let team = if holder == sim.0.attackers { LinearRgba::rgb(1.0, 0.4, 0.18) } else { LinearRgba::rgb(0.3, 0.55, 1.0) };
-            let color = LinearRgba::rgb(1.0, 0.8, 0.55) * 0.5 * (1.0 - control.abs()) + team * 1.6 * control.abs();
-            lights.push((*fob + Vec2::Y * crate::FOB_POLE, 300.0, color, true));
-        }
+        let holder = if control > 0.0 { Team::Red } else { Team::Blue };
+        let team = if holder == sim.0.attackers { LinearRgba::rgb(1.0, 0.4, 0.18) } else { LinearRgba::rgb(0.3, 0.55, 1.0) };
+        let color = LinearRgba::rgb(1.0, 0.8, 0.55) * 0.5 * (1.0 - control.abs()) + team * 1.6 * control.abs();
+        steady.push(Lit { pos: *fob + Vec2::Y * crate::FOB_POLE, radius: 300.0, color, cone: Vec2::ZERO, shadows: true });
     }
     let b = sim.0.bounds;
     for edge in [b.left, b.right] {
-        if (edge - center.x).abs() < 1400.0 {
-            lights.push((Vec2::new(edge, center.y), 700.0, LinearRgba::rgb(0.55, 0.05, 0.03) * 1.2, false));
-        }
+        steady.push(Lit { pos: Vec2::new(edge, center.y), radius: 700.0, color: LinearRgba::rgb(0.55, 0.05, 0.03) * 1.2, cone: Vec2::ZERO, shadows: false });
     }
-    for (f, age) in flashes.0.iter().rev() {
+    let mut sudden: Vec<Lit> = Vec::new();
+    for (f, age) in &flashes.0 {
         let fade = if f.life > 0.0 { 1.0 - age / f.life } else { 1.0 };
-        lights.push((f.pos, f.radius, f.color * fade, true));
+        let lit = Lit { pos: f.pos, radius: f.radius, color: f.color * fade, cone: f.cone, shadows: f.radius >= SHADOWS_FROM };
+        if f.life > 0.0 { sudden.push(lit) } else { steady.push(lit) }
     }
+    // Only lights that reach the view.
+    let near = |l: &Lit| {
+        let off = ((l.pos - center).abs() - half).max(Vec2::ZERO);
+        off.length() < l.radius
+    };
+    steady.retain(near);
+    sudden.retain(near);
+    for list in [&mut steady, &mut sudden] {
+        list.sort_by(|a, b| b.shadows.cmp(&a.shadows).then(b.weight(center).total_cmp(&a.weight(center))));
+    }
+    let slots = graphics.shadow_lights();
+    let kept = steady.iter().filter(|l| l.shadows).count().min(slots - FLASH_SLOTS.min(slots / 2));
+    let quick = sudden.iter().filter(|l| l.shadows).count().min(slots - kept);
+    let rest = steady.split_off(kept);
+    let late = sudden.split_off(quick);
+    let mut lights = steady;
+    lights.extend(sudden);
+    let shadowed = lights.len();
+    lights.extend(rest);
+    lights.extend(late);
     lights.truncate(graphics.max_lights().min(MAX_LIGHTS));
-    // The shader traces shadows for the first lights only.
-    lights.sort_by_key(|l| !l.3);
-    let shadowed = lights.iter().filter(|l| l.3).count().min(graphics.shadow_lights());
 
     let corner = ((center - Vec2::new(OCC_W as f32, OCC_H as f32) * OCC_CELL / 2.0) / OCC_CELL).floor() * OCC_CELL;
     let map = &sim.0.map;
     let w = weather.0;
     let sun = 0.42 * (1.0 - w.gloom) * (1.0 - 0.6 * w.fog) * (1.0 - 0.5 * w.rain) * (1.0 - 0.3 * w.snow) * (1.0 - 0.4 * w.dust) * (1.0 - night) * (1.0 + 0.3 * daylight.day);
-    scene.0 = lights.iter().map(|&(pos, radius, c, _)| (pos, radius, Vec3::new(c.red, c.green, c.blue))).collect();
+    // A narrow beam lights what it points at, not every edge near it.
+    scene.0 = lights.iter().filter(|l| l.cone.y == 0.0 || l.cone.y > 0.5).map(|l| (l.pos, l.radius, l.color.to_vec3())).collect();
     for (mut transform, material) in &mut layers {
         transform.translation = center.extend(WORLD_DEPTH);
         let Some(mut material) = materials.get_mut(&material.0) else { continue };
@@ -340,10 +352,10 @@ fn draw_lights(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill(data: &mut LightData, lights: &[(Vec2, f32, LinearRgba, bool)], shadowed: usize, center: Vec2, corner: Vec2, map: &Map, sun: f32, night: f32) {
-    for (i, (pos, radius, color, _)) in lights.iter().enumerate() {
-        data.lights[i * 2] = pos.extend(*radius).extend(0.0);
-        data.lights[i * 2 + 1] = color.to_vec4().with_w(0.0);
+fn fill(data: &mut LightData, lights: &[Lit], shadowed: usize, center: Vec2, corner: Vec2, map: &Map, sun: f32, night: f32) {
+    for (i, l) in lights.iter().enumerate() {
+        data.lights[i * 2] = l.pos.extend(l.radius).extend(l.cone.x);
+        data.lights[i * 2 + 1] = l.color.to_vec4().with_w(l.cone.y);
     }
     data.solid = corner.extend(OCC_W as f32 * OCC_CELL).extend(OCC_H as f32 * OCC_CELL);
     data.sun = SUN_DIR.normalize().extend(sun).extend(night);
@@ -398,4 +410,3 @@ fn inside(points: &[Vec2], q: Vec2) -> bool {
         % 2
         == 1
 }
-

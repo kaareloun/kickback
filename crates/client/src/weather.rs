@@ -14,6 +14,12 @@ pub struct Weather(pub weather::Weather);
 #[derive(Resource, Default, Deref, PartialEq)]
 pub struct Biomes(pub [Vec4; 6]);
 
+/// How hard it blows at `x` now, about 0.1 to 1.4. Gusts roll over the field with the wind, to the right.
+pub fn gust(wind: f32, x: f32, t: f32) -> f32 {
+    let roll = (t * 0.9 - x * 0.0021).sin() * 0.5 + (t * 2.3 - x * 0.0047 + 1.3).sin() * 0.3 + (t * 0.31 - x * 0.0008 + 4.0).sin() * 0.4;
+    0.12 + (0.15 + wind) * (0.75 + 0.45 * roll)
+}
+
 pub struct WeatherPlugin;
 
 impl Plugin for WeatherPlugin {

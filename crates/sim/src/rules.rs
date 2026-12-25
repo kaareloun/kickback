@@ -1,5 +1,5 @@
 use crate::place::Place;
-use crate::{Bounds, DT, Event, Map, PlayerId, Team, Vec2, WeaponKind, WeaponState, World};
+use crate::{Bounds, DT, Event, Map, Mods, PlayerId, Team, Vec2, WeaponKind, WeaponState, World};
 
 /// Bots fill the game up to this many soldiers, five a side. Each human who joins takes a bot's place.
 const MIN_SOLDIERS: usize = 10;
@@ -43,6 +43,8 @@ pub struct Banner {
 }
 pub const REVIVE_SECONDS: f32 = 4.0;
 pub const REVIVE_REACH: f32 = 45.0;
+/// How far from the hands the body trails.
+const DRAG_ARM: f32 = 22.0;
 const REVIVE_HEALTH: f32 = crate::MAX_HEALTH * 0.5;
 /// A revived soldier takes back its own gun if it lies this close to the body.
 const OWN_GUN_REACH: f32 = 150.0;
@@ -69,6 +71,7 @@ pub fn update(world: &mut World) {
         capture(world);
         hold(world);
         revive(world);
+        drag(world);
     }
     heal(world);
     resupply(world);
@@ -194,7 +197,12 @@ fn capture(world: &mut World) {
         let before = world.territory[k];
         let push = lead.clamp(-MAX_CAPTURERS, MAX_CAPTURERS) as f32 * DT / CAPTURE_SECONDS;
         world.territory[k] = (before + push).clamp(-1.0, 1.0);
-        if world.territory[k] == sign(team) && before != sign(team) {
+        if world.taken[k].is_some_and(|t| world.territory[k] * sign(t) <= 0.0) {
+            world.taken[k] = None;
+        }
+        // An owner who only wins back the last bit has not taken it again.
+        if world.territory[k] == sign(team) && world.taken[k] != Some(team) {
+            world.taken[k] = Some(team);
             for s in world.soldiers.iter_mut().filter(|s| s.alive && s.team == team && fob_at(&world.map, s.pos) == Some(k)) {
                 s.spree = (s.spree + 1).min(MAX_SPREE);
                 s.score += CAPTURE_SCORE;
@@ -206,7 +214,7 @@ fn capture(world: &mut World) {
 
 /// The ground under a point.
 pub(crate) fn resting_point(map: &Map, pos: Vec2) -> Vec2 {
-    map.raycast(pos + Vec2::Y * 4.0, pos - Vec2::Y * 4000.0).map_or(pos, |h| h.point)
+    map.floor_ray(pos + Vec2::Y * 4.0, pos - Vec2::Y * 4000.0).map_or(pos, |h| h.point)
 }
 
 /// The nearest dead teammate `s` can revive.
@@ -227,6 +235,24 @@ pub fn revivals(world: &World) -> Vec<(PlayerId, PlayerId)> {
         .filter(|s| s.alive && s.grounded)
         .filter_map(|s| patient_of(world, s).filter(|&p| world.soldier(p).is_some_and(|d| d.revive > 0.0)).map(|p| (s.id, p)))
         .collect()
+}
+
+/// Holding E on the move pulls the body along, so a wounded mate can be helped up behind cover.
+fn drag(world: &mut World) {
+    let pulls: Vec<(Vec2, PlayerId)> = world
+        .soldiers
+        .iter()
+        .filter(|s| crate::movement::drags(&world.soldiers, s))
+        .filter_map(|s| patient_of(world, s).map(|p| (s.pos, p)))
+        .collect();
+    for (at, id) in pulls {
+        let body = world.soldiers.iter().position(|d| d.id == id).unwrap();
+        let from = world.soldiers[body].pos;
+        let x = at.x + (from.x - at.x).clamp(-DRAG_ARM, DRAG_ARM);
+        if x != from.x {
+            world.soldiers[body].pos = resting_point(&world.map, Vec2::new(x, from.y.max(at.y) + 14.0));
+        }
+    }
 }
 
 /// A teammate holding E next to a body for `REVIVE_SECONDS` brings it back with half health.
@@ -252,7 +278,7 @@ fn revive(world: &mut World) {
         }
         d.alive = true;
         d.health = REVIVE_HEALTH;
-        d.revive = 0.0;
+        (d.revive, d.waited) = (0.0, 0.0);
         d.vel = Vec2::ZERO;
         (d.bleed, d.limp) = (0.0, 0.0);
         d.flashed = 0.0;
@@ -367,21 +393,25 @@ fn new_round(world: &mut World) {
         s.mount = None;
     }
     world.water = crate::water::initial_depth(&world.map);
+    (world.train, world.dam) = (world.map.track.map(|_| Default::default()), crate::dam::of(&world.map));
     world.bounds = Bounds { left: 0.0, right: world.map.width, target_left: 0.0, target_right: world.map.width };
     world.bullets.clear();
     world.drops.clear();
     world.grenades.clear();
     world.strikes.clear();
+    world.stray_in = crate::artillery::FIRST_STRAY;
+    world.pending.clear();
     world.freeze_left = FREEZE_SECONDS;
     world.round_left = ROUND_SECONDS;
     world.round_over_in = 0.0;
     world.territory = [0.0; FOBS];
+    world.taken = [None; FOBS];
     world.round_points = [0.0; 2];
     for i in 0..world.soldiers.len() {
         let s = &mut world.soldiers[i];
         if s.alive {
-            s.weapon = WeaponState::new(s.weapon.kind);
-            s.secondary = WeaponState::new(s.secondary.kind);
+            s.weapon = WeaponState::fitted(s.weapon.kind, &s.fits);
+            s.secondary = WeaponState::fitted(s.secondary.kind, &s.fits);
         } else {
             s.strip();
         }
@@ -416,7 +446,7 @@ fn spawn(world: &mut World, i: usize) {
     s.health = crate::MAX_HEALTH;
     s.alive = true;
     (s.bleed, s.limp) = (0.0, 0.0);
-    s.revive = 0.0;
+    (s.revive, s.waited) = (0.0, 0.0);
     s.recoil = 0.0;
     s.on_stairs = false;
     if s.is_bot {
@@ -424,10 +454,10 @@ fn spawn(world: &mut World, i: usize) {
     } else {
         let kit = s.kit;
         if kit.primary != WeaponKind::Pistol && !s.has_primary() {
-            s.weapon = WeaponState::new(kit.primary);
+            s.weapon = WeaponState::fitted(kit.primary, &s.fits);
         }
         if kit.secondary != s.secondary.kind {
-            s.secondary = WeaponState::new(kit.secondary);
+            s.secondary = WeaponState::fitted(kit.secondary, &s.fits);
         }
     }
     // Everyone gets one grenade of each kind. They are not bought.
@@ -438,10 +468,14 @@ fn spawn(world: &mut World, i: usize) {
     world.events.push(Event::Spawned { id: s.id, pos: s.pos });
 }
 
-/// Bots pick a primary at random. They throw no grenades.
+/// Bots pick a primary and its parts at random.
 fn bot_buys(s: &mut crate::Soldier, rng: &mut fastrand::Rng) {
     if !s.has_primary() {
-        s.weapon = WeaponState::new(WeaponKind::PRIMARIES[rng.usize(..WeaponKind::PRIMARIES.len())]);
+        let kind = WeaponKind::PRIMARIES[rng.usize(..WeaponKind::PRIMARIES.len())];
+        // Parts change nothing in the luck of the round.
+        let mut own = fastrand::Rng::with_seed(s.id as u64 * 31 + s.deaths as u64);
+        s.fits[kind as usize] = Mods::EVERY.iter().filter(|&&m| kind.takes(m)).fold(Mods::NONE, |all, &m| if own.f32() < 0.35 { all.toggle(m) } else { all });
+        s.weapon = WeaponState::fitted(kind, &s.fits);
         s.using_secondary = false;
     }
 }
@@ -527,6 +561,15 @@ mod tests {
         assert_eq!(owner(&world, 1), Some(Team::Red));
         assert_eq!(world.soldier(a).unwrap().spree, 1);
         assert_eq!(world.soldier(a).unwrap().score, CAPTURE_SCORE);
+
+        world.territory[1] = 0.9;
+        world.events.clear();
+        for _ in 0..(CAPTURE_SECONDS / DT) as u32 / 5 {
+            update(&mut world);
+        }
+        assert_eq!(owner(&world, 1), Some(Team::Red));
+        assert!(!world.events.iter().any(|e| matches!(e, Event::Captured { .. })), "it was theirs all the time");
+        assert_eq!(world.soldier(a).unwrap().spree, 1);
     }
 
     #[test]

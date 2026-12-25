@@ -1,11 +1,13 @@
 use bevy::asset::{AssetPath, RenderAssetUsages, embedded_asset, embedded_path};
+use bevy::camera::visibility::NoFrustumCulling;
 use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
-use kickback_sim::map::{Map, Material, Wreck, WreckKind};
-use kickback_sim::place::Place;
+use kickback_sim::map::{Building, Map, Material, Part, Platform, Wreck, WreckKind};
+
+use kickback_sim::collapse::Stage;
 
 use crate::{
     Sim,
@@ -22,10 +24,26 @@ const SKIRT: f32 = 2000.0;
 /// UV1 values that pick a look in the shader. Ground and earth use -1; platforms use their edge distance.
 const INTERIOR: f32 = -2.0;
 const MEDKIT: f32 = -4.0;
-/// Added to the edge distance of wooden solids.
+/// The inner wall of a bunker is bare concrete with a firing slit.
+const BUNKER: f32 = -2000.0;
+/// The bottom of a crater. The shader blends from the ground's -1 to it over the columns at the rim.
+const DUG: f32 = -1.25;
+/// Plain dirt under a roof.
+const BARE: f32 = -1.4;
+/// Added to the edge distance of solids by what they are made of. Concrete adds nothing.
 const WOOD: f32 = 10000.0;
-/// UV.y of a brick or metal block carries how battered it is, 0 to 4, in steps of this.
-const BATTERED: f32 = 1000.0;
+pub(crate) const BRICK: f32 = 20000.0;
+const STEEL: f32 = 30000.0;
+/// A heap of rubble.
+const HEAP: f32 = 40000.0;
+/// UV.y of a brick or steel block carries how battered it is, 0 to 4, in steps of this. 5 is rubble.
+pub(crate) const BATTERED: f32 = 1000.0;
+/// Added when the top of a solid lies under the open sky, so snow settles on it.
+const OPEN_TOP: f32 = 500.0;
+/// Edge distance of an edge two blocks share: far from any edge, so no line shows between them.
+const INNER: f32 = 440.0;
+/// Added to the depth of a block with another one on top, past everything the shader draws near a top edge.
+const BURIED: f32 = 100.0;
 
 pub struct TerrainPlugin;
 
@@ -63,18 +81,27 @@ impl Material2d for TerrainMaterial {
     }
 
     fn alpha_mode(&self) -> AlphaMode2d {
-        AlphaMode2d::Mask(0.5)
+        AlphaMode2d::Opaque
     }
 }
 
 #[derive(Component)]
 struct Terrain;
 
+/// Meshes for what is sagging or falling, in the look of the terrain. `collapse_view` fills them each frame.
+#[derive(Component)]
+pub(crate) struct LooseFront;
+#[derive(Component)]
+pub(crate) struct LooseBack;
+
+const MESHES: [fn(&Map) -> Mesh; 5] = [terrain_mesh, front_mesh, crate_mesh, back_mesh, stair_mesh];
+
 fn rebuild_terrain(
     mut commands: Commands,
     sim: Res<Sim>,
     mut built: Local<Option<(u64, u32)>>,
     mut live: Local<Option<[Handle<Mesh>; 5]>>,
+    (mut stale, mut turn): (Local<usize>, Local<usize>),
     old: Query<Entity, With<Terrain>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -82,29 +109,21 @@ fn rebuild_terrain(
 ) {
     let map = &sim.0.map;
     let key = (map.seed, map.revision);
-    if *built == Some(key) {
-        return;
-    }
     // A hit changes the ground, the crates and the walls of fallen houses. Writing into the meshes in place avoids
-    // a frame without terrain. So the meshes stay in the main world too.
-    if let (Some((seed, _)), Some([ground, front, crates, back, stairs])) = (*built, live.as_ref())
+    // a frame without terrain. So the meshes stay in the main world too. One mesh a frame, or a big blast would stutter.
+    if let (Some((seed, revision)), Some(live)) = (*built, live.as_ref())
         && seed == map.seed
     {
-        *built = Some(key);
-        if let Some(mut mesh) = meshes.get_mut(ground) {
-            *mesh = terrain_mesh(map);
+        if revision != map.revision {
+            *built = Some(key);
+            *stale = live.len();
         }
-        if let Some(mut mesh) = meshes.get_mut(front) {
-            *mesh = front_mesh(map);
-        }
-        if let Some(mut mesh) = meshes.get_mut(crates) {
-            *mesh = crate_mesh(map);
-        }
-        if let Some(mut mesh) = meshes.get_mut(back) {
-            *mesh = back_mesh(map);
-        }
-        if let Some(mut mesh) = meshes.get_mut(stairs) {
-            *mesh = stair_mesh(map);
+        if *stale > 0 {
+            *stale -= 1;
+            *turn = (*turn + 1) % live.len();
+            if let Some(mut mesh) = meshes.get_mut(&live[*turn]) {
+                *mesh = MESHES[*turn](map);
+            }
         }
         return;
     }
@@ -114,12 +133,9 @@ fn rebuild_terrain(
     }
     let material = materials.add(TerrainMaterial { wet: [Vec4::ZERO; 2], feet: [Vec4::ZERO; FEET], biome: [Vec4::ZERO; 6], lights: [Vec4::ZERO; RELIEF_LIGHTS * 2 + 1] });
     let prop = props.add(PropMaterial { base: ColorMaterial::default(), extension: WritesDepth {} });
-    let ground = meshes.add(terrain_mesh(map));
-    let front = meshes.add(front_mesh(map));
-    let crates = meshes.add(crate_mesh(map));
-    let back = meshes.add(back_mesh(map));
-    let stairs = meshes.add(stair_mesh(map));
+    let [ground, front, crates, back, stairs] = MESHES.map(|build| meshes.add(build(map)));
     *live = Some([ground.clone(), front.clone(), crates.clone(), back.clone(), stairs.clone()]);
+    *stale = 0;
     commands.spawn((
         Terrain,
         Mesh2d(stairs),
@@ -144,6 +160,8 @@ fn rebuild_terrain(
         MeshMaterial2d(material.clone()),
         Transform::from_xyz(0.0, 0.0, z::BACKDROPS),
     ));
+    commands.spawn((Terrain, LooseFront, Mesh2d(meshes.add(Loose::default().mesh())), MeshMaterial2d(material.clone()), Transform::from_xyz(0.0, 0.0, z::TERRAIN + 0.2), NoFrustumCulling));
+    commands.spawn((Terrain, LooseBack, Mesh2d(meshes.add(Loose::default().mesh())), MeshMaterial2d(material.clone()), Transform::from_xyz(0.0, 0.0, z::BACKDROPS + 0.3), NoFrustumCulling));
     commands.spawn((
         Terrain,
         Mesh2d(front),
@@ -225,57 +243,108 @@ const SCORCH: f32 = 1.45;
 const CELL: f32 = 3.0;
 
 /// Blasts on the map, for holes in inner walls.
-fn blasts(map: &Map) -> impl Iterator<Item = (Vec2, f32)> + '_ {
+pub(crate) fn blasts(map: &Map) -> impl Iterator<Item = (Vec2, f32)> + '_ {
     map.hits.iter().filter(|h| h.radius > 10.0).map(|h| (h.pos, h.radius * HOLE))
 }
 
 /// True when `q` is inside the ragged hole a blast at `pos` tore. `size` scales the hole, for the soot round it.
-fn torn(q: Vec2, (pos, r): (Vec2, f32), size: f32) -> bool {
+pub(crate) fn torn(q: Vec2, (pos, r): (Vec2, f32), size: f32) -> bool {
     let d = q - pos;
     let a = d.y.atan2(d.x);
     let s = pos.x * 0.013 + pos.y * 0.007;
-    let edge = r * size * (1.0 + 0.2 * (a * 3.0 + s).sin() + 0.12 * (a * 7.0 + s * 2.3).sin() + 0.08 * (a * 13.0 + s * 5.1).sin());
+    let edge = r * size * (1.0 + 0.2 * (a * 3.0 + s).sin() + 0.12 * (a * 7.0 + s * 2.3).sin() + 0.08 * (a * 13.0 + s * 5.1).sin() + 0.045 * (a * 29.0 + s * 3.7).sin());
     d.length() < edge
 }
 
-/// Runs of cells in each row of `min..max` that `keep` lets through, as rectangles.
-fn runs(min: Vec2, max: Vec2, keep: impl Fn(Vec2) -> bool, mut out: impl FnMut(Vec2, Vec2)) {
-    let mut y = min.y;
-    while y < max.y {
-        let top = (y + CELL).min(max.y);
+/// Fills the part of `min..max` that `keep` lets through. Whole cells in a row make one piece, and cells at an edge are cut
+/// along it.
+fn fill(min: Vec2, max: Vec2, keep: impl Fn(Vec2) -> bool, mut out: impl FnMut([Vec2; 4])) {
+    let (nx, ny) = (((max.x - min.x) / CELL).ceil() as usize, ((max.y - min.y) / CELL).ceil() as usize);
+    let at = |x: usize, y: usize| (min + Vec2::new(x as f32, y as f32) * CELL).min(max);
+    let kept: Vec<bool> = (0..(nx + 1) * (ny + 1)).map(|k| keep(at(k % (nx + 1), k / (nx + 1)))).collect();
+    let edge = |mut inside: Vec2, mut outside: Vec2| {
+        for _ in 0..4 {
+            let mid = (inside + outside) * 0.5;
+            if keep(mid) { inside = mid } else { outside = mid }
+        }
+        inside
+    };
+    for y in 0..ny {
         let mut start = None;
-        let mut x = min.x;
-        while x < max.x {
-            let right = (x + CELL).min(max.x);
-            match (keep(Vec2::new((x + right) * 0.5, (y + top) * 0.5)), start) {
-                (true, None) => start = Some(x),
-                (false, Some(s)) => {
-                    out(Vec2::new(s, y), Vec2::new(x, top));
-                    start = None;
-                }
-                _ => {}
+        for x in 0..=nx {
+            let cell = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)];
+            let inside = cell.map(|(x, y)| x <= nx && kept[y * (nx + 1) + x]);
+            if x < nx && inside == [true; 4] {
+                start.get_or_insert(x);
+                continue;
             }
-            x = right;
+            if let Some(s) = start.take() {
+                out([at(s, y), at(x, y), at(x, y + 1), at(s, y + 1)]);
+            }
+            if x == nx || inside == [false; 4] {
+                continue;
+            }
+            let mut cut = Vec::with_capacity(6);
+            for k in 0..4 {
+                let n = (k + 1) % 4;
+                let (a, b) = (at(cell[k].0, cell[k].1), at(cell[n].0, cell[n].1));
+                match (inside[k], inside[n]) {
+                    (true, true) => cut.push(a),
+                    (true, false) => cut.extend([a, edge(a, b)]),
+                    (false, true) => cut.push(edge(b, a)),
+                    (false, false) => {}
+                }
+            }
+            for k in (1..cut.len() - 1).step_by(2) {
+                out([cut[0], cut[k], cut[k + 1], cut[(k + 2).min(cut.len() - 1)]]);
+            }
         }
-        if let Some(s) = start {
-            out(Vec2::new(s, y), Vec2::new(max.x, top));
-        }
-        y = top;
     }
+}
+
+/// The room a spot on the back wall of a house belongs to, with a ragged line of bricks between two rooms.
+fn room_behind(b: &Building, q: Vec2) -> u16 {
+    let hash = |v: f32, s: f32| ((v * 12.9898 + s).sin() * 43758.547).fract().abs();
+    let (lo, hi) = b.backdrop;
+    let x = q.x + (hash((q.y / 12.5).floor(), lo.x) - 0.5) * 36.0;
+    let y = q.y + (hash((q.x / 12.5).floor(), 3.0) - 0.5) * 24.0;
+    let bay = (((x - lo.x) / (hi.x - lo.x) * b.bays as f32).max(0.0) as u16).min(b.bays as u16 - 1);
+    let storey = (1..b.storeys as usize).rev().find(|&k| y >= b.levels[k]).unwrap_or(0) as u16;
+    b.rooms.0 + storey * b.bays as u16 + bay
+}
+
+/// The back wall of these rooms, without the holes in it.
+pub(crate) fn back_of(map: &Map, b: &Building, rooms: &[u16], out: impl FnMut([Vec2; 4])) {
+    let bounds = rooms.iter().map(|&i| &map.structure.rooms[i as usize]).fold((Vec2::MAX, Vec2::MIN), |(lo, hi), r| (lo.min(r.min), hi.max(r.max)));
+    let (min, max) = ((bounds.0 - 30.0).max(b.backdrop.0), (bounds.1 + 30.0).min(b.backdrop.1));
+    let near: Vec<_> = blasts(map).filter(|&(pos, r)| pos.clamp(min, max).distance(pos) < r * 1.5).collect();
+    fill(min, max, |q| rooms.contains(&room_behind(b, q)) && !near.iter().any(|&h| torn(q, h, 1.0)), out);
 }
 
 /// Inside walls of the houses, drawn behind soldiers. Blasts tear ragged holes in them, so a hit house shows the sky.
 fn back_mesh(map: &Map) -> Mesh {
     let mut back = Quads::default();
     for &(min, max) in &map.backdrops {
+        let house = map.buildings.iter().find(|b| b.backdrop.0 == min);
+        let bunker = min.x > map.bases[0].1.x && max.x < map.bases[1].0.x && house.is_none();
         // uv.y carries the distance from the left wall, for the windows.
-        let uv = |q: Vec2| Vec2::new(q.y - min.y, INTERIOR - (q.x - min.x));
+        let uv = |q: Vec2| Vec2::new(q.y - min.y, if bunker { BUNKER } else { INTERIOR } - (q.x - min.x));
         let near: Vec<_> = blasts(map).filter(|&(pos, r)| pos.clamp(min, max).distance(pos) < r * 1.5).collect();
+        if let Some(b) = house {
+            let all: Vec<u16> = (b.rooms.0..b.rooms.1).collect();
+            let whole: Vec<u16> = all.iter().copied().filter(|&i| map.structure.rooms[i as usize].stage == Stage::Standing).collect();
+            if whole.len() < all.len() {
+                if !whole.is_empty() {
+                    back_of(map, b, &whole, |q| back.quad(q, uv));
+                }
+                continue;
+            }
+        }
         if near.is_empty() {
             back.rect(min, max, uv);
             continue;
         }
-        runs(min, max, |q| !near.iter().any(|&b| torn(q, b, 1.0)), |a, b| back.rect(a, b, uv));
+        fill(min, max, |q| !near.iter().any(|&b| torn(q, b, 1.0)), |q| back.quad(q, uv));
     }
     let mut mesh = back.mesh();
     mesh.asset_usage = RenderAssetUsages::default();
@@ -294,7 +363,44 @@ fn front_mesh(map: &Map) -> Mesh {
     mesh
 }
 
-/// Cover crates, painted with vertex colours: half are wooden crates, half olive ammo crates. Then the wrecks and
+fn cover_seed(min: Vec2) -> u32 {
+    (min.x.to_bits() ^ min.y.to_bits().rotate_left(7)).wrapping_mul(2654435761)
+}
+
+/// Two of three covers are walls of sandbags, the others are crates.
+pub(crate) fn sandbags((min, _): (Vec2, Vec2)) -> bool {
+    (cover_seed(min) >> 8) % 3 > 0
+}
+
+/// Rows of sandbags, the upper ones shorter. What a blast left of them has a torn bag on top.
+fn paint_bags(min: Vec2, max: Vec2, seed: u32, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
+    let mut rng = fastrand::Rng::with_seed(seed as u64);
+    let rows = ((max.y - min.y) / 7.6).round().max(1.0) as usize;
+    let tall = (max.y - min.y) / rows as f32;
+    for row in 0..rows {
+        let y = min.y + row as f32 * tall;
+        let inset = row as f32 * 1.6 + if row % 2 == 1 { 6.0 } else { 0.0 };
+        let n = ((max.x - min.x - 2.0 * inset) / 15.0).round().max(1.0) as usize;
+        let wide = (max.x - min.x - 2.0 * inset) / n as f32;
+        for k in 0..n {
+            let c = Vec2::new(min.x + inset + (k as f32 + 0.5) * wide, y + tall * 0.5);
+            let (w, h) = (wide * 0.54, tall * (0.56 + 0.05 * rng.f32()));
+            let tone = 0.8 + 0.4 * rng.f32();
+            let shade = |r: f32, g: f32, b: f32| (Color::srgb(r, g, b).to_linear().to_vec4() * tone).with_w(1.0);
+            let (lit, mid, dark) = (shade(0.56, 0.5, 0.38), shade(0.41, 0.36, 0.265), shade(0.17, 0.145, 0.105));
+            let tilt = Vec2::from_angle((rng.f32() - 0.5) * 0.12);
+            let at = |x: f32, y: f32| c + tilt.rotate(Vec2::new(x * w, y * h));
+            quad([at(-0.8, -1.0), at(0.8, -1.0), at(1.0, -0.1), at(-1.0, -0.1)], [dark, dark, mid, mid]);
+            quad([at(-1.0, -0.1), at(1.0, -0.1), at(0.82, 0.75), at(-0.82, 0.75)], [mid, mid, lit, lit]);
+            quad([at(-0.82, 0.75), at(0.82, 0.75), at(0.5, 1.0), at(-0.5, 1.0)], [lit; 4]);
+            // The tied end.
+            let side = if rng.bool() { 1.0 } else { -1.0 };
+            quad([at(side * 0.84, -0.45), at(side * 1.02, -0.4), at(side * 1.02, 0.35), at(side * 0.84, 0.45)], [dark, mid, mid, dark]);
+        }
+    }
+}
+
+/// Cover: walls of sandbags, wooden crates and olive ammo crates, painted with vertex colours. Then the wrecks and
 /// the barbed wire.
 fn crate_mesh(map: &Map) -> Mesh {
     let mut pos: Vec<[f32; 3]> = Vec::new();
@@ -306,8 +412,18 @@ fn crate_mesh(map: &Map) -> Mesh {
         }
     };
     for &(min, max) in &map.covers {
-        let seed = (min.x.to_bits() ^ min.y.to_bits().rotate_left(7)).wrapping_mul(2654435761);
-        paint_crate(min, max, seed & 1 == 0, seed, &mut quad);
+        let seed = cover_seed(min);
+        if sandbags((min, max)) {
+            paint_bags(min, max, seed, &mut quad);
+        } else {
+            paint_crate(min, max, seed & 1 == 0, seed, &mut quad);
+        }
+        // Snow settles on what stands still in the winter land.
+        let snow = kickback_sim::biome::weights(map, (min.x + max.x) * 0.5)[kickback_sim::biome::Biome::Winter as usize];
+        if snow > 0.4 {
+            let inset = if sandbags((min, max)) { 9.0 } else { 0.0 };
+            paint_snow(min.x + inset, max.x - inset, max.y, seed, &mut quad);
+        }
     }
     for w in &map.wrecks {
         paint_wreck(w, &mut quad);
@@ -320,6 +436,23 @@ fn crate_mesh(map: &Map) -> Mesh {
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col);
     mesh.asset_usage = RenderAssetUsages::default();
     mesh
+}
+
+/// A cap of snow on a flat top, thick in the middle, with a ragged lip that hangs over the front.
+fn paint_snow(x0: f32, x1: f32, top: f32, seed: u32, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
+    let (lit, shade) = (Color::srgb(0.88, 0.91, 0.96).to_linear().to_vec4(), Color::srgb(0.58, 0.65, 0.78).to_linear().to_vec4());
+    let bump = |k: usize| ((seed % 97) as f32 + k as f32 * 2.7).sin() * 0.5 + 0.5;
+    let n = 9;
+    let edge = |k: usize| {
+        let u = k as f32 / n as f32;
+        let round = (1.0 - (u * 2.0 - 1.0).abs().powi(4)).max(0.0);
+        let x = x0 - 2.5 + (x1 - x0 + 5.0) * u;
+        (Vec2::new(x, top - 1.5 - 4.5 * bump(k + 5) * round), Vec2::new(x, top + round * (3.5 + 3.0 * bump(k))))
+    };
+    for k in 0..n {
+        let ((a, b), (c, d)) = (edge(k), edge(k + 1));
+        quad([a, c, d, b], [shade, shade, lit, lit]);
+    }
 }
 
 /// One crate with a frame, boards, a brace or stencils, metal fittings, wear and a contact shadow.
@@ -394,7 +527,7 @@ pub(crate) fn paint_crate(min: Vec2, max: Vec2, ammo: bool, seed: u32, quad: &mu
 }
 
 /// A line `w` wide from `a` to `b`.
-fn stroke(a: Vec2, b: Vec2, w: f32) -> [Vec2; 4] {
+pub(crate) fn stroke(a: Vec2, b: Vec2, w: f32) -> [Vec2; 4] {
     let side = (b - a).perp().normalize_or_zero() * w * 0.5;
     [a - side, b - side, b + side, a + side]
 }
@@ -420,13 +553,18 @@ fn paint_wreck(w: &Wreck, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
     plate([(-8.0, -3.0), (long + 8.0, -3.0)], [(-2.0, 5.0), (long + 2.0, 5.0)], Vec4::new(0.0, 0.0, 0.0, 0.5), Vec4::ZERO);
     match w.kind {
         WreckKind::Car => {
-            let (low, high, edge) = (srgb(0.17, 0.1, 0.07), srgb(0.36, 0.22, 0.15), srgb(0.52, 0.35, 0.25));
-            // Body from the tail to the nose, then the cabin with its empty windows.
-            for (a, b) in [((2.0, 25.0), (28.0, 27.0)), ((28.0, 27.0), (80.0, 27.0)), ((80.0, 27.0), (110.0, 22.0))] {
-                plate([(a.0, 6.0), (b.0, 6.0)], [a, b], low, high);
-                plate([(a.0, a.1 - 1.3), (b.0, b.1 - 1.3)], [a, b], edge, edge);
+            let (low, high, edge) = (srgb(0.1, 0.075, 0.065), srgb(0.21, 0.155, 0.13), srgb(0.38, 0.28, 0.22));
+            // Body from the tail to the nose, charred round the cabin and rusty at both ends. Then the cabin with
+            // its empty windows.
+            let rust = srgb(0.36, 0.2, 0.125);
+            let top = |x: f32| if x < 28.0 { 25.0 + (x - 2.0) / 13.0 } else { 27.0 - (x - 80.0).max(0.0) / 6.0 };
+            for k in 0..18 {
+                let (a, b) = (2.0 + k as f32 * 6.0, 8.0 + k as f32 * 6.0);
+                let far = (((a - 50.0).abs() - 16.0) / 40.0 + rng.f32() * 0.5 - 0.25).clamp(0.0, 1.0);
+                plate([(a, 6.0), (b, 6.0)], [(a, top(a)), (b, top(b))], low, high.lerp(rust, far));
+                plate([(a, top(a) - 1.3), (b, top(b) - 1.3)], [(a, top(a)), (b, top(b))], edge, edge);
             }
-            plate([(14.0, 27.0), (80.0, 27.0)], [(28.0, 40.0), (66.0, 40.0)], high, high);
+            plate([(14.0, 27.0), (80.0, 27.0)], [(28.0, 40.0), (66.0, 40.0)], low, high);
             plate([(19.0, 27.5), (44.0, 27.5)], [(30.0, 37.5), (44.0, 37.5)], black, black);
             plate([(48.0, 27.5), (75.0, 27.5)], [(48.0, 37.5), (65.0, 37.5)], black, black);
             plate([(28.0, 39.0), (66.0, 39.0)], [(28.0, 40.5), (66.0, 40.5)], edge, edge);
@@ -435,10 +573,12 @@ fn paint_wreck(w: &Wreck, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4])) {
             }
             // The hood hangs open.
             plate([(80.0, 27.0), (83.0, 27.0)], [(98.0, 41.0), (101.0, 40.0)], low, edge);
+            // The tyres burnt away, so it sits on its rims.
             for x in [22.0, 90.0] {
                 disc(&mut plate, x, 9.0, 11.5, black);
-                disc(&mut plate, x, 7.0, 9.0, rubber);
-                disc(&mut plate, x, 7.0, 4.5, rim);
+                disc(&mut plate, x, 4.0, 6.5, rim);
+                disc(&mut plate, x, 4.0, 4.6, rubber);
+                disc(&mut plate, x, 4.0, 1.8, rim);
             }
         }
         WreckKind::Tank => {
@@ -506,56 +646,6 @@ fn paint_wire(min: Vec2, max: Vec2, quad: &mut impl FnMut([Vec2; 4], [Vec4; 4]))
     }
 }
 
-/// Telegraph poles along the road with the lines sagging between them. In the trenches only broken stumps are left.
-fn paint_poles(map: &Map, quad: &mut impl FnMut([Vec2; 4], Vec4)) {
-    let place = Place::of(map.seed);
-    if place == Place::HighRise {
-        return;
-    }
-    let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
-    let (wood, lit, line) = (srgb(0.12, 0.09, 0.07), srgb(0.2, 0.155, 0.12), srgb(0.05, 0.05, 0.055));
-    let mut rng = fastrand::Rng::with_seed(map.seed ^ 0x901E);
-    let taken = |x: f32| map.backdrops.iter().chain(&map.bridges).chain(&map.tunnels).any(|(lo, hi)| x > lo.x - 60.0 && x < hi.x + 60.0);
-    let mut last: Option<[Vec2; 2]> = None;
-    let mut x = 820.0;
-    while x < map.width - 800.0 {
-        let gap = 420.0 + rng.f32() * 160.0;
-        let (lean, broken) = ((rng.f32() - 0.5) * 0.1, place == Place::Trenches || rng.f32() < 0.15);
-        let tall = if broken { 60.0 + rng.f32() * 90.0 } else { 215.0 };
-        if taken(x) {
-            x += 120.0;
-            continue;
-        }
-        let foot = Vec2::new(x, map.ground_height(x) - 40.0);
-        let up = Vec2::new(lean, 1.0).normalize();
-        let top = foot + up * (tall + 40.0);
-        quad(stroke(foot, top, 7.0), wood);
-        quad(stroke(foot - Vec2::X * 2.0, top - Vec2::X * 2.0, 1.6), lit);
-        let hooks = [-1.0, 1.0].map(|side| top + Vec2::new(side * 22.0, -14.0 + side * lean * -22.0));
-        if broken {
-            for k in 0..3 {
-                quad(stroke(top - Vec2::new(3.0 - k as f32 * 3.0, 2.0), top + Vec2::new(-3.0 + k as f32 * 3.0, 8.0 + rng.f32() * 12.0), 1.8), lit);
-            }
-            last = None;
-        } else {
-            quad(stroke(hooks[0] - Vec2::X * 5.0, hooks[1] + Vec2::X * 5.0, 4.5), wood);
-            for h in hooks {
-                quad(stroke(h, h + Vec2::Y * 7.0, 3.0), lit);
-            }
-            if let Some(from) = last {
-                for (a, b) in from.into_iter().zip(hooks) {
-                    let p = |t: f32| (a + Vec2::Y * 7.0).lerp(b + Vec2::Y * 7.0, t) - Vec2::Y * 4.0 * t * (1.0 - t) * (b.x - a.x) * 0.06;
-                    for k in 0..12 {
-                        quad(stroke(p(k as f32 / 12.0), p((k + 1) as f32 / 12.0), 1.3), line);
-                    }
-                }
-            }
-            last = Some(hooks);
-        }
-        x += gap;
-    }
-}
-
 /// Piers, girders and the railing of the broken bridges.
 fn paint_bridge((min, max): (Vec2, Vec2), quad: &mut impl FnMut([Vec2; 4], Vec4)) {
     let srgb = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).to_linear().to_vec4();
@@ -589,7 +679,7 @@ fn paint_bridge((min, max): (Vec2, Vec2), quad: &mut impl FnMut([Vec2; 4], Vec4)
     }
 }
 
-/// Telegraph poles and bridge trusses, soot round the holes in the inner walls, then steel stairs on the back wall: a stringer, open treads, and a
+/// Bridge trusses, soot round the holes in the inner walls, then steel stairs on the back wall: a stringer, open treads, and a
 /// handrail on posts. Drawn behind the soldiers and the floors, like the wall they stand against.
 fn stair_mesh(map: &Map) -> Mesh {
     let mut pos: Vec<[f32; 3]> = Vec::new();
@@ -601,7 +691,6 @@ fn stair_mesh(map: &Map) -> Mesh {
             col.push(c.to_array());
         }
     };
-    paint_poles(map, &mut quad);
     for &bridge in &map.bridges {
         paint_bridge(bridge, &mut quad);
     }
@@ -612,8 +701,8 @@ fn stair_mesh(map: &Map) -> Mesh {
         let near: Vec<_> = blasts(map).filter(|&(pos, r)| pos.clamp(min, max).distance(pos) < r * SCORCH * 1.5).collect();
         // Two rings, so the soot is darkest at the torn edge.
         for size in [SCORCH, 1.0 + (SCORCH - 1.0) * 0.4] {
-            let soot = |q: Vec2| near.iter().any(|&b| torn(q, b, size)) && !near.iter().any(|&b| torn(q, b, 1.0));
-            runs(min, max, soot, |a, b| quad(rect(a, b), Vec4::new(0.0, 0.0, 0.0, 0.45)));
+            let soot = |q: Vec2| near.iter().any(|&b| torn(q, b, size)) && !near.iter().any(|&b| torn(q, b, 1.0)) && map.roofed(q);
+            fill(min, max, soot, |q| quad(q, Vec4::new(0.0, 0.0, 0.0, 0.45)));
         }
     }
     for st in &map.stairs {
@@ -634,6 +723,24 @@ fn stair_mesh(map: &Map) -> Mesh {
             quad(rect(Vec2::new(p.x - 1.5, p.y - 2.0), Vec2::new(p.x + 1.5, p.y + 37.0)), rail);
         }
     }
+    // Ladders, seen a little from the side: two rails, a rung for every step of the climb, and brackets into the wall.
+    for l in &map.ladders {
+        let (near, far) = (l.foot.x + l.wall * 3.2, l.foot.x + l.wall * 8.2);
+        let top = l.top + 10.0;
+        let bar = |x: f32, w: f32, lo: f32, hi: f32| rect(Vec2::new(x - w, lo), Vec2::new(x + w, hi));
+        for i in 0..((top - l.foot.y - 40.0) / 78.0).ceil() as usize {
+            let (y, wall) = (l.foot.y + 40.0 + i as f32 * 78.0, far + l.wall * 5.0);
+            quad(rect(Vec2::new(far.min(wall), y - 1.1), Vec2::new(far.max(wall), y + 1.1)), rail);
+        }
+        quad(bar(far, 1.0, l.foot.y - 6.0, top - 2.0), rail);
+        for i in 0..((top - l.foot.y - 17.5) / 14.0).ceil() as usize {
+            let y = l.foot.y + 13.5 + i as f32 * 14.0;
+            quad([Vec2::new(near, y - 1.0), Vec2::new(far, y + 0.4), Vec2::new(far, y + 2.0), Vec2::new(near, y + 0.8)], tread);
+            quad([Vec2::new(near, y + 0.2), Vec2::new(far, y + 1.4), Vec2::new(far, y + 2.0), Vec2::new(near, y + 0.8)], edge);
+        }
+        quad(bar(near, 1.3, l.foot.y - 6.0, top), stringer);
+        quad(bar(near - l.wall * 0.8, 0.4, l.foot.y - 6.0, top), edge);
+    }
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col);
@@ -650,7 +757,10 @@ struct Quads {
 
 impl Quads {
     fn rect(&mut self, min: Vec2, max: Vec2, uv: impl Fn(Vec2) -> Vec2) {
-        let (a, b, c, d) = (min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y));
+        self.quad([min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)], uv);
+    }
+
+    fn quad(&mut self, [a, b, c, d]: [Vec2; 4], uv: impl Fn(Vec2) -> Vec2) {
         for q in [a, b, c, a, c, d] {
             self.pos.push([q.x, q.y, 0.0]);
             self.uv.push(uv(q).into());
@@ -664,16 +774,107 @@ impl Quads {
     }
 }
 
+fn material_tag(m: Material) -> f32 {
+    match m {
+        Material::Wood => WOOD,
+        Material::Brick => BRICK,
+        Material::Metal => STEEL,
+        Material::Rubble => HEAP,
+        Material::Earth | Material::Concrete => 0.0,
+    }
+}
+
+pub(crate) fn block_tag(p: &Platform) -> f32 {
+    let level = match p.material {
+        _ if p.broken => 4.0,
+        m if p.hp.is_finite() => ((1.0 - p.hp / m.hp()) * 4.0).ceil().clamp(0.0, 3.0),
+        _ => 0.0,
+    };
+    material_tag(p.material) + level * BATTERED
+}
+
+/// Triangles of a convex block with their UVs. `inner` says which edges it shares with the next block.
+fn fan(pts: &[Vec2], tag: f32, sunk: f32, inner: impl Fn(Vec2, Vec2) -> bool, mut corner: impl FnMut(Vec2, Vec2)) {
+    let n = pts.len();
+    let center = pts.iter().copied().sum::<Vec2>() / n as f32;
+    let top_y = pts.iter().fold(f32::MIN, |m, p| m.max(p.y));
+    // Height of the upward-facing edges at x. Exact for flat or sloped tops of convex shapes.
+    let top_at = |x: f32| {
+        (0..n)
+            .filter_map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % n]);
+                let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
+                // Counter-clockwise: an edge that runs right to left faces up.
+                (b.x < a.x && x >= lo - 0.01 && x <= hi + 0.01).then(|| a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x))
+            })
+            .fold(f32::MIN, f32::max)
+    };
+    let depth = |q: Vec2| {
+        let t = top_at(q.x);
+        (if t == f32::MIN { top_y } else { t }) - q.y + sunk
+    };
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        let edge_normal = (b - a).perp().normalize_or_zero();
+        let to_edge = (center - a).dot(edge_normal).abs().min(INNER);
+        let (at_edge, to_edge) = if inner(a, b) { (INNER, INNER) } else { (0.0, to_edge) };
+        // The center vertex is not shared, so each fan triangle holds the exact distance to its own edge.
+        for (q, e) in [(center, to_edge), (a, at_edge), (b, at_edge)] {
+            corner(q, Vec2::new(depth(q), tag + e));
+        }
+    }
+}
+
+/// Triangles for the terrain shader that are not where they were built. The shader paints each spot as it looked there.
+#[derive(Default)]
+pub(crate) struct Loose {
+    pos: Vec<[f32; 3]>,
+    uv: Vec<[f32; 2]>,
+    /// Where it was built, and how bright it is.
+    rest: Vec<[f32; 4]>,
+}
+
+impl Loose {
+    /// `inner` says which edges it shares with the next block, `place` moves a spot from where it was built to where it is now.
+    pub fn block(&mut self, points: &[Vec2], tag: f32, bright: f32, inner: impl Fn(Vec2, Vec2) -> bool, place: impl Fn(Vec2) -> Vec2) {
+        fan(points, tag, BURIED, inner, |q, uv| self.corner(q, uv, place(q), bright));
+    }
+
+    /// A piece of the back wall of the house whose lower left corner is `house`.
+    pub fn wall(&mut self, points: &[Vec2], house: Vec2, place: impl Fn(Vec2) -> Vec2) {
+        for k in 1..points.len() - 1 {
+            for q in [points[0], points[k], points[k + 1]] {
+                self.corner(q, Vec2::new(q.y - house.y, INTERIOR - (q.x - house.x)), place(q), 1.0);
+            }
+        }
+    }
+
+    fn corner(&mut self, rest: Vec2, uv: Vec2, at: Vec2, bright: f32) {
+        self.pos.push([at.x, at.y, 0.0]);
+        self.uv.push(uv.into());
+        self.rest.push([rest.x, rest.y, bright, 1.0]);
+    }
+
+    pub fn mesh(mut self) -> Mesh {
+        if self.pos.is_empty() {
+            // Empty buffers are invalid on some backends, so keep one invisible triangle.
+            (self.pos, self.uv, self.rest) = (vec![[0.0; 3]; 3], vec![[0.0; 2]; 3], vec![[0.0; 4]; 3]);
+        }
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.rest)
+    }
+}
+
 /// UV0 is (depth below the top surface, distance to the nearest edge). The ground has no side
-/// edges, so it gets -1 there, which also tells the shader it is ground and not a platform.
+/// edges, so it gets -1, `DUG` or `BARE` there, which also tells the shader it is ground and not a platform.
 fn terrain_mesh(map: &Map) -> Mesh {
     let mut pos: Vec<[f32; 3]> = Vec::new();
-    let mut uv: Vec<[f32; 2]> = Vec::new();
-    let mut tri = |verts: [(Vec2, Vec2); 3]| {
-        for (p, u) in verts {
-            pos.push([p.x, p.y, 0.0]);
-            uv.push(u.into());
-        }
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let tri_corner = |pos: &mut Vec<[f32; 3]>, uvs: &mut Vec<[f32; 2]>, q: Vec2, uv: Vec2| {
+        pos.push([q.x, q.y, 0.0]);
+        uvs.push(uv.into());
     };
 
     let last = map.ground.len() - 1;
@@ -682,80 +883,71 @@ fn terrain_mesh(map: &Map) -> Mesh {
     columns.push((last as f32 * map.ground_step + SKIRT, map.ground[last]));
     let bottom = map.ground_bottom;
     let covered = |x: f32| map.bases.iter().any(|(min, max)| x >= min.x && x <= max.x);
-    let mut column = |x0: f32, h0: f32, x1: f32, h1: f32, bottom: f32, grass: bool| {
-        // Ground under a roof has no grass: its top starts as plain dirt.
-        let (lift, d) = if grass { (GRASS_OVERHANG, -GRASS_OVERHANG) } else { (0.0, 30.0) };
-        let top0 = (Vec2::new(x0, h0 + lift), Vec2::new(d, -1.0));
-        let top1 = (Vec2::new(x1, h1 + lift), Vec2::new(d, -1.0));
-        let bot0 = (Vec2::new(x0, bottom), Vec2::new(h0 - bottom + d.max(0.0), -1.0));
-        let bot1 = (Vec2::new(x1, bottom), Vec2::new(h1 - bottom + d.max(0.0), -1.0));
-        tri([top0, bot0, bot1]);
-        tri([top0, bot1, top1]);
+    let mut column = |ends: [(Vec2, f32); 2], bottom: f32| {
+        // No grass grows under a roof or in a crater.
+        let [(top0, bot0), (top1, bot1)] = ends.map(|(p, kind)| {
+            let lift = if kind == -1.0 { GRASS_OVERHANG } else { 0.0 };
+            ((p + Vec2::Y * lift, Vec2::new(-lift, kind)), (Vec2::new(p.x, bottom), Vec2::new(p.y - bottom, kind)))
+        });
+        for (q, uv) in [top0, bot0, bot1, top0, bot1, top1] {
+            tri_corner(&mut pos, &mut uvs, q, uv);
+        }
     };
     let blasts: Vec<_> = map.hits.iter().filter(|h| h.radius > 10.0).collect();
+    let dug = |p: Vec2| if blasts.iter().any(|h| p.distance(h.pos) < h.radius + 2.0) { DUG } else { -1.0 };
     for w in columns.windows(2) {
         let ((x0, h0), (x1, h1)) = (w[0], w[1]);
-        // Crater floors are bare dirt.
-        let mid = Vec2::new((x0 + x1) * 0.5, (h0 + h1) * 0.5);
-        let dug = blasts.iter().any(|h| mid.distance(h.pos) < h.radius + 2.0);
-        column(x0, h0, x1, h1, bottom, !dug && !covered(mid.x));
+        let roofed = covered((x0 + x1) * 0.5);
+        column([Vec2::new(x0, h0), Vec2::new(x1, h1)].map(|p| (p, if roofed { BARE } else { dug(p) })), bottom);
     }
 
-    let mut poly = |pts: &[Vec2], wood: f32, earth: bool| {
-        let n = pts.len();
-        let center = pts.iter().copied().sum::<Vec2>() / n as f32;
-        let top_y = pts.iter().fold(f32::MIN, |m, p| m.max(p.y));
-        // Height of the upward-facing edges at x. Exact for flat or sloped tops of convex shapes.
-        let top_at = |x: f32| {
-            (0..n)
-                .filter_map(|i| {
-                    let (a, b) = (pts[i], pts[(i + 1) % n]);
-                    let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
-                    // Counter-clockwise: an edge that runs right to left faces up.
-                    (b.x < a.x && x >= lo - 0.01 && x <= hi + 0.01).then(|| a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x))
-                })
-                .fold(f32::MIN, f32::max)
-        };
-        let depth = |q: Vec2| {
-            let t = top_at(q.x);
-            (if t == f32::MIN { top_y } else { t }) - q.y
-        };
-        // Earth heaped on a dugout roof is shaded like the ground, with its own grass or snow on top.
-        if earth {
-            for i in 0..n {
-                let (a, b) = (pts[i], pts[(i + 1) % n]);
-                tri([(center, Vec2::new(depth(center), -1.0)), (a, Vec2::new(depth(a), -1.0)), (b, Vec2::new(depth(b), -1.0))]);
-                if b.x < a.x {
-                    let lift = Vec2::Y * GRASS_OVERHANG;
-                    let top = |p: Vec2| (p + lift, Vec2::new(-GRASS_OVERHANG, -1.0));
-                    let low = |p: Vec2| (p, Vec2::new(0.0, -1.0));
-                    tri([low(a), top(a), top(b)]);
-                    tri([low(a), top(b), low(b)]);
+    // Blocks of one wall share their edges, so the wall reads as one piece. The other direction of an edge is its key.
+    let key = |a: Vec2, b: Vec2| [a.x, a.y, b.x, b.y].map(f32::to_bits);
+    let edges = |p: &[Vec2]| (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).collect::<Vec<_>>();
+    let shared: std::collections::HashSet<[u32; 4]> = map.platforms.iter().flat_map(|p| edges(&p.points)).map(|(a, b)| key(b, a)).collect();
+    let boxes: Vec<(Vec2, Vec2)> = map.platforms.iter().map(|p| p.points.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &q| (lo.min(q), hi.max(q)))).collect();
+
+    // Wrecks are the only steel that never breaks. They have their own paint, and so do fallen trees. Rooms that sag are drawn with the loose pieces.
+    let sagging = |p: &Platform| matches!(p.part, Part::Room(i) if map.structure.rooms[i as usize].stage != Stage::Standing);
+    let painted = |p: &Platform| matches!(p.part, Part::Wreck(_) | Part::Tree(_) | Part::Works);
+    let whole = |a: Vec2, b: Vec2| shared.contains(&key(a, b));
+    for (p, &(lo, hi)) in map.platforms.iter().zip(&boxes).filter(|(p, _)| !painted(p) && !sagging(p)) {
+        let over = |t: f32| Vec2::new(lo.x + (hi.x - lo.x) * t, hi.y + 2.0);
+        let buried = boxes.iter().any(|&(lo, hi)| over(0.5).cmpge(lo).all() && over(0.5).cmple(hi).all());
+        let sunk = if buried { BURIED } else { 0.0 };
+        if p.material == Material::Earth {
+            // Earth heaped on a dugout roof is shaded like the ground, with its own grass or snow on top.
+            fan(&p.points, 0.0, sunk, |_, _| true, |q, uv| tri_corner(&mut pos, &mut uvs, q, Vec2::new(uv.x, -1.0)));
+            let lift = Vec2::Y * GRASS_OVERHANG;
+            for (a, b) in edges(&p.points).into_iter().filter(|(a, b)| b.x < a.x) {
+                for (q, d) in [(a, 0.0), (a + lift, -GRASS_OVERHANG), (b + lift, -GRASS_OVERHANG), (a, 0.0), (b + lift, -GRASS_OVERHANG), (b, 0.0)] {
+                    tri_corner(&mut pos, &mut uvs, q, Vec2::new(d, -1.0));
                 }
             }
-            return;
+            continue;
         }
-        for i in 0..n {
-            let (a, b) = (pts[i], pts[(i + 1) % n]);
-            let edge_normal = (b - a).perp().normalize();
-            let to_edge = (center - a).dot(edge_normal).abs();
-            // The center vertex is not shared, so each fan triangle holds the exact distance to its own edge.
-            tri([
-                (center, Vec2::new(depth(center), to_edge + wood)),
-                (a, Vec2::new(depth(a), wood)),
-                (b, Vec2::new(depth(b), wood)),
-            ]);
+        let open = !buried && [0.1, 0.3, 0.5, 0.7, 0.9].iter().all(|&t| map.raycast(over(t), over(t) + Vec2::Y * 3000.0).is_none());
+        let tag = block_tag(p) + if open { OPEN_TOP } else { 0.0 };
+        fan(&p.points, tag, sunk, whole, |q, uv| tri_corner(&mut pos, &mut uvs, q, uv));
+    }
+    let mut poly = |pts: &[Vec2], tag: f32| fan(pts, tag, 0.0, |_, _| false, |q, uv| tri_corner(&mut pos, &mut uvs, q, uv));
+    // Slabs, bricks and beams stick out of a heap. They belong to its column, so they stay put while it grows.
+    for p in map.platforms.iter().filter(|p| p.part == Part::Rubble) {
+        let (a, b) = (p.points[3], p.points[2]);
+        let deep = (a.y - p.points[0].y).max(b.y - p.points[1].y) - 10.0;
+        let mut rng = fastrand::Rng::with_seed(a.x.to_bits() as u64 ^ (a.y * 0.01) as u64);
+        for _ in 0..if deep > 12.0 { 2 + rng.usize(..2) } else { 1 } {
+            let at = a.lerp(b, rng.f32());
+            let (size, tag, turn, sink) = match rng.f32() {
+                r if r < 0.12 && deep > 16.0 => (Vec2::new(46.0 + 40.0 * rng.f32(), 6.0), WOOD, 1.1, 0.0),
+                r if r < 0.3 => (Vec2::new(24.0 + 18.0 * rng.f32(), 9.0 + 4.0 * rng.f32()), 5.0 * BATTERED, 0.9, 1.0),
+                r if r < 0.42 => (Vec2::new(19.0 + 12.0 * rng.f32(), 14.0 + 8.0 * rng.f32()), BRICK, 1.3, 3.0),
+                _ => (Vec2::new(11.0, 6.0) * (0.8 + 0.4 * rng.f32()), BRICK + 5.0 * BATTERED, 2.0, 0.0),
+            };
+            let rot = Vec2::from_angle((b - a).to_angle() + (rng.f32() - 0.5) * turn);
+            let corners = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -0.9), Vec2::new(0.8, 1.0), Vec2::new(-1.0, 0.8)].map(|c| at - Vec2::Y * sink + rot.rotate(c * size * 0.5));
+            poly(&corners, tag);
         }
-    };
-    // Wrecks are the only steel that never breaks. They have their own paint.
-    for p in map.platforms.iter().filter(|p| !(p.material == Material::Metal && p.hp.is_infinite())) {
-        let tag = match p.material {
-            Material::Wood => WOOD,
-            _ if p.broken => 4.0 * BATTERED,
-            m if p.hp.is_finite() => ((1.0 - p.hp / m.hp()) * 4.0).ceil().clamp(0.0, 3.0) * BATTERED,
-            _ => 0.0,
-        };
-        poly(&p.points, tag, p.material == Material::Earth);
     }
     // Rubble that lands on the same spot piles up, so a fallen house leaves a heap. Same order on every client.
     let mut heap: std::collections::HashMap<i32, f32> = std::collections::HashMap::new();
@@ -774,18 +966,18 @@ fn terrain_mesh(map: &Map) -> Mesh {
             let (size, angle) = if r.material == Material::Wood {
                 (Vec2::new(14.0 + 14.0 * next(), 4.0 + next()), (next() - 0.5) * 1.2)
             } else {
-                (Vec2::splat(7.0 + 8.0 * next()), next() * 3.0)
+                (Vec2::new(11.0, 6.5) * (0.7 + 0.6 * next()), next() * 3.0)
             };
             let pile = heap.entry(((r.pos.x + x) / 24.0).floor() as i32).or_default();
             let center = Vec2::new(r.pos.x + x, ground + size.y * 0.4 + rise * 0.5 + *pile);
-            *pile = (*pile + size.y * 0.3).min(70.0);
+            *pile = (*pile + size.y * 0.3).min(14.0);
             let rot = Vec2::from_angle(angle);
             let corners = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)].map(|c| center + rot.rotate(c * size * 0.5));
-            poly(&corners, if r.material == Material::Wood { WOOD } else { 0.0 }, false);
+            poly(&corners, material_tag(r.material) + 5.0 * BATTERED);
         }
     }
 
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
 }

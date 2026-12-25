@@ -1,17 +1,34 @@
 use glam::Vec2;
 
-use crate::{BODY_RADIUS, CROUCH_HEIGHT, DT, Event, HEAD_RADIUS, Map, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, World};
+use crate::{BODY_RADIUS, CROUCH_HEIGHT, DT, Event, HEAD_RADIUS, Map, PRONE_HEIGHT, PlayerId, STAND_HEIGHT, Soldier, World, climb, melee};
 
 /// The whole game moves this much slower than Soldat. Speeds scale with it and accelerations with its
 /// square, so every jump arc keeps its shape and only takes longer.
 const PACE: f32 = 0.85;
-const GRAVITY: f32 = 1300.0 * PACE * PACE;
+pub(crate) const GRAVITY: f32 = 1300.0 * PACE * PACE;
 const MAX_FALL: f32 = 1100.0 * PACE;
 const RUN_SPEED: f32 = 300.0 * PACE;
 const CROUCH_SPEED: f32 = 120.0 * PACE;
 const PRONE_SPEED: f32 = 70.0 * PACE;
 /// Holding sprint makes the run this much faster.
 const SPRINT: f32 = 1.2;
+/// With sprint held, a run this fast goes over low walls on its own and turns a crouch into a slide.
+pub(crate) const BUMP: f32 = RUN_SPEED * 0.8;
+/// A slide starts at least this fast and grinds to a stop, into a crouch.
+const SLIDE_SPEED: f32 = 345.0 * PACE;
+const SLIDE_EASE: f32 = 0.62;
+pub const SLIDE_SECONDS: f32 = 0.75;
+/// Slower than this, a slide is over: it hit cover or ran out.
+const SLIDE_END: f32 = 60.0;
+/// Getting down on the belly or up from it takes this long. Until then the soldier only shuffles.
+pub const SETTLE_SECONDS: f32 = 0.6;
+const SETTLE_SPEED: f32 = 0.3;
+/// Reloading takes both hands and the eyes off the way.
+const RELOAD_DRAG: f32 = 0.2;
+/// Backwards, with a man in both hands.
+const DRAG_SPEED: f32 = 95.0 * PACE;
+/// A soldier knocked off balance stumbles on this way.
+const STAGGER_EASE: f32 = 0.22;
 /// Water up to the chest slows the run by this share, and the fall into it.
 const WADE_DRAG: f32 = 0.3;
 const WADE_SINK: f32 = 0.6;
@@ -42,6 +59,8 @@ const JUMP_CUT: f32 = 0.6;
 const COYOTE_SECONDS: f32 = 0.1;
 /// A jump pressed this long before landing fires on landing.
 const JUMP_BUFFER_SECONDS: f32 = 0.12;
+/// The value of `jump_buffer` after a climb: the held key does nothing until it is let go.
+pub(crate) const SPENT: f32 = -1.0;
 /// Sideways speed on the stairs. They are steep, so the climb is about twice as fast.
 const STAIR_SPEED: f32 = 110.0 * PACE;
 /// How far to the side, and how far above or below the feet, a step can be for a soldier to get onto the stairs.
@@ -51,18 +70,6 @@ const STAIR_RISE: f32 = 40.0;
 const STAIR_EASE: f32 = 8.0;
 /// Most distance along a landing from the top of one flight to the foot of the next.
 const LANDING: f32 = 70.0;
-/// A vault: a hand on a low obstacle ahead, the body lifted onto it, then pushed on over it.
-pub const VAULT_SECONDS: f32 = 0.45;
-/// The lift takes this long, straight up to the top of the obstacle, so the feet never catch its edge.
-const VAULT_RISE: f32 = 0.14;
-/// Lower ledges are walked up. Higher ones need a jump.
-const VAULT_MIN: f32 = STEP_UP + 2.0;
-const VAULT_MAX: f32 = 52.0;
-/// A jump vaults only with the body against the obstacle. A jump further away, or at a hill, stays a jump.
-const VAULT_REACH: f32 = BODY_RADIUS + 5.0;
-/// Only a near-upright face is a box to vault. Slopes and banks are jumped.
-const VAULT_FACE: f32 = 0.2;
-const VAULT_HOP: f32 = 130.0;
 const ROLL_SPEED: f32 = 390.0 * PACE;
 const ROLL_EASE: f32 = 0.3;
 /// A roll needs at least this much speed along the move key.
@@ -71,12 +78,12 @@ pub const ROLL_SECONDS: f32 = 0.4 / PACE;
 /// Counted from the start of a roll.
 const ROLL_COOLDOWN: f32 = 0.8 / PACE;
 /// Ground with a flatter normal than this is a wall you slide down.
-const WALKABLE: f32 = 0.55;
+pub(crate) const WALKABLE: f32 = 0.55;
 /// How far a running soldier sticks down to the ground on a downhill or over a crest.
 const SNAP: f32 = 10.0;
 const MAX_SUBSTEP: f32 = 5.0;
 /// Ledges up to this high are walked up without a jump.
-const STEP_UP: f32 = 14.0;
+pub(crate) const STEP_UP: f32 = 18.0;
 /// The ground probes sit this far left and right of the feet.
 const FOOT_SPREAD: f32 = 5.0;
 const LANDED_EVENT_SPEED: f32 = 250.0 * PACE;
@@ -86,11 +93,20 @@ const LAND_RISE_SPEED: f32 = 40.0;
 /// Moves every living soldier one tick: run, jump, stairs, gravity and wall collision.
 pub fn step(world: &mut World) {
     let World { soldiers, map, water, events, .. } = world;
-    for s in soldiers.iter_mut().filter(|s| s.alive && !s.input_missing) {
+    let load: Vec<bool> = soldiers.iter().map(|s| drags(soldiers, s)).collect();
+    for (s, load) in soldiers.iter_mut().zip(load).filter(|(s, _)| s.alive && !s.input_missing) {
         let wade = wading(map, water, s);
         let ice = crate::water::ice_at(map, water, s.pos.x);
-        move_soldier(map, s, events, wade, ice);
+        move_soldier(map, s, events, wade, ice, load);
     }
+    for i in 0..soldiers.len() {
+        melee::hold_distance(soldiers, i);
+    }
+}
+
+/// Pulls a fallen teammate along: E held on the move with a body in reach.
+pub fn drags(soldiers: &[Soldier], s: &Soldier) -> bool {
+    s.alive && s.grounded && s.input.use_key && s.input.move_x != 0 && s.mount.is_none() && soldiers.iter().any(|d| !d.alive && !d.new_joiner && d.team == s.team && d.pos.distance(s.pos) < crate::rules::REVIVE_REACH)
 }
 
 /// How deep the feet are in mud: 0 none, 1 the deepest. Only on the ground, not on floors or crates.
@@ -111,27 +127,41 @@ fn wading(map: &Map, water: &[f32], s: &Soldier) -> f32 {
     crate::water::water_at(map, water, s.pos.x).map_or(0.0, |level| ((level - s.pos.y) / STAND_HEIGHT).clamp(0.0, 1.0))
 }
 
+/// Carries another soldier on for the tick between two snapshots.
+pub fn coast(s: &mut Soldier) {
+    s.pos += s.vel * DT;
+    for left in [&mut s.swing_left, &mut s.slide_left, &mut s.stagger, &mut s.settle].into_iter().chain(s.climb.as_mut().map(|c| &mut c.left)) {
+        *left = (*left - DT).max(0.0);
+    }
+}
+
 /// Moves one living soldier one tick. Clients use it to predict their own soldier.
 pub fn step_one(world: &mut World, id: PlayerId) {
     let frozen = world.freeze_left > 0.0;
     let World { soldiers, map, water, events, .. } = world;
-    if let Some(s) = soldiers.iter_mut().find(|s| s.id == id && s.alive) {
+    if let Some(i) = soldiers.iter().position(|s| s.id == id && s.alive) {
         if frozen {
-            s.input = crate::frozen(s.input);
+            soldiers[i].input = crate::frozen(soldiers[i].input);
         }
+        let load = drags(soldiers, &soldiers[i]);
+        let s = &mut soldiers[i];
         let wade = wading(map, water, s);
         let ice = crate::water::ice_at(map, water, s.pos.x);
-        move_soldier(map, s, events, wade, ice);
+        move_soldier(map, s, events, wade, ice, load);
         // World::step does this for everyone after combat. Prediction needs it to see new presses.
         s.prev_input = s.input;
+        melee::hold_distance(soldiers, i);
     }
 }
 
-fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, ice: Option<f32>) {
+fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, ice: Option<f32>, load: bool) {
     let input = s.input;
     let to_aim = input.aim - s.shoulder();
     if to_aim.length_squared() > 1.0 {
-        s.facing = if to_aim.x < 0.0 { -1.0 } else { 1.0 };
+        // The body does not turn in the middle of a swing.
+        if s.swing_left == 0.0 {
+            s.facing = if to_aim.x < 0.0 { -1.0 } else { 1.0 };
+        }
         s.aim_angle = to_aim.to_angle() + s.recoil * s.facing;
     }
     // A soldier at a FOB gun only turns and aims.
@@ -141,16 +171,23 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
     }
 
     s.limp = (s.limp - DT).max(0.0);
-    s.aiming = input.aim_down && s.grounded && s.holding.is_none() && s.roll_left == 0.0 && !s.on_stairs;
+    s.settle = (s.settle - DT).max(0.0);
+    s.stagger = (s.stagger - DT).max(0.0);
+    melee::swing(s, events);
+    let run = RUN_SPEED * s.held().stats().carry;
+    if climb::step(map, s, run) {
+        s.aiming = false;
+        return;
+    }
+    s.aiming = input.aim_down && s.grounded && s.holding.is_none() && s.roll_left == 0.0 && s.slide_left == 0.0 && !s.on_stairs && !s.hands_busy();
     s.roll_left = (s.roll_left - DT).max(0.0);
     s.roll_cooldown = (s.roll_cooldown - DT).max(0.0);
-    let was_lifting = s.vault_left > VAULT_SECONDS - VAULT_RISE;
-    s.vault_left = (s.vault_left - DT).max(0.0);
-    let lifting = s.vault_left > VAULT_SECONDS - VAULT_RISE;
+    s.slide_left = if s.slide_left > DT && s.grounded && s.vel.length() > SLIDE_END { s.slide_left - DT } else { 0.0 };
 
     let was_grounded = s.grounded;
-    let move_x = input.move_x.signum() as f32;
-    let prone_pressed = input.prone && !s.prev_input.prone;
+    let steady = s.stagger == 0.0;
+    let move_x = if steady { input.move_x.signum() as f32 } else { 0.0 };
+    let prone_pressed = input.prone && !s.prev_input.prone && steady && s.swing_left == 0.0;
     // A dive stays prone in the air. A real fall stands the soldier up.
     let get_up = prone_pressed || (input.jump && !s.prev_input.jump) || (!s.grounded && s.vel.y < -JUMP_SPEED * 0.75);
     let running = move_x != 0.0 && s.vel.x * move_x > ROLL_MIN_SPEED;
@@ -162,34 +199,58 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
             s.vel.y = DIVE_HOP;
             s.grounded = false;
             dove = true;
+        } else {
+            s.settle = SETTLE_SECONDS;
         }
     } else if s.prone && get_up && has_room(map, s.pos, CROUCH_HEIGHT) {
         s.prone = false;
         s.crouching = true;
+        if s.grounded {
+            s.settle = SETTLE_SECONDS;
+        }
     }
     let crouch_pressed = input.crouch && !s.prev_input.crouch;
-    if crouch_pressed && s.grounded && !s.prone && !s.on_stairs && s.roll_cooldown == 0.0 && move_x != 0.0 && s.vel.x * move_x > ROLL_MIN_SPEED {
+    if crouch_pressed && input.sprint && s.grounded && !s.prone && !s.on_stairs && s.slide_left == 0.0 && s.swing_left == 0.0 && s.vel.x * move_x > BUMP {
+        s.slide_left = SLIDE_SECONDS;
+        s.vel = s.vel.normalize() * s.vel.length().max(SLIDE_SPEED);
+        events.push(Event::Slid { id: s.id });
+    } else if crouch_pressed && s.grounded && !s.prone && !s.on_stairs && s.slide_left == 0.0 && s.swing_left == 0.0 && s.roll_cooldown == 0.0 && move_x != 0.0 && s.vel.x * move_x > ROLL_MIN_SPEED {
         s.roll_left = ROLL_SECONDS;
         s.roll_cooldown = ROLL_COOLDOWN;
         s.vel = s.vel.normalize() * s.vel.length().max(ROLL_SPEED);
         events.push(Event::Rolled { id: s.id });
     }
-    if s.roll_left > 0.0 || (input.crouch && s.grounded && !s.prone) {
+    if s.roll_left > 0.0 || s.slide_left > 0.0 || (input.crouch && s.grounded && !s.prone) {
         s.crouching = true;
     } else if s.crouching {
         s.crouching = !has_room(map, s.pos, STAND_HEIGHT);
     }
 
-    let jump_pressed = input.jump && !s.prev_input.jump;
-    s.jump_buffer = if jump_pressed { JUMP_BUFFER_SECONDS } else { (s.jump_buffer - DT).max(0.0) };
+    let jump_pressed = input.jump && !s.prev_input.jump && steady && s.settle == 0.0;
+    s.jump_buffer = if jump_pressed {
+        JUMP_BUFFER_SECONDS
+    } else if s.jump_buffer < 0.0 && input.jump {
+        SPENT
+    } else {
+        (s.jump_buffer - DT).max(0.0)
+    };
+    // Crouch and jump lets go of a walkway and drops through it.
+    if jump_pressed && input.crouch && s.grounded && map.deck_under(s.pos.x, s.pos.y + 1.0).is_some_and(|y| s.pos.y - y < 1.0) {
+        s.pos.y -= 4.0;
+        s.grounded = false;
+        (s.jump_buffer, s.coyote_left) = (0.0, 0.0);
+    }
     s.coyote_left = if s.grounded { COYOTE_SECONDS } else { (s.coyote_left - DT).max(0.0) };
     let rolling = s.roll_left > 0.0;
-    if stairs(map, s, jump_pressed, crouch_pressed) {
+    if stairs(map, s, jump_pressed, crouch_pressed) || climb::ladder(map, s, jump_pressed, crouch_pressed, events) {
+        return;
+    }
+    if climb::grab(map, s, events) {
+        climb::step(map, s, run);
         return;
     }
 
     // A heavy gun slows the run, also in the air.
-    let run = RUN_SPEED * s.held().kind.stats().carry;
     if s.grounded {
         let n = s.ground_normal;
         let tangent = Vec2::new(n.y, -n.x);
@@ -200,12 +261,18 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
             CROUCH_SPEED
         } else if s.aiming {
             AIM_SPEED
-        } else if input.sprint && !input.fire && s.holding.is_none() {
+        } else if load {
+            DRAG_SPEED
+        } else if input.sprint && !input.fire && s.holding.is_none() && s.held().reload_left <= 0.0 && s.swing_left == 0.0 {
             run * SPRINT
         } else {
-            run
-        } * (1.0 - WADE_DRAG * wade) * (1.0 - MUD_DRAG * in_mud(map, s)) * (1.0 - WIRE_DRAG * in_wire(map, s.pos) as u8 as f32) * (1.0 - LIMP_DRAG * (s.limp > 0.0) as u8 as f32);
-        let (target, ease) = if rolling {
+            run * (1.0 - RELOAD_DRAG * (s.held().reload_left > 0.0) as u8 as f32) * melee::pace(s)
+        } * if s.settle > 0.0 { SETTLE_SPEED } else { 1.0 } * (1.0 - WADE_DRAG * wade) * (1.0 - MUD_DRAG * in_mud(map, s)) * (1.0 - WIRE_DRAG * in_wire(map, s.pos) as u8 as f32) * (1.0 - LIMP_DRAG * (s.limp > 0.0) as u8 as f32);
+        let (target, ease) = if !steady {
+            (0.0, STAGGER_EASE)
+        } else if s.slide_left > 0.0 {
+            (0.0, SLIDE_EASE)
+        } else if rolling {
             (along.signum() * run, ROLL_EASE)
         } else if move_x == 0.0 || along * move_x < 0.0 {
             (move_x * speed, STOP_EASE)
@@ -215,13 +282,7 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
             (move_x * speed, RUN_EASE)
         };
         s.vel = tangent * approach(along, target, ease);
-    } else if was_lifting && !lifting {
-        // On top of the obstacle: the hand pushes the body on over it.
-        s.vel.y = VAULT_HOP;
-        if move_x != 0.0 {
-            s.vel.x = move_x * s.vel.x.abs().max(run);
-        }
-    } else if !lifting {
+    } else {
         let (target, ease) = if move_x == 0.0 {
             (0.0, AIR_DRIFT_EASE)
         } else if s.vel.x * move_x < run {
@@ -233,24 +294,18 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
     }
 
     let mut lifted = dove;
-    let can_jump = !s.prone && (s.grounded || s.coyote_left > 0.0 || wedged(map, s));
-    let vault = if s.grounded && !s.crouching && !s.prone && move_x != 0.0 && s.jump_buffer > 0.0 { vault_spot(map, s.pos, move_x) } else { None };
-    if let Some((d, h)) = vault {
-        s.vel = Vec2::new(move_x * ((d - BODY_RADIUS - 1.0).max(0.0) / VAULT_RISE).min(run), (h + 4.0) / VAULT_RISE);
-        s.vault_left = VAULT_SECONDS;
-        events.push(Event::Vaulted { id: s.id, hand: s.pos + Vec2::new(move_x * (d + 4.0), h) });
-        lifted = true;
-    } else if can_jump && (s.jump_buffer > 0.0 || (input.jump && s.grounded)) {
+    let can_jump = steady && s.settle == 0.0 && s.swing_left == 0.0 && !s.prone && (s.grounded || s.coyote_left > 0.0 || wedged(map, s));
+    if can_jump && (s.jump_buffer > 0.0 || (input.jump && s.grounded && s.jump_buffer == 0.0)) {
         s.vel.y = JUMP_SPEED * (1.0 - MUD_JUMP * in_mud(map, s));
         events.push(Event::Jumped { id: s.id });
         lifted = true;
-    } else if !input.jump && s.prev_input.jump && s.vel.y > 0.0 && s.vel.y <= JUMP_SPEED && s.vault_left == 0.0 {
+    } else if !input.jump && s.prev_input.jump && s.vel.y > 0.0 && s.vel.y <= JUMP_SPEED {
         s.vel.y *= JUMP_CUT;
     }
     if lifted {
         (s.jump_buffer, s.coyote_left) = (0.0, 0.0);
     }
-    if (lifted || !s.grounded) && s.vault_left <= VAULT_SECONDS - VAULT_RISE {
+    if lifted || !s.grounded {
         s.vel.y = (s.vel.y - GRAVITY * DT).max(-MAX_FALL * (1.0 - WADE_SINK * wade));
     }
     let fall_speed = -s.vel.y;
@@ -277,10 +332,10 @@ fn move_soldier(map: &Map, s: &mut Soldier, events: &mut Vec<Event>, wade: f32, 
     }
 
     let ground = if was_grounded && !lifted {
-        find_ground(map, s.pos, SNAP)
+        find_ground(map, s.pos, SNAP, start_y)
     // Sliding into a slope or a wall leaves a small upward speed. Only a real jump skips landing.
     } else if s.vel.y <= LAND_RISE_SPEED {
-        find_ground(map, s.pos, 1.0)
+        find_ground(map, s.pos, 1.0, start_y)
     } else {
         None
     };
@@ -393,7 +448,8 @@ fn stairs(map: &Map, s: &mut Soldier, jump_pressed: bool, crouch_pressed: bool) 
 
 /// Highest walkable ground under the feet, from `STEP_UP` above them to `max_drop` below. Returns its y and normal.
 /// Rays, not the feet circle: a wall beside the feet must not hide the floor under them.
-fn find_ground(map: &Map, pos: Vec2, max_drop: f32) -> Option<(f32, Vec2)> {
+/// A walkway counts only for feet that came from above it, at `start_y`.
+fn find_ground(map: &Map, pos: Vec2, max_drop: f32, start_y: f32) -> Option<(f32, Vec2)> {
     let mut best: Option<(f32, Vec2)> = None;
     for dx in [-FOOT_SPREAD, 0.0, FOOT_SPREAD] {
         let from = pos + Vec2::new(dx, STEP_UP);
@@ -401,6 +457,10 @@ fn find_ground(map: &Map, pos: Vec2, max_drop: f32) -> Option<(f32, Vec2)> {
         if hit.normal.y > WALKABLE && best.is_none_or(|(y, _)| hit.point.y > y) {
             best = Some((hit.point.y, hit.normal));
         }
+    }
+    let deck = map.deck_under(pos.x, start_y + 1.0).filter(|y| (-max_drop..STEP_UP).contains(&(y - pos.y)));
+    if let Some(y) = deck.filter(|&y| best.is_none_or(|(b, _)| y > b)) {
+        best = Some((y, Vec2::Y));
     }
     best
 }
@@ -416,30 +476,7 @@ fn approach(value: f32, target: f32, ease: f32) -> f32 {
 }
 
 /// The ray catches a ceiling the head circle is already past: the circle only collides from outside.
-/// A low obstacle in the way of a soldier with feet at `pos` running toward `dir`: how far ahead its face is
-/// and how high its top is over the feet. None when it is too low, too high, or has no room above it.
-fn vault_spot(map: &Map, pos: Vec2, dir: f32) -> Option<(f32, f32)> {
-    let knee = pos + Vec2::new(0.0, VAULT_MIN);
-    let face = map.raycast(knee, knee + Vec2::new(dir * VAULT_REACH, 0.0))?;
-    if face.normal.y.abs() > VAULT_FACE {
-        return None;
-    }
-    let over = pos + Vec2::new(0.0, VAULT_MAX + 4.0);
-    if map.raycast(over, over + Vec2::new(dir * (VAULT_REACH + 30.0), 0.0)).is_some() {
-        return None;
-    }
-    // A few probes past the face, so a sloped face still finds the top behind it.
-    let (x, top) = [4.0, 14.0, 24.0]
-        .into_iter()
-        .filter_map(|ahead| {
-            let x = face.point.x + dir * ahead;
-            map.raycast(Vec2::new(x, over.y), Vec2::new(x, knee.y)).map(|hit| (x, hit.point.y))
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    has_room(map, Vec2::new(x, top), CROUCH_HEIGHT).then_some(((face.point.x - pos.x).abs(), top - pos.y))
-}
-
-fn has_room(map: &Map, pos: Vec2, height: f32) -> bool {
+pub(crate) fn has_room(map: &Map, pos: Vec2, height: f32) -> bool {
     map.raycast(pos + Vec2::new(0.0, PRONE_HEIGHT * 0.5), pos + Vec2::new(0.0, height + 1.0)).is_none()
         && map.push_out_circle(pos + Vec2::new(0.0, height - HEAD_RADIUS), HEAD_RADIUS).is_none()
 }
@@ -664,7 +701,7 @@ mod tests {
 
     #[test]
     fn a_held_w_climbs_every_flight_of_the_tallest_house_and_s_comes_back_down() {
-        let mut world = World::new(7);
+        let mut world = World::new(9);
         let flights = |b: u16| world.map.stairs.iter().filter(move |st| st.building == Some(b)).copied();
         let tall = (0..world.map.buildings.len() as u16).max_by_key(|&b| flights(b).count()).unwrap();
         let low = flights(tall).min_by(|a, b| a.foot.y.total_cmp(&b.foot.y)).unwrap();
@@ -732,7 +769,7 @@ mod tests {
         let mut world = World::new(7);
         let mut map = crate::Map::flat(2000.0, 0.0);
         let block = vec![Vec2::new(1000.0, 0.0), Vec2::new(1040.0, 0.0), Vec2::new(1040.0, 40.0), Vec2::new(1000.0, 40.0)];
-        map.platforms.push(crate::map::Platform { points: block, material: crate::map::Material::Concrete, hp: f32::INFINITY, broken: false, building: None });
+        map.platforms.push(crate::map::Platform { points: block, material: crate::map::Material::Concrete, hp: f32::INFINITY, broken: false, building: None, part: crate::map::Part::Loose });
         for (i, h) in map.ground.iter_mut().enumerate().skip(30).take(4) {
             *h = (i - 29) as f32 * 12.0;
         }
@@ -741,10 +778,10 @@ mod tests {
         let i = spawn(&mut world, Vec2::new(900.0, 2.0));
         world.soldiers[i].input = Input { move_x: 1, aim: Vec2::new(2000.0, 30.0), ..Input::default() };
         run(&mut world, 60);
-        assert!(world.soldiers[i].pos.x < 1000.0 && world.soldiers[i].vault_left == 0.0, "a run alone stops at the block");
+        assert!(world.soldiers[i].pos.x < 1000.0 && world.soldiers[i].climb.is_none(), "a run alone stops at the block");
         world.soldiers[i].input.jump = true;
         run(&mut world, 2);
-        assert!(world.soldiers[i].vault_left > 0.0, "a jump against it vaults");
+        assert!(world.soldiers[i].climb.is_some(), "a jump against it vaults");
         world.soldiers[i].input.jump = false;
         run(&mut world, 60);
         assert!(world.soldiers[i].pos.x > 1040.0, "over it, at {}", world.soldiers[i].pos);
@@ -753,7 +790,64 @@ mod tests {
         let j = spawn(&mut world, Vec2::new(bank - 20.0, 2.0));
         world.soldiers[j].input = Input { move_x: 1, jump: true, aim: Vec2::new(2000.0, 30.0), ..Input::default() };
         run(&mut world, 2);
-        assert_eq!(world.soldiers[j].vault_left, 0.0, "a jump at a bank stays a jump");
+        assert!(world.soldiers[j].climb.is_none(), "a jump at a bank stays a jump");
+    }
+
+    #[test]
+    fn hands_reach_a_high_wall_and_a_ladder_leads_in_through_the_window_and_back() {
+        let mut world = World::new(7);
+        let mut map = crate::Map::flat(2000.0, 0.0);
+        let wall = |x0: f32, y0: f32, x1: f32, y1: f32| crate::map::Platform { points: vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)], material: crate::map::Material::Concrete, hp: f32::INFINITY, broken: false, building: None, part: crate::map::Part::Loose };
+        map.platforms.push(wall(300.0, 0.0, 318.0, 92.0));
+        // A wall up to a sill, with the floor behind it a little lower.
+        map.platforms.push(wall(1000.0, 0.0, 1020.0, 240.0));
+        map.platforms.push(wall(1020.0, 194.0, 1200.0, 210.0));
+        map.ladders.push(crate::map::Ladder { foot: Vec2::new(991.0, 0.0), top: 240.0, wall: 1.0 });
+        map.build_segments();
+        world.map = map;
+        let i = spawn(&mut world, Vec2::new(270.0, 1.0));
+        world.soldiers[i].input = Input { move_x: 1, jump: true, aim: Vec2::new(900.0, 30.0), ..Input::default() };
+        run(&mut world, 60);
+        world.soldiers[i].input = Input { move_x: 1, aim: Vec2::new(900.0, 30.0), ..Input::default() };
+        run(&mut world, 50);
+        assert!(world.soldiers[i].pos.x > 300.0 && world.soldiers[i].pos.y < 93.0, "over the wall, at {}", world.soldiers[i].pos);
+
+        let i = spawn(&mut world, Vec2::new(988.0, 1.0));
+        run(&mut world, 3);
+        world.soldiers[i].input = Input { jump: true, aim: Vec2::new(1200.0, 30.0), ..Input::default() };
+        run(&mut world, 30);
+        assert!(world.soldiers[i].on_ladder);
+        world.soldiers[i].prev_input = world.soldiers[i].input;
+        run(&mut world, 240);
+        let s = &mut world.soldiers[i];
+        assert!((s.pos - Vec2::new(1034.0, 210.0)).length() < 3.0 && s.grounded, "inside the window, at {}", s.pos);
+        s.input = Input { move_x: -1, crouch: true, aim: Vec2::new(1200.0, 30.0), ..Input::default() };
+        run(&mut world, 1);
+        world.soldiers[i].prev_input = world.soldiers[i].input;
+        run(&mut world, 60);
+        assert!(world.soldiers[i].on_ladder && world.soldiers[i].pos.x < 1000.0, "back on the ladder, at {}", world.soldiers[i].pos);
+    }
+
+    #[test]
+    fn w_with_the_key_toward_a_door_goes_in_and_not_up_the_ladder() {
+        let mut world = World::new(14);
+        world.freeze_left = 0.0;
+        for l in world.map.ladders.clone() {
+            let lintel = l.foot + Vec2::Y * 100.0;
+            if world.map.raycast(lintel, lintel + Vec2::X * l.wall * 60.0).is_some() {
+                continue;
+            }
+            let start = crate::rules::resting_point(&world.map, l.foot + Vec2::new(-l.wall * 70.0, 90.0));
+            let i = spawn(&mut world, start);
+            let id = world.soldiers[i].id;
+            let mut inside = false;
+            for t in 0..240 {
+                world.soldiers[i].input = Input { move_x: l.wall as i8, jump: t % 40 > 24, aim: l.foot + Vec2::X * l.wall * 900.0, ..Input::default() };
+                step_one(&mut world, id);
+                inside |= (world.soldiers[i].pos.x - l.foot.x) * l.wall > 45.0;
+            }
+            assert!(inside, "stuck at the ladder at {}", l.foot);
+        }
     }
 
     #[test]

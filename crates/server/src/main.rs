@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use kickback_sim::net::{self, ClientMsg, PlayerInfo, ServerMsg};
-use kickback_sim::{Input, PlayerId, TICK_HZ, World, artillery, combat, movement, rules, shop};
+use kickback_sim::{Input, PlayerId, TICK_HZ, World, artillery, combat, movement, rules, shop, squads};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -444,9 +444,13 @@ fn handle_msg(world: &mut World, client: &mut Client, msg: ClientMsg, seed: u64,
         (ClientMsg::BuyWeapon { weapon }, Some(id)) => {
             let _ = shop::buy_weapon(world, id, weapon);
         }
+        (ClientMsg::Fit { weapon, mods }, Some(id)) => {
+            let _ = shop::fit(world, id, weapon, mods);
+        }
         (ClientMsg::Strike { x }, Some(id)) => {
             artillery::call(world, id, x);
         }
+        (ClientMsg::Order(order), Some(id)) => squads::give_order(world, id, order),
         (ClientMsg::Banner(edit), Some(id)) => {
             rules::edit_banner(world, id, edit);
         }

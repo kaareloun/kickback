@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use bevy::{prelude::*, text::LetterSpacing};
 use kickback_sim::{
-    Cause, Event, HitZone, MAX_HEALTH, PlayerId, WeaponKind,
+    Cause, Event, Fits, HitZone, MAX_HEALTH, Mods, PlayerId, WeaponKind,
     rules,
     shop::{Cosmetic, Slot},
 };
@@ -129,6 +129,8 @@ pub struct Profile {
     progress: [u32; 3],
     /// The last day a round was won. The first win of a day pays extra.
     won_on: u32,
+    /// The parts picked for each gun.
+    pub fits: Fits,
 }
 
 impl Profile {
@@ -147,6 +149,13 @@ impl Profile {
                         p.mastery.insert(gun.trim().to_string(), n(kills) as u32);
                     }
                 }
+                "parts" => {
+                    for (gun, mods) in value.split(',').filter_map(|g| g.split_once(':')) {
+                        if let Some(k) = WeaponKind::EVERY.into_iter().find(|k| k.stats().name == gun.trim()) {
+                            p.fits[k as usize] = Mods(n(mods) as u8);
+                        }
+                    }
+                }
                 "day" => p.day = n(value) as u32,
                 "won_on" => p.won_on = n(value) as u32,
                 "progress" => {
@@ -161,16 +170,18 @@ impl Profile {
         p
     }
 
-    fn save(&self) {
+    pub fn save(&self) {
         let [a, b, c] = self.progress;
         let mastery: Vec<String> = self.mastery.iter().map(|(gun, kills)| format!("{gun}:{kills}")).collect();
+        let parts: Vec<String> = WeaponKind::EVERY.iter().map(|&k| (k, self.fits[k as usize].0)).filter(|p| p.1 != 0).map(|(k, mods)| format!("{}:{mods}", k.stats().name)).collect();
         write(&format!(
-            "xp={}\nbest_streak={}\nbest_kills={}\nlongest={}\nmastery={}\nday={}\nwon_on={}\nprogress={a},{b},{c}\n",
+            "xp={}\nbest_streak={}\nbest_kills={}\nlongest={}\nmastery={}\nparts={}\nday={}\nwon_on={}\nprogress={a},{b},{c}\n",
             self.xp,
             self.best_streak,
             self.best_kills,
             self.longest,
             mastery.join(","),
+            parts.join(","),
             self.day,
             self.won_on
         ));
@@ -362,6 +373,9 @@ fn award(
                 let label = match (cause, head) {
                     (Some(Cause::Artillery), _) => "ARTILLERY KILL",
                     (Some(Cause::Grenade), _) => "GRENADE KILL",
+                    (Some(Cause::Butt), _) => "RIFLE BUTT KILL",
+                    (Some(Cause::Knife), _) => "KNIFE KILL",
+                    (Some(Cause::Crushed), _) => "BROUGHT THE HOUSE DOWN",
                     (_, true) => "HEADSHOT KILL",
                     _ => "ENEMY KILLED",
                 };
@@ -521,7 +535,7 @@ struct XpRank;
 #[derive(Component)]
 struct XpCount;
 #[derive(Component)]
-struct RankUpBanner(f32);
+struct RankUpBanner(f32, u32);
 #[derive(Component)]
 struct RoundCard;
 
@@ -605,18 +619,34 @@ fn xp_bar(
     }
 }
 
-/// A big "RANK UP" in the middle of the screen, with what the new rank unlocks.
-fn rank_up(mut commands: Commands, time: Res<Time>, mut awards: MessageReader<Award>, mut banners: Query<(Entity, &mut RankUpBanner, &mut UiTransform)>) {
-    for a in awards.read().filter(|a| a.kind == AwardKind::RankUp) {
-        let r: u32 = a.label.parse().unwrap_or(0);
+/// A big "RANK UP" in the middle of the screen, with what the new rank unlocks. A death or the open loadout
+/// holds it back until the player is in the fight again.
+#[allow(clippy::too_many_arguments)]
+fn rank_up(
+    mut commands: Commands,
+    time: Res<Time>,
+    sim: Res<Sim>,
+    me: Res<LocalPlayer>,
+    #[cfg(feature = "shop_ui")] shop: Res<crate::shop_ui::ShopOpen>,
+    mut waiting: Local<Option<u32>>,
+    mut awards: MessageReader<Award>,
+    mut banners: Query<(Entity, &mut RankUpBanner, &mut UiTransform)>,
+) {
+    if let Some(a) = awards.read().filter(|a| a.kind == AwardKind::RankUp).last() {
+        *waiting = a.label.parse().ok();
+    }
+    let away = sim.0.soldier(me.0).is_some_and(|s| !s.alive);
+    #[cfg(feature = "shop_ui")]
+    let away = away || shop.0;
+    if !away && let Some(r) = waiting.take() {
         let unlocked: Vec<String> = UNLOCKS.iter().filter(|u| u.0 == r).map(|u| look_name(u.1, u.2)).collect();
         for (e, ..) in &banners {
             commands.entity(e).despawn();
         }
         commands
             .spawn((
-                RankUpBanner(0.0),
-                Node { position_type: PositionType::Absolute, top: percent(24), width: percent(100), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(2), ..default() },
+                RankUpBanner(0.0, r),
+                Node { position_type: PositionType::Absolute, top: percent(37), width: percent(100), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: px(2), ..default() },
                 UiTransform::default(),
                 GlobalZIndex(150),
             ))
@@ -630,6 +660,14 @@ fn rank_up(mut commands: Commands, time: Res<Time>, mut awards: MessageReader<Aw
     }
     for (e, mut banner, mut transform) in &mut banners {
         banner.0 += time.delta_secs();
+        if away {
+            // Shown again after that, unless it was nearly over.
+            if banner.0 < 0.5 * RANK_UP_SECONDS {
+                *waiting = Some(banner.1);
+            }
+            commands.entity(e).despawn();
+            continue;
+        }
         if banner.0 > RANK_UP_SECONDS {
             commands.entity(e).despawn();
             continue;

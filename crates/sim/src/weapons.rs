@@ -55,6 +55,44 @@ pub struct WeaponStats {
     pub blast: Option<Blast>,
 }
 
+/// What is fixed to a gun: any of `SIGHT`, `GRIP` and one thing on the muzzle, `BARREL` or `SUPPRESSOR`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Mods(pub u8);
+
+impl Mods {
+    pub const NONE: Mods = Mods(0);
+    pub const SIGHT: Mods = Mods(1);
+    pub const BARREL: Mods = Mods(2);
+    pub const GRIP: Mods = Mods(4);
+    pub const SUPPRESSOR: Mods = Mods(8);
+    pub const EVERY: [Mods; 4] = [Mods::SIGHT, Mods::BARREL, Mods::SUPPRESSOR, Mods::GRIP];
+
+    pub fn has(self, m: Mods) -> bool {
+        self.0 & m.0 != 0
+    }
+
+    /// Fits or removes `m`. The long barrel and the suppressor share the muzzle.
+    pub fn toggle(self, m: Mods) -> Mods {
+        let muzzle = Mods::BARREL.0 | Mods::SUPPRESSOR.0;
+        if self.has(m) {
+            Mods(self.0 & !m.0)
+        } else if m.0 & muzzle != 0 {
+            Mods(self.0 & !muzzle | m.0)
+        } else {
+            Mods(self.0 | m.0)
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mods::SIGHT => "Red dot sight",
+            Mods::BARREL => "Long barrel",
+            Mods::GRIP => "Foregrip",
+            _ => "Suppressor",
+        }
+    }
+}
+
 impl WeaponKind {
     /// In enum order, so `kind as usize` indexes it.
     pub const EVERY: [WeaponKind; 17] = [
@@ -93,6 +131,28 @@ impl WeaponKind {
 
     pub fn is_secondary(self) -> bool {
         Self::SECONDARIES.contains(&self)
+    }
+
+    /// The parts that go on this gun. Scoped guns keep their own scope.
+    pub fn takes(self, m: Mods) -> bool {
+        use WeaponKind::*;
+        match m {
+            Mods::SIGHT => matches!(self, Rifle | Smg | Shotgun | Pistol | Lmg | GrenadeLauncher | Revolver | MachinePistol | Ak | Vector),
+            Mods::BARREL => matches!(self, Rifle | Smg | Shotgun | Sniper | Dmr | Revolver | Ak | Aug | Vector),
+            Mods::GRIP => matches!(self, Rifle | Smg | Shotgun | Dmr | Lmg | GrenadeLauncher | MachinePistol | Ak | Vector),
+            Mods::SUPPRESSOR => matches!(self, Rifle | Smg | Sniper | Pistol | Dmr | MachinePistol | Ak | Aug | Vector),
+            _ => false,
+        }
+    }
+
+    /// Loaded one round at a time, so a shot can break off the reload.
+    pub fn shell_fed(self) -> bool {
+        matches!(self, WeaponKind::Shotgun | WeaponKind::GrenadeLauncher)
+    }
+
+    /// Seconds from one gun to the other until it can fire. Heavy guns take longer to bring up.
+    pub fn draw_seconds(self) -> f32 {
+        if self.is_secondary() && self != WeaponKind::Rocket { 0.38 } else { 0.5 + 1.6 * (1.0 - self.stats().carry).max(0.0) }
     }
 
     /// Spare rounds on spawn and after a resupply: three magazines, two for the grenade launcher.
@@ -434,3 +494,8 @@ pub const SPIN_UP: f32 = 1.2;
 pub const SPIN_DOWN: f32 = 2.0;
 /// An overheated gun fires again once it is down to this.
 pub const COOLED: f32 = 0.35;
+/// A shell-fed reload: opening the gun, then the same time for every shell, then closing it.
+pub const LOAD_OPEN: f32 = 0.5;
+pub const LOAD_CLOSE: f32 = 0.4;
+/// A magazine change with a round still in the chamber skips the bolt and takes this much of the time.
+pub const TOPPED_UP: f32 = 0.78;

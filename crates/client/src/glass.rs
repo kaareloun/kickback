@@ -28,9 +28,9 @@ impl Plugin for GlassPlugin {
     }
 }
 
-struct Pane {
-    min: Vec2,
-    max: Vec2,
+pub(crate) struct Pane {
+    pub min: Vec2,
+    pub max: Vec2,
     broken: bool,
 }
 
@@ -43,7 +43,7 @@ struct Glass {
     mesh: Option<Handle<Mesh>>,
 }
 
-fn panes_of(map: &Map) -> Vec<Pane> {
+pub(crate) fn panes_of(map: &Map) -> Vec<Pane> {
     let mut panes = Vec::new();
     for &(min, max) in &map.backdrops {
         let mut floor = 0.0;
@@ -52,7 +52,9 @@ fn panes_of(map: &Map) -> Vec<Pane> {
             while x + FRAME < max.x {
                 let lo = Vec2::new(x + FRAME, min.y + floor + WINDOW_Y.0 + FRAME);
                 let hi = Vec2::new((x + WINDOW_X.1 - WINDOW_X.0 - FRAME).min(max.x), min.y + floor + WINDOW_Y.1 - FRAME);
-                panes.push(Pane { min: lo, max: hi, broken: false });
+                if map.roofed((lo + hi) * 0.5) {
+                    panes.push(Pane { min: lo, max: hi, broken: false });
+                }
                 x += WINDOW_EVERY;
             }
             floor += STOREY;
@@ -99,7 +101,7 @@ fn break_panes(
     } else if glass.map != Some(key) {
         // A house fell in: its panes go with it, shards and all.
         glass.panes.retain(|pane| {
-            let stands = map.backdrops.iter().any(|(lo, hi)| pane.min.x >= lo.x - 1.0 && pane.max.x <= hi.x + 1.0 && pane.max.y <= hi.y);
+            let stands = map.roofed((pane.min + pane.max) * 0.5);
             if !stands && !pane.broken {
                 scatter.write(Scatter { kind: ScatterKind::Glass, min: pane.min, max: pane.max, push: Vec2::new(0.0, -60.0) });
             }

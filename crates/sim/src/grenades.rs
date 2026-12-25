@@ -1,6 +1,6 @@
 use glam::Vec2;
 
-use crate::{DT, Event, Grenade, GrenadeKind, HitZone, Smoke, Soldier, World, map::{RayHit, TerrainHit}};
+use crate::{DT, Event, Grenade, GrenadeKind, HitZone, Map, Smoke, Soldier, World, map::{RayHit, TerrainHit}};
 
 const FUSE_SECONDS: f32 = 2.5;
 const FLASH_FUSE_SECONDS: f32 = 1.6;
@@ -14,10 +14,10 @@ pub const SMOKE_SECONDS: f32 = 15.0;
 pub const SMOKE_RADIUS: f32 = 170.0;
 /// Seconds a new cloud takes to reach full size.
 pub const SMOKE_GROW_SECONDS: f32 = 1.2;
-const MIN_THROW_SPEED: f32 = 220.0;
-const MAX_THROW_SPEED: f32 = 1000.0;
-pub const WINDUP_SECONDS: f32 = 1.0;
-const INHERITED_VEL: f32 = 0.5;
+/// Reaches about 580 units over flat ground, half of the normal view.
+const THROW_SPEED: f32 = 760.0;
+/// The arm goes back this long before the grenade can leave the hand.
+pub const WINDUP_SECONDS: f32 = 0.16;
 pub const GRAVITY: f32 = 1000.0;
 /// A heavy lump of iron: it thuds down and rolls a little, it does not bounce like a ball.
 const BOUNCE: f32 = 0.3;
@@ -98,28 +98,31 @@ pub fn next_nade(s: &Soldier) -> Option<GrenadeKind> {
     Some(s.nade).filter(have).or_else(|| GrenadeKind::ALL.into_iter().find(have))
 }
 
+/// Space takes a grenade in hand, letting go throws it to the cursor. A tap does both.
+/// A press during a climb, a swing or a stumble counts too: the throw waits until the arm is free.
 fn throw(world: &mut World) {
-    let World { soldiers, grenades, events, next_id, .. } = world;
+    let World { soldiers, map, grenades, events, next_id, .. } = world;
     for s in soldiers.iter_mut() {
         if !s.alive || s.mount.is_some() {
             s.holding = None;
             s.grenade_charge = 0.0;
             continue;
         }
-        if s.input.throw {
-            if s.holding.is_none() && !s.prev_input.throw {
-                s.holding = next_nade(s);
-                s.grenade_charge = 0.0;
-            }
-            s.grenade_charge = (s.grenade_charge + DT).min(WINDUP_SECONDS);
+        if s.input.throw && !s.prev_input.throw && s.holding.is_none() {
+            s.holding = next_nade(s);
+            s.grenade_charge = 0.0;
+        }
+        let Some(kind) = s.holding else { continue };
+        if s.climb.is_some() || s.swing_left > 0.0 || s.stagger > 0.0 {
             continue;
         }
-        let Some(kind) = s.holding.take() else {
-            s.grenade_charge = 0.0;
+        s.grenade_charge = (s.grenade_charge + DT).min(WINDUP_SECONDS);
+        if s.input.throw || s.grenade_charge < WINDUP_SECONDS {
             continue;
-        };
+        }
         let from = s.shoulder();
-        let vel = launch_vel(s);
+        let vel = launch(map, from, s.input.aim);
+        s.holding = None;
         s.grenade_charge = 0.0;
         s.grenades[kind as usize] -= 1;
         grenades.push(Grenade {
@@ -145,9 +148,40 @@ fn fuse(kind: GrenadeKind) -> f32 {
     }
 }
 
-fn launch_vel(s: &Soldier) -> Vec2 {
-    let speed = MIN_THROW_SPEED + (MAX_THROW_SPEED - MIN_THROW_SPEED) * s.grenade_charge / WINDUP_SECONDS;
-    (s.input.aim - s.shoulder()).normalize_or_zero() * speed + s.vel * INHERITED_VEL
+/// The throw that goes through `to`: a lob, or a flatter one where a roof is in the way. Out of reach it goes as far that way as it can.
+pub fn launch(map: &Map, from: Vec2, to: Vec2) -> Vec2 {
+    let d = to - from;
+    let far = d.length().max(1.0);
+    if GRAVITY * (d.y + far) >= THROW_SPEED * THROW_SPEED {
+        return (d / far + Vec2::Y).normalize_or(Vec2::Y) * THROW_SPEED;
+    }
+    let lob = (2.0 * far / GRAVITY).sqrt();
+    let through = |t: f32| d / t + Vec2::Y * GRAVITY * t * 0.5;
+    [1.0, 0.75, 0.55]
+        .map(|k| lob * k)
+        .into_iter()
+        .filter(|&t| through(t).length() <= THROW_SPEED)
+        .find(|&t| {
+            let at = |k: usize| from + through(t) * (t * k as f32 / 10.0) - Vec2::Y * GRAVITY * 0.5 * (t * k as f32 / 10.0).powi(2);
+            (0..9).all(|k| map.line_of_sight(at(k), at(k + 1)))
+        })
+        .map_or(through(lob), through)
+}
+
+/// Where a thrown grenade flies, a point each tick, up to what it hits first.
+pub fn path(map: &Map, from: Vec2, mut vel: Vec2) -> Vec<Vec2> {
+    let mut path = vec![from];
+    for _ in 0..(FUSE_SECONDS / DT) as usize {
+        let at = path[path.len() - 1];
+        vel.y -= GRAVITY * DT;
+        let to = at + vel * DT;
+        let hit = map.floor_ray(at, to);
+        path.push(hit.map_or(to, |h| h.point));
+        if hit.is_some() {
+            break;
+        }
+    }
+    path
 }
 
 /// Bounces off the terrain. Returns the speed into the surface when the hit is hard enough to hear.
@@ -182,7 +216,7 @@ fn fly(world: &mut World) {
         }
         let to = g.pos + g.vel * DT;
         let ice = crate::water::ice_at(map, water, to.x).filter(|&l| g.pos.y >= l && to.y < l);
-        let hit = match (map.raycast(g.pos, to), ice) {
+        let hit = match (map.floor_ray(g.pos, to), ice) {
             (h, Some(l)) if h.is_none_or(|h| h.point.y < l) => {
                 let t = (g.pos.y - l) / (g.pos.y - to.y);
                 Some(RayHit { point: Vec2::new(g.pos.x + (to.x - g.pos.x) * t, l), normal: Vec2::Y, t })
@@ -236,6 +270,7 @@ fn explode(world: &mut World, g: &Grenade) {
         }
     }
     world.map.hit(&[TerrainHit { pos: g.pos, radius: radius * CRATER_SHARE, power: BLAST_POWER }]);
+    crate::collapse::follow(world, Some(g.owner));
 }
 
 #[cfg(test)]
@@ -304,25 +339,29 @@ mod tests {
     }
 
     #[test]
-    fn longer_windup_throws_faster() {
-        let mut speeds = Vec::new();
-        for hold in [6, 60] {
+    fn a_tap_throws_to_the_cursor_also_from_a_stumble() {
+        for (dx, hold, stagger) in [(150.0, 1, 0.0), (-450.0, 40, 0.0), (300.0, 1, 0.3)] {
             let mut w = World::new(1);
+            w.map = crate::Map::flat(w.map.width, 0.0);
             let id = w.add_player("a", false);
             place(&mut w, id, 1000.0);
             let s = w.soldier_mut(id).unwrap();
             s.grenades = [0, 1, 0];
-            s.input.aim = s.pos + Vec2::new(300.0, 100.0);
-            for tick in 0..=hold {
+            s.stagger = stagger;
+            s.input.aim = Vec2::new(1000.0 + dx, 2.0);
+            for tick in 0..60 {
                 let s = w.soldier_mut(id).unwrap();
+                s.stagger = (s.stagger - DT).max(0.0);
                 s.prev_input = s.input;
                 s.input.throw = tick < hold;
                 throw(&mut w);
             }
-            assert_eq!(w.grenades[0].kind, GrenadeKind::Flash, "Space throws what the soldier has when the pick is used up");
-            speeds.push(w.grenades[0].vel.length());
+            assert_eq!(w.grenades.len(), 1);
+            let g = &w.grenades[0];
+            assert_eq!(g.kind, GrenadeKind::Flash, "Space throws what the soldier has when the pick is used up");
+            let land = *path(&w.map, g.pos, g.vel).last().unwrap();
+            assert!((land.x - 1000.0 - dx).abs() < 25.0, "{dx}: {land}");
         }
-        assert!(speeds[1] > speeds[0] * 2.0, "{speeds:?}");
     }
 
     #[test]

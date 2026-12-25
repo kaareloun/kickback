@@ -1,41 +1,59 @@
 use std::collections::HashSet;
 
 use bevy::{
-    asset::RenderAssetUsages,
+    asset::{RenderAssetUsages, embedded_asset},
     mesh::PrimitiveTopology,
     prelude::*,
     render::render_resource::AsBindGroup,
-    sprite_render::{AlphaMode2d, ExtendedMaterial2d, Material2dPlugin, MaterialExtension2d},
+    shader::ShaderRef,
+    sprite_render::{AlphaMode2d, Material2d, Material2dPlugin},
 };
 use kickback_sim::{
     HEAD_RADIUS, PlayerId, STAND_HEIGHT, Smoke,
     grenades::{SMOKE_GROW_SECONDS, SMOKE_RADIUS, SMOKE_SECONDS},
+    map::Map,
 };
 
 use crate::{LocalPlayer, PrevPositions, Sim, lerp_pos, weather::Weather, z};
 
-const RAYS: usize = 600;
+const RAYS: usize = 420;
 /// Rays end here. Past the widest view.
 const REACH: f32 = 2600.0;
 /// The shadow fades in over this distance behind an edge, so wall faces and floors stay readable.
 const SOFT: f32 = 46.0;
 /// Rays on each side that a ray blends with.
-const BLUR: usize = 7;
+const BLUR: usize = 5;
 /// Points along each ray where the shade is set.
 const RINGS: usize = 10;
 const FOG: Vec4 = Vec4::new(0.012, 0.016, 0.024, 0.68);
 /// The fog covers the back walls and the sky behind this depth. Ground, floors and soldiers in front of it stay clear.
 const FOG_DEPTH: f32 = z::BLOOD_BEHIND + 1.0;
 
-type FogMaterial = ExtendedMaterial2d<ColorMaterial, OverLights>;
+/// Must match sight.wesl and atmosphere.wesl.
+pub const ROOMS: usize = 16;
 
 /// Draws the fog after the lights and the flashes, so a flash behind a wall stays dim.
-#[derive(AsBindGroup, TypePath, Clone)]
-struct OverLights {}
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct FogMaterial {
+    /// The boxes near the camera where the fog is thick: min, max.
+    #[uniform(0)]
+    rooms: [Vec4; ROOMS],
+    /// Height of the eye, number of boxes.
+    #[uniform(1)]
+    info: Vec4,
+}
 
-impl MaterialExtension2d for OverLights {
-    fn depth_bias(&self) -> Option<f32> {
-        Some(z::LIGHTS + 1.0 - FOG_DEPTH)
+impl Material2d for FogMaterial {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://kickback/sight.wesl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode2d {
+        AlphaMode2d::Blend
+    }
+
+    fn depth_bias(&self) -> f32 {
+        z::LIGHTS + 1.0 - FOG_DEPTH
     }
 }
 
@@ -45,6 +63,7 @@ pub struct SightPlugin;
 
 impl Plugin for SightPlugin {
     fn build(&self, app: &mut App) {
+        embedded_asset!(app, "sight.wesl");
         app.add_plugins(Material2dPlugin::<FogMaterial>::default()).init_resource::<Seen>().add_systems(Startup, spawn_fog).add_systems(Update, update_sight);
     }
 }
@@ -69,12 +88,28 @@ fn spawn_fog(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mater
     commands.spawn((
         Fog,
         Mesh2d(meshes.add(mesh)),
-        MeshMaterial2d(materials.add(FogMaterial {
-            base: ColorMaterial { alpha_mode: AlphaMode2d::Blend, ..default() },
-            extension: OverLights {},
-        })),
+        MeshMaterial2d(materials.add(FogMaterial { rooms: [Vec4::ZERO; ROOMS], info: Vec4::ZERO })),
         Transform::from_xyz(0.0, 0.0, FOG_DEPTH),
     ));
+}
+
+/// The boxes under a roof nearest to `x`, as min and max, and how many there are.
+pub fn rooms_near(map: &Map, x: f32) -> ([Vec4; ROOMS], usize) {
+    let house = |b: &(Vec2, Vec2)| map.buildings.iter().find(|h| h.backdrop.0 == b.0);
+    let mut rooms: Vec<(Vec2, Vec2)> = map.backdrops.iter().filter(|b| house(b).is_none()).chain(&map.bases).chain(&map.tunnels).copied().collect();
+    for b in &map.buildings {
+        // What is left of a broken house: one box for the storeys that still stand in each column of rooms.
+        let bays = b.bays as usize;
+        let of = |bay: usize| map.structure.rooms[b.rooms.0 as usize + bay..b.rooms.1 as usize].iter().step_by(bays).filter(|r| r.stands());
+        if (0..bays).all(|k| of(k).count() == b.storeys as usize) {
+            rooms.push(b.backdrop);
+            continue;
+        }
+        rooms.extend((0..bays).filter(|&k| of(k).next().is_some()).map(|k| of(k).fold((Vec2::MAX, Vec2::MIN), |(lo, hi), r| (lo.min(r.min), hi.max(r.max)))));
+    }
+    rooms.sort_by_key(|(lo, hi)| (lo.x - x).max(x - hi.x).max(0.0) as i32);
+    let count = rooms.len().min(ROOMS);
+    (std::array::from_fn(|i| rooms.get(i).map_or(Vec4::ZERO, |(lo, hi)| lo.extend(hi.x).extend(hi.y))), count)
 }
 
 /// Distance along a ray to the first smoke cloud, as thick as it looks.
@@ -103,11 +138,12 @@ fn update_sight(
     #[cfg(feature = "menu")] menu: Res<crate::menu::MenuOpen>,
     weather: Res<Weather>,
     mut seen: ResMut<Seen>,
-    fog: Single<(&Mesh2d, &mut Visibility), With<Fog>>,
+    fog: Single<(&Mesh2d, &MeshMaterial2d<FogMaterial>, &mut Visibility), With<Fog>>,
+    mut materials: ResMut<Assets<FogMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let world = &sim.0;
-    let (mesh, mut visibility) = fog.into_inner();
+    let (mesh, material, mut visibility) = fog.into_inner();
     #[cfg(feature = "menu")]
     let in_menu = menu.0;
     #[cfg(not(feature = "menu"))]
@@ -129,6 +165,12 @@ fn update_sight(
         let wall = map.raycast(eye, eye + dir * REACH).map_or(REACH, |h| h.t * REACH);
         wall.min(smoke_hit(&world.smokes, eye, dir)).min(REACH * weather.visibility())
     };
+
+    if let Some(mut material) = materials.get_mut(&material.0) {
+        let (rooms, count) = rooms_near(map, eye.x);
+        material.info = Vec4::new(eye.y, count as f32, 0.0, 0.0);
+        material.rooms = rooms;
+    }
 
     let me_team = world.soldier(me.0).map(|s| s.team);
     seen.0 = world

@@ -23,15 +23,16 @@ pub fn drop(world: &mut World, pos: Vec2, vel: Vec2, weapon: WeaponState) {
 
 pub fn step(world: &mut World) {
     for d in &mut world.drops {
-        if d.vel == Vec2::ZERO {
+        // The floor can go away under a gun: a fallen bay, a broken crate.
+        if d.vel == Vec2::ZERO && world.map.floor_ray(d.pos, d.pos - Vec2::Y * 4.0).is_some() {
             continue;
         }
         d.vel.y -= GRAVITY * DT;
         let next = d.pos + d.vel * DT;
-        match world.map.raycast(d.pos, next) {
+        match world.map.floor_ray(d.pos, next) {
             Some(hit) => {
                 d.pos = hit.point + hit.normal * 2.0;
-                d.vel = Vec2::ZERO;
+                d.vel = if hit.normal.y > 0.35 { Vec2::ZERO } else { hit.normal * 40.0 };
             }
             None => d.pos = next,
         }

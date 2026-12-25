@@ -3,23 +3,31 @@
 pub mod artillery;
 pub mod biome;
 pub mod bots;
+pub mod climb;
+pub mod collapse;
 pub mod combat;
+pub mod dam;
+pub mod decks;
 pub mod drops;
 pub mod emplacements;
 pub mod grenades;
 pub mod map;
+pub mod melee;
 pub mod movement;
 pub mod net;
 pub mod place;
 pub mod rules;
 pub mod shop;
+pub mod squads;
+pub mod train;
 pub mod water;
 pub mod weapons;
 pub mod weather;
+pub mod works;
 
 pub use glam::Vec2;
 pub use map::Map;
-pub use weapons::WeaponKind;
+pub use weapons::{Mods, WeaponKind};
 
 pub const TICK_HZ: u32 = 60;
 pub const DT: f32 = 1.0 / TICK_HZ as f32;
@@ -48,6 +56,8 @@ pub struct Input {
     pub select: u8,
     /// Space held: wind up a grenade. Release throws it.
     pub throw: bool,
+    /// V: hit with the rifle butt or the knife. In time with an enemy's swing it knocks the blow aside.
+    pub melee: bool,
     /// E: hold next to a fallen teammate to revive, or press to take a gun from the ground.
     pub use_key: bool,
     /// World point the player aims at.
@@ -79,6 +89,13 @@ pub enum Cause {
     Artillery,
     Bleeding,
     Drowned,
+    /// A rifle butt.
+    Butt,
+    Knife,
+    /// Under a falling house, chimney or tree.
+    Crushed,
+    /// Run over.
+    Train,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,13 +121,68 @@ pub struct WeaponState {
     pub overheated: bool,
     /// Minigun barrel speed, 0 still, 1 fast enough to fire. Not sent to clients.
     pub spin: f32,
+    pub mods: Mods,
 }
 
 impl WeaponState {
     pub fn new(kind: WeaponKind) -> Self {
-        WeaponState { kind, ammo: kind.stats().mag, spare: kind.full_spare(), reload_left: 0.0, cooldown: 0.0, heat: 0.0, overheated: false, spin: 0.0 }
+        WeaponState { kind, ammo: kind.stats().mag, spare: kind.full_spare(), reload_left: 0.0, cooldown: 0.0, heat: 0.0, overheated: false, spin: 0.0, mods: Mods::NONE }
+    }
+
+    /// A full gun with the parts its owner picked for it.
+    pub fn fitted(kind: WeaponKind, fits: &Fits) -> Self {
+        WeaponState { mods: fits[kind as usize], ..WeaponState::new(kind) }
+    }
+
+    /// The numbers of the gun with its parts on.
+    pub fn stats(&self) -> weapons::WeaponStats {
+        let mut s = self.kind.stats();
+        if self.mods.has(Mods::SIGHT) {
+            s.spread *= 1.15;
+            s.aimed *= 0.55;
+        }
+        if self.mods.has(Mods::BARREL) {
+            s.range *= 1.35;
+            s.bullet_speed *= 1.12;
+            s.barrel += 5.0;
+            s.carry -= 0.04;
+        }
+        if self.mods.has(Mods::GRIP) {
+            s.kick *= 0.7;
+            s.reload *= 1.1;
+        }
+        if self.mods.has(Mods::SUPPRESSOR) {
+            s.range *= 0.75;
+            s.barrel += 6.0;
+        }
+        s
+    }
+
+    /// Seconds a reload that starts now takes.
+    pub fn reload_seconds(&self) -> f32 {
+        let s = self.stats();
+        if self.kind.shell_fed() {
+            weapons::LOAD_OPEN + weapons::LOAD_CLOSE + self.shell_seconds() * (s.mag - self.ammo).min(self.spare) as f32
+        } else if self.ammo > 0 && s.mag > 6 {
+            s.reload * weapons::TOPPED_UP
+        } else {
+            s.reload
+        }
+    }
+
+    pub fn shell_seconds(&self) -> f32 {
+        let s = self.stats();
+        (s.reload - weapons::LOAD_OPEN - weapons::LOAD_CLOSE) / s.mag as f32
+    }
+
+    /// Shells still to go in, with `reload_left` on the clock.
+    pub fn shells_left(&self) -> u16 {
+        ((self.reload_left - weapons::LOAD_CLOSE) / self.shell_seconds()).ceil().max(0.0) as u16
     }
 }
+
+/// The parts a player wants on each gun, indexed by `WeaponKind as usize`.
+pub type Fits = [Mods; WeaponKind::EVERY.len()];
 
 /// Enough that a fight takes several hits, so there is time to move to cover.
 pub const MAX_HEALTH: f32 = 150.0;
@@ -170,8 +242,18 @@ pub struct Soldier {
     pub on_stairs: bool,
     /// Aiming down the sights this tick. See `Input::aim_down`.
     pub aiming: bool,
-    /// Seconds left of a vault over a low obstacle. 0 = not vaulting.
-    pub vault_left: f32,
+    /// Climbing over or onto something. Hands and feet are busy until it ends.
+    pub climb: Option<climb::Climb>,
+    /// On a ladder: no gravity, no walls and no gun.
+    pub on_ladder: bool,
+    /// Seconds left of a slide. 0 = not sliding.
+    pub slide_left: f32,
+    /// Seconds left of getting down on the belly or up from it.
+    pub settle: f32,
+    /// Seconds left of a swing with the rifle butt or the knife. 0 = none.
+    pub swing_left: f32,
+    /// Seconds left off balance after a blow: no moves, no shots.
+    pub stagger: f32,
     /// Seconds left in which a jump still works after leaving the ground.
     pub coyote_left: f32,
     /// Seconds left in which an early jump press fires on landing.
@@ -206,7 +288,8 @@ pub struct Soldier {
     pub grenades: [u8; 3],
     /// The free gear the player last picked. Every spawn hands it out again.
     pub kit: Kit,
-    /// Seconds Space has been held, up to `grenades::WINDUP_SECONDS`.
+    pub fits: Fits,
+    /// Seconds the arm has been going back for a throw, up to `grenades::WINDUP_SECONDS`.
     pub grenade_charge: f32,
     /// Seconds the trigger has been held crouched with the LAW up. It fires at `weapons::LAW_AIM`.
     pub law_aim: f32,
@@ -214,6 +297,11 @@ pub struct Soldier {
     pub flashed: f32,
     /// Seconds the head has been under water, less while it is out.
     pub under_water: f32,
+    /// The hand signal shown now and the seconds left of it.
+    pub signal: squads::Signal,
+    pub signal_left: f32,
+    /// Seconds this fallen bot has waited for a mate on the way to it.
+    pub waited: f32,
     /// Seconds of bleeding left.
     pub bleed: f32,
     /// Seconds left of limping from a hit in the legs.
@@ -268,13 +356,17 @@ impl Soldier {
         Vec2::from_angle(self.aim_angle)
     }
     pub fn muzzle(&self) -> Vec2 {
-        self.shoulder() + self.aim_dir() * self.held().kind.stats().barrel
+        self.shoulder() + self.aim_dir() * self.held().stats().barrel
     }
     /// The weapon in hand.
     pub fn held(&self) -> &WeaponState {
         if let Some(m) = &self.mount {
             &m.gun
         } else if self.using_secondary { &self.secondary } else { &self.weapon }
+    }
+    /// Both hands are on something else than the trigger.
+    pub fn hands_busy(&self) -> bool {
+        self.climb.is_some() || self.on_ladder || self.swing_left > 0.0 || self.stagger > 0.0
     }
     pub fn has_primary(&self) -> bool {
         !self.weapon.kind.is_secondary()
@@ -324,6 +416,8 @@ pub struct Bullet {
     pub life: f32,
     /// The shooter's `view_delay_ticks` when it fired.
     pub view_delay_ticks: u16,
+    /// Seconds of flight in which it hits in full.
+    pub full_for: f32,
 }
 
 /// Things that happened this tick. Clients use them for effects and sounds.
@@ -339,8 +433,15 @@ pub enum Event {
     Jumped { id: PlayerId },
     Landed { id: PlayerId, speed: f32 },
     Rolled { id: PlayerId },
-    /// A vault started. `hand` is where the hand goes down on the obstacle.
+    /// A climb started. `hand` is where the hands go down on the edge.
     Vaulted { id: PlayerId, hand: Vec2 },
+    Slid { id: PlayerId },
+    /// A swing with the rifle butt or the knife started.
+    Swung { id: PlayerId },
+    /// A blow landed.
+    Struck { by: PlayerId, victim: PlayerId, pos: Vec2, dir: f32, knife: bool },
+    /// A blow met another one and was knocked aside.
+    Clashed { pos: Vec2 },
     WeaponSwitched { id: PlayerId, secondary: bool },
     GrenadeThrown { id: PlayerId, pos: Vec2 },
     GrenadeBounced { pos: Vec2, speed: f32 },
@@ -379,6 +480,10 @@ pub struct World {
     pub map: Map,
     /// Water depth over each column of `map.ground`.
     pub water: Vec<f32>,
+    /// Only in the rail yard.
+    pub train: Option<train::Train>,
+    /// Only at the dam.
+    pub dam: Option<dam::Dam>,
     /// The flag each team picked after its round wins. By `Team::index`.
     pub banners: [rules::Banner; 2],
     /// Who may pick the winners' flag now: from a round win until the next round starts.
@@ -389,6 +494,10 @@ pub struct World {
     pub smokes: Vec<Smoke>,
     pub spectators: Vec<artillery::Spectator>,
     pub strikes: Vec<artillery::Strike>,
+    /// Seconds until the next stray shell.
+    pub stray_in: f32,
+    /// Houses, chimneys and trees on their way down.
+    pub pending: Vec<collapse::Pending>,
     pub drops: Vec<drops::DroppedGun>,
     /// The fixed guns of the FOBs, `emplacements::COUNT` of them.
     pub emplacements: Vec<emplacements::Emplacement>,
@@ -406,11 +515,16 @@ pub struct World {
     pub round_points: [f32; 2],
     /// Who holds each FOB, left to right: 1 Red, -1 Blue, between while it changes hands.
     pub territory: [f32; rules::FOBS],
+    /// The team that last took each FOB, until the enemy makes it neutral.
+    pub taken: [Option<Team>; rules::FOBS],
     /// Seconds left of the pause after a round. 0 = the round runs.
     pub round_over_in: f32,
     pub rng: fastrand::Rng,
     pub next_id: u32,
     pub bot_brains: std::collections::HashMap<PlayerId, bots::Brain>,
+    pub squads: Vec<squads::Squad>,
+    /// Where a soldier can hide, for the bots.
+    pub cover: squads::Cover,
     /// Soldier poses of the last ticks, oldest first, for lag compensation.
     pub history: std::collections::VecDeque<(u64, Vec<combat::Pose>)>,
 }
@@ -424,6 +538,8 @@ impl World {
         World {
             tick: 0,
             water: water::initial_depth(&map),
+            train: map.track.map(|_| train::Train::default()),
+            dam: dam::of(&map),
             banners: Default::default(),
             maker: None,
             map,
@@ -433,6 +549,8 @@ impl World {
             smokes: Vec::new(),
             spectators: Vec::new(),
             strikes: Vec::new(),
+            stray_in: artillery::FIRST_STRAY,
+            pending: Vec::new(),
             drops: Vec::new(),
             emplacements: guns,
             events: Vec::new(),
@@ -443,10 +561,13 @@ impl World {
             round_left: rules::ROUND_SECONDS,
             round_points: [0.0; 2],
             territory: [0.0; rules::FOBS],
+            taken: [None; rules::FOBS],
             round_over_in: 0.0,
             rng,
             next_id: 1,
             bot_brains: std::collections::HashMap::new(),
+            squads: Vec::new(),
+            cover: squads::Cover::default(),
             history: std::collections::VecDeque::new(),
         }
     }
@@ -482,7 +603,12 @@ impl World {
             roll_cooldown: 0.0,
             on_stairs: false,
             aiming: false,
-            vault_left: 0.0,
+            climb: None,
+            on_ladder: false,
+            slide_left: 0.0,
+            settle: 0.0,
+            swing_left: 0.0,
+            stagger: 0.0,
             coyote_left: 0.0,
             jump_buffer: 0.0,
             facing: 1.0,
@@ -501,10 +627,14 @@ impl World {
             nade: GrenadeKind::Frag,
             grenades: [0; 3],
             kit: Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol },
+            fits: Default::default(),
             grenade_charge: 0.0,
             law_aim: 0.0,
             flashed: 0.0,
             under_water: 0.0,
+            signal: squads::Signal::None,
+            signal_left: 0.0,
+            waited: 0.0,
             bleed: 0.0,
             limp: 0.0,
             revive: 0.0,
@@ -535,6 +665,14 @@ impl World {
         }
     }
 
+    /// Moves the train and the flood on for the tick between two snapshots.
+    pub fn coast(&mut self) {
+        if self.freeze_left <= 0.0 && self.round_over_in <= 0.0 {
+            train::advance(self, DT);
+            dam::advance(self, DT);
+        }
+    }
+
     /// Advances the game by one tick of `DT` seconds.
     pub fn step(&mut self) {
         self.events.clear();
@@ -549,11 +687,15 @@ impl World {
             s.fire_locked &= s.input.fire;
             s.input.fire &= !s.fire_locked;
         }
+        train::step(self);
         movement::step(self);
         combat::step(self);
+        melee::step(self);
         grenades::step(self);
         artillery::step(self);
+        collapse::step(self);
         water::update(self);
+        dam::step(self);
         drops::step(self);
         emplacements::step(self);
         for s in &mut self.soldiers {

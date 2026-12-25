@@ -104,8 +104,9 @@ fn warmup(mut commands: Commands, shot: Res<Shot>, mut sim: ResMut<Sim>) {
     }
 }
 
-fn redirect_cameras(target: Res<ShotTarget>, mut cameras: Query<&mut RenderTarget, With<Camera>>) {
-    for mut camera_target in &mut cameras {
+/// Not the cameras before the first one: they draw pictures for the menus.
+fn redirect_cameras(target: Res<ShotTarget>, mut cameras: Query<(&mut RenderTarget, &Camera)>) {
+    for (mut camera_target, _) in cameras.iter_mut().filter(|c| c.1.order >= 0) {
         if camera_target.as_image() != Some(&target.0) {
             *camera_target = RenderTarget::Image(target.0.clone().into());
         }

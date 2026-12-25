@@ -2,14 +2,16 @@
 
 use std::f32::consts::TAU;
 
-use crate::{Bounds, Cause, map::TerrainHit, Bullet, Event, Grenade, GrenadeKind, HitZone, Input, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
+use crate::{Bounds, Cause, map::TerrainHit, Bullet, Event, Grenade, GrenadeKind, HitZone, Input, Mods, PlayerId, Smoke, Team, Vec2, WeaponKind, World};
 
 pub const MAX_SOLDIERS: usize = 64;
 pub const MAX_BULLETS: usize = 512;
 pub const MAX_GRENADES: usize = 128;
 pub const MAX_SMOKES: usize = 32;
 use crate::artillery::{Spectator, Strike};
+use crate::climb::{Climb, ClimbKind};
 use crate::drops::{DroppedGun, MAX_DROPS};
+use crate::squads::{self, Order, OrderKind, Signal, Squad};
 pub const MAX_STRIKES: usize = 16;
 /// Ground columns of the widest map.
 const MAX_WATER: usize = 2048;
@@ -28,7 +30,7 @@ const RECOIL_SCALE: f32 = 256.0;
 const TIME_SCALE: f32 = 60.0;
 
 /// Goes up whenever the wire format changes. The server turns away clients with another one.
-pub const PROTOCOL: u16 = 20;
+pub const PROTOCOL: u16 = 25;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMsg {
@@ -37,6 +39,8 @@ pub enum ClientMsg {
     Inputs { first_tick: u32, inputs: Vec<Input> },
     Buy { item: u16 },
     BuyWeapon { weapon: WeaponKind },
+    /// The parts the player wants on this gun, kept on their device. Sent after joining and on each change.
+    Fit { weapon: WeaponKind, mods: Mods },
     Ping { t: u32 },
     /// `slot` is the `shop::Slot` index, `style` the style number in that slot.
     Equip { slot: u8, style: u8 },
@@ -48,6 +52,8 @@ pub enum ClientMsg {
     Banner(crate::rules::Banner),
     /// The player's rank, kept on their device. Sent after joining and on each rank up.
     Rank { rank: u16 },
+    /// A squad leader's order. None lets the squad go its own way.
+    Order(Option<Order>),
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +94,10 @@ pub struct Snapshot {
     pub water: Vec<u8>,
     /// The team flags and who may pick one now. Sent with the water.
     pub banners: Option<BannerState>,
+    /// The order the squad of the player who gets this snapshot is under.
+    pub order: Option<Order>,
+    pub train: Option<crate::train::Train>,
+    pub dam: Option<crate::dam::Dam>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,10 +122,16 @@ pub struct SoldierState {
     pub coyote_left: f32,
     pub jump_buffer: f32,
     pub on_stairs: bool,
-    pub vault_left: f32,
+    pub climb: Option<Climb>,
+    pub on_ladder: bool,
+    pub slide_left: f32,
+    pub settle: f32,
+    pub swing_left: f32,
+    pub stagger: f32,
     pub is_bot: bool,
     pub health: f32,
     pub weapon: WeaponKind,
+    pub mods: Mods,
     pub ammo: u16,
     pub reload_left: f32,
     /// Primary gun heat, 0..1.
@@ -123,6 +139,7 @@ pub struct SoldierState {
     pub overheated: bool,
     pub using_secondary: bool,
     pub secondary: WeaponKind,
+    pub secondary_mods: Mods,
     pub secondary_ammo: u16,
     pub spare: u16,
     pub secondary_spare: u16,
@@ -143,6 +160,10 @@ pub struct SoldierState {
     pub limp: f32,
     /// Only set for the soldier of the player who gets this snapshot.
     pub spree: Option<u32>,
+    /// The number of its squad in the team, and whether it leads it.
+    pub squad: u8,
+    pub leads: bool,
+    pub signal: Signal,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,10 +237,17 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 coyote_left: s.coyote_left,
                 jump_buffer: s.jump_buffer,
                 on_stairs: s.on_stairs,
-                vault_left: s.vault_left,
+                climb: s.climb,
+                on_ladder: s.on_ladder,
+                slide_left: s.slide_left,
+                settle: s.settle,
+                swing_left: s.swing_left,
+                stagger: s.stagger,
                 is_bot: s.is_bot,
                 health: s.health,
                 weapon: gun(s).kind,
+                mods: gun(s).mods,
+                secondary_mods: s.secondary.mods,
                 ammo: gun(s).ammo,
                 reload_left: gun(s).reload_left,
                 heat: gun(s).heat,
@@ -241,6 +269,9 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
                 recoil: s.recoil,
                 limp: s.limp,
                 spree: (s.id == you).then_some(s.spree),
+                squad: squads::squad_of(world, s.id).map_or(0, |q| q.id.min(15)),
+                leads: world.squads.iter().any(|q| q.leader == s.id),
+                signal: s.signal,
             })
             .collect(),
         bullets: world.bullets.iter().map(|b| BulletState { id: b.id, kind: b.kind, pos: b.pos, vel: b.vel }).collect(),
@@ -251,6 +282,9 @@ pub fn make_snapshot(world: &World, you: PlayerId, last_input_tick_for_you: u32,
         spectators: world.spectator(you).into_iter().cloned().collect(),
         water: if world.tick % WATER_EVERY == 0 { world.water.iter().map(|d| (d * 2.0).round().clamp(0.0, 255.0) as u8).collect() } else { Vec::new() },
         banners: (world.tick % WATER_EVERY == 0).then(|| BannerState { banners: world.banners, maker: world.maker }),
+        order: squads::squad_of(world, you).and_then(|q| q.order),
+        train: world.train,
+        dam: world.dam,
     }
 }
 
@@ -272,6 +306,12 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
     let have = (world.map.hits.len() as u32).saturating_sub(snap.hits_from) as usize;
     if snap.hits_from as usize <= world.map.hits.len() {
         world.map.hit(&snap.hits[have.min(snap.hits.len())..]);
+        // The server keeps the time of what must follow and sends it as more hits.
+        world.map.structure.queue.clear();
+    }
+    (world.train, world.dam) = (snap.train.filter(|_| world.map.track.is_some()), snap.dam);
+    if let Some(train) = &world.train {
+        crate::train::place(&mut world.map, train);
     }
     world.bounds = snap.bounds;
     world.score = snap.score;
@@ -308,15 +348,16 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         s.coyote_left = st.coyote_left;
         s.jump_buffer = st.jump_buffer;
         s.on_stairs = st.on_stairs;
-        s.vault_left = st.vault_left;
+        (s.climb, s.on_ladder) = (st.climb, st.on_ladder);
+        (s.slide_left, s.settle, s.swing_left, s.stagger) = (st.slide_left, st.settle, st.swing_left, st.stagger);
         s.health = st.health;
-        let gun = crate::WeaponState { kind: st.weapon, ammo: st.ammo, spare: st.spare, reload_left: st.reload_left, heat: st.heat, overheated: st.overheated, ..crate::WeaponState::new(st.weapon) };
+        let gun = crate::WeaponState { kind: st.weapon, ammo: st.ammo, spare: st.spare, reload_left: st.reload_left, heat: st.heat, overheated: st.overheated, mods: st.mods, ..crate::WeaponState::new(st.weapon) };
         match st.mount {
             Some(at) => s.mount = Some(crate::emplacements::Mount { at, gun }),
             None => (s.mount, s.weapon) = (None, gun),
         }
         s.using_secondary = st.using_secondary;
-        s.secondary.kind = st.secondary;
+        (s.secondary.kind, s.secondary.mods) = (st.secondary, st.secondary_mods);
         s.revive = st.revive;
         s.aiming = st.aiming;
         s.respawn_in = st.respawn_in;
@@ -334,9 +375,26 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
         if let Some(spree) = st.spree {
             s.spree = spree;
         }
+        s.signal = st.signal;
         soldiers.push(s);
     }
     world.soldiers = soldiers;
+    world.squads.clear();
+    for st in &snap.soldiers {
+        let at = world.squads.iter().position(|q| (q.team, q.id) == (st.team, st.squad)).unwrap_or_else(|| {
+            world.squads.push(Squad::new(st.squad, st.team, st.id, Vec::new()));
+            world.squads.len() - 1
+        });
+        let q = &mut world.squads[at];
+        q.members.push(st.id);
+        if st.leads {
+            q.leader = st.id;
+        }
+        // Only the player's own soldier carries its spree points.
+        if st.spree.is_some() {
+            q.order = snap.order;
+        }
+    }
 
     let old = std::mem::take(&mut world.bullets);
     world.bullets = snap
@@ -354,6 +412,7 @@ pub fn apply_snapshot(world: &mut World, snap: &Snapshot) {
                 damage: b.kind.stats().damage,
                 life: 1.0,
                 view_delay_ticks: 0,
+                full_for: 1.0,
             },
         })
         .collect();
@@ -404,7 +463,7 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
                     | (i.reload as u8) << 6
                     | (i.throw as u8) << 7;
                 w.u8(flags);
-                w.u8(i.prone as u8 | (i.switch_weapon as u8) << 1 | (i.sprint as u8) << 2 | (i.use_key as u8) << 3 | i.select.min(5) << 4);
+                w.u8(i.prone as u8 | (i.switch_weapon as u8) << 1 | (i.sprint as u8) << 2 | (i.use_key as u8) << 3 | i.select.min(5) << 4 | (i.melee as u8) << 7);
                 w.pos(i.aim);
             }
         }
@@ -415,6 +474,10 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
         ClientMsg::BuyWeapon { weapon } => {
             w.u8(4);
             w.weapon(*weapon);
+        }
+        ClientMsg::Fit { weapon, mods } => {
+            w.u8(13);
+            w.gun(*weapon, *mods);
         }
         ClientMsg::Ping { t } => {
             w.u8(5);
@@ -443,6 +506,10 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             w.u8(11);
             w.u16(*rank);
         }
+        ClientMsg::Order(order) => {
+            w.u8(12);
+            w.order(*order);
+        }
     }
     w.0
 }
@@ -465,7 +532,7 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
                     _ => return Err(DecodeError),
                 };
                 let more = r.u8()?;
-                if more & 0b1000_0000 != 0 || more >> 4 > 5 {
+                if more >> 4 & 7 > 5 {
                     return Err(DecodeError);
                 }
                 inputs.push(Input {
@@ -479,7 +546,8 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
                     prone: more & 1 != 0,
                     switch_weapon: more & 2 != 0,
                     sprint: more & 4 != 0,
-                    select: more >> 4,
+                    select: more >> 4 & 7,
+                    melee: more & 1 << 7 != 0,
                     use_key: more & 8 != 0,
                     aim: r.pos()?,
                 });
@@ -494,6 +562,11 @@ pub fn decode_client(bytes: &[u8]) -> Res<ClientMsg> {
         9 => ClientMsg::Strike { x: r.pos()?.x },
         10 => ClientMsg::Banner(crate::rules::Banner { style: r.u8()?, color: r.u8()? }),
         11 => ClientMsg::Rank { rank: r.u16()? },
+        12 => ClientMsg::Order(r.order()?),
+        13 => {
+            let (weapon, mods) = r.gun()?;
+            ClientMsg::Fit { weapon, mods }
+        }
         _ => return Err(DecodeError),
     };
     r.end()?;
@@ -604,7 +677,8 @@ const AIMING: u8 = 1 << 7;
 const PRONE: u8 = 1;
 const SECONDARY: u8 = 1 << 1;
 const ROLLING: u8 = 1 << 2;
-const VAULTING: u8 = 1 << 3;
+/// Sliding, settling, swinging, staggering, climbing or on a ladder. Its own byte says which.
+const MOVING: u8 = 1 << 3;
 const RELOADING: u8 = 1 << 4;
 const SECONDARY_RELOADING: u8 = 1 << 5;
 const HOT: u8 = 1 << 6;
@@ -656,11 +730,12 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
             | if s.facing < 0.0 { FACING_LEFT } else { 0 }
             | if s.spree.is_some() { HAS_SPREE } else { 0 };
         w.u8(flags);
-        let (roll, reload, secondary_reload, vault) = (ticks(s.roll_left), ticks(s.reload_left), ticks(s.secondary_reload_left), ticks(s.vault_left));
+        let (roll, reload, secondary_reload) = (ticks(s.roll_left), ticks(s.reload_left), ticks(s.secondary_reload_left));
+        let moves = [s.slide_left, s.settle, s.swing_left, s.stagger].map(ticks);
         let more = if s.prone { PRONE } else { 0 }
             | if s.using_secondary { SECONDARY } else { 0 }
             | if roll > 0 { ROLLING } else { 0 }
-            | if vault > 0 { VAULTING } else { 0 }
+            | if s.on_ladder || s.climb.is_some() || moves.iter().any(|&t| t > 0) { MOVING } else { 0 }
             | if reload > 0 { RELOADING } else { 0 }
             | if secondary_reload > 0 { SECONDARY_RELOADING } else { 0 }
             | if s.heat > 0.0 { HOT } else { 0 }
@@ -669,21 +744,22 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
         let [frag, flash, smoke] = s.grenades;
         w.u8(frag | flash << 2 | smoke << 4 | s.holding.map_or(0, |k| k as u8 + 1) << 6);
         w.u8((s.flashed * FLASH_SCALE).round().min(255.0) as u8);
-        w.u8((ticks(s.coyote_left).min(15) | ticks(s.jump_buffer).min(15) << 4) as u8);
+        w.u8((ticks(s.coyote_left).min(15) | (if s.jump_buffer < 0.0 { 15 } else { ticks(s.jump_buffer).min(14) }) << 4) as u8);
         w.u8(s.mount.map_or(0, |at| at + 1) | if s.aiming { AIMING } else { 0 });
+        w.u8(s.signal as u8 | (s.leads as u8) << 3 | s.squad << 4);
         w.pos(s.pos);
         w.vel(s.vel);
         w.angle(s.aim_angle);
         w.u8((s.recoil * RECOIL_SCALE).round() as u8);
         w.u8(ticks(s.limp) as u8);
         w.u8(s.health.round() as u8);
-        w.weapon(s.weapon);
-        w.weapon(s.secondary);
+        w.gun(s.weapon, s.mods);
+        w.gun(s.secondary, s.secondary_mods);
         w.var(s.ammo as u32);
         w.var(s.secondary_ammo as u32);
         w.var(s.spare as u32);
         w.var(s.secondary_spare as u32);
-        for t in [roll, reload, secondary_reload, vault] {
+        for t in [roll, reload, secondary_reload] {
             if t > 0 {
                 w.var(t);
             }
@@ -700,6 +776,19 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
             let kit = s.kit.unwrap_or(crate::Kit { primary: WeaponKind::Pistol, secondary: WeaponKind::Pistol });
             w.weapon(kit.primary);
             w.weapon(kit.secondary);
+        }
+        if more & MOVING != 0 {
+            w.u8(moves.iter().enumerate().map(|(i, &t)| ((t > 0) as u8) << i).sum::<u8>() | (s.on_ladder as u8) << 4 | (s.climb.is_some() as u8) << 5);
+            for t in moves.into_iter().filter(|&t| t > 0) {
+                w.var(t);
+            }
+            if let Some(c) = s.climb {
+                w.u8(c.kind as u8);
+                for p in [c.from, c.edge, c.to] {
+                    w.pos(p);
+                }
+                w.var(ticks(c.left));
+            }
         }
     }
     let n = w.len(snap.bullets.len(), MAX_BULLETS);
@@ -725,7 +814,7 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
     let n = w.len(snap.drops.len(), MAX_DROPS);
     for d in &snap.drops[..n] {
         w.pos(d.pos);
-        w.weapon(d.weapon.kind);
+        w.gun(d.weapon.kind, d.weapon.mods);
         w.u16(d.weapon.ammo);
         w.u16(d.weapon.spare);
     }
@@ -762,6 +851,11 @@ fn write_snapshot(w: &mut Writer, snap: &Snapshot) {
             w.var(b.maker.unwrap_or(0));
         }
     }
+    w.order(snap.order);
+    w.moment(snap.train.map(|t| t.clock));
+    w.moment(snap.train.and_then(|t| t.wreck));
+    w.moment(snap.dam.and_then(|d| d.burst));
+    w.u8(snap.dam.is_some() as u8);
 }
 
 fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
@@ -800,15 +894,28 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         let aiming = mount & AIMING != 0;
         let mount = match mount & !AIMING {
             0 => None,
-            at if (at as usize) <= crate::emplacements::COUNT => Some(at - 1),
+            at if (at as usize) <= crate::emplacements::MOST => Some(at - 1),
             _ => return Err(DecodeError),
         };
-        soldiers.push(SoldierState {
+        let bond = r.u8()?;
+        let (pos, vel, aim_angle) = (r.pos()?, r.vel()?, r.angle()?);
+        let (recoil, limp, health) = (r.u8()? as f32 / RECOIL_SCALE, r.u8()? as f32 / TIME_SCALE, r.u8()? as f32);
+        let ((weapon, mods), (secondary, secondary_mods)) = (r.gun()?, r.gun()?);
+        let mut soldier = SoldierState {
             id,
+            signal: *Signal::ALL.get(bond as usize & 7).ok_or(DecodeError)?,
+            leads: bond & 8 != 0,
+            squad: bond >> 4,
+            climb: None,
+            on_ladder: false,
+            slide_left: 0.0,
+            settle: 0.0,
+            swing_left: 0.0,
+            stagger: 0.0,
             mount,
             aiming,
             coyote_left: (jump & 15) as f32 / TIME_SCALE,
-            jump_buffer: (jump >> 4) as f32 / TIME_SCALE,
+            jump_buffer: if jump >> 4 == 15 { crate::movement::SPENT } else { (jump >> 4) as f32 / TIME_SCALE },
             team: team(flags & BLUE != 0),
             alive: flags & ALIVE != 0,
             grounded: flags & GROUNDED != 0,
@@ -824,14 +931,16 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
                 k => Some(GrenadeKind::ALL[k as usize - 1]),
             },
             flashed,
-            pos: r.pos()?,
-            vel: r.vel()?,
-            aim_angle: r.angle()?,
-            recoil: r.u8()? as f32 / RECOIL_SCALE,
-            limp: r.u8()? as f32 / TIME_SCALE,
-            health: r.u8()? as f32,
-            weapon: r.weapon()?,
-            secondary: r.weapon()?,
+            pos,
+            vel,
+            aim_angle,
+            recoil,
+            limp,
+            health,
+            weapon,
+            mods,
+            secondary,
+            secondary_mods,
             ammo: r.ammo()?,
             secondary_ammo: r.ammo()?,
             spare: r.ammo()?,
@@ -839,14 +948,26 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
             roll_left: r.secs_if(more & ROLLING)?,
             reload_left: r.secs_if(more & RELOADING)?,
             secondary_reload_left: r.secs_if(more & SECONDARY_RELOADING)?,
-            vault_left: r.secs_if(more & VAULTING)?,
             heat: if more & HOT != 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
             overheated: more & OVERHEATED != 0,
             spree: if flags & HAS_SPREE != 0 { Some(r.var()?) } else { None },
             revive: if flags & ALIVE == 0 { r.u8()? as f32 / 255.0 } else { 0.0 },
             respawn_in: if flags & ALIVE == 0 { r.secs()? } else { 0.0 },
             kit: if flags & ALIVE == 0 { Some(crate::Kit { primary: r.weapon()?, secondary: r.weapon()? }) } else { None },
-        });
+        };
+        if more & MOVING != 0 {
+            let which = r.u8()?;
+            let s = &mut soldier;
+            for (i, left) in [&mut s.slide_left, &mut s.settle, &mut s.swing_left, &mut s.stagger].into_iter().enumerate() {
+                *left = r.secs_if(which & 1 << i)?;
+            }
+            s.on_ladder = which & 1 << 4 != 0;
+            if which & 1 << 5 != 0 {
+                let kind = *ClimbKind::ALL.get(r.u8()? as usize).ok_or(DecodeError)?;
+                s.climb = Some(Climb { kind, from: r.pos()?, edge: r.pos()?, to: r.pos()?, left: r.secs()? });
+            }
+        }
+        soldiers.push(soldier);
     }
     let n = r.len(MAX_BULLETS)?;
     let mut bullets = Vec::with_capacity(n);
@@ -874,9 +995,9 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
     let mut drops = Vec::with_capacity(n);
     for _ in 0..n {
         let pos = r.pos()?;
-        let kind = r.weapon()?;
+        let (kind, mods) = r.gun()?;
         let (ammo, spare) = (r.u16()?, r.u16()?);
-        drops.push(DroppedGun { pos, vel: Vec2::ZERO, weapon: crate::WeaponState { ammo, spare, ..crate::WeaponState::new(kind) } });
+        drops.push(DroppedGun { pos, vel: Vec2::ZERO, weapon: crate::WeaponState { ammo, spare, mods, ..crate::WeaponState::new(kind) } });
     }
     let n = r.len(MAX_STRIKES)?;
     let mut strikes = Vec::with_capacity(n);
@@ -910,6 +1031,10 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         }
         Some(BannerState { banners, maker: Some(r.var()?).filter(|&id| id != 0) })
     };
+    let order = r.order()?;
+    let (clock, wreck, burst) = (r.moment()?, r.moment()?, r.moment()?);
+    let train = clock.map(|clock| crate::train::Train { clock, wreck });
+    let dam = (r.u8()? != 0).then_some(crate::dam::Dam { burst });
     Ok(Snapshot {
         tick,
         last_input_tick_for_you,
@@ -933,6 +1058,9 @@ fn read_snapshot(r: &mut Reader) -> Res<Snapshot> {
         spectators,
         water,
         banners,
+        order,
+        train,
+        dam,
     })
 }
 
@@ -1010,6 +1138,25 @@ fn write_event(w: &mut Writer, e: &Event) {
             w.u8(10);
             w.var(*id);
             w.pos(*hand);
+        }
+        Event::Slid { id } => {
+            w.u8(25);
+            w.var(*id);
+        }
+        Event::Swung { id } => {
+            w.u8(26);
+            w.var(*id);
+        }
+        Event::Struck { by, victim, pos, dir, knife } => {
+            w.u8(27);
+            w.var(*by);
+            w.var(*victim);
+            w.pos(*pos);
+            w.u8((*dir < 0.0) as u8 | (*knife as u8) << 1);
+        }
+        Event::Clashed { pos } => {
+            w.u8(28);
+            w.pos(*pos);
         }
         Event::WeaponSwitched { id, secondary } => {
             w.u8(11);
@@ -1121,6 +1268,13 @@ fn read_event(r: &mut Reader) -> Res<Event> {
         22 => Event::SmokePopped { pos: r.pos()? },
         23 => Event::GunPickedUp { id: r.var()? },
         24 => Event::Doused { pos: r.pos()?, kind: *GrenadeKind::ALL.get(r.u8()? as usize).ok_or(DecodeError)? },
+        25 => Event::Slid { id: r.var()? },
+        26 => Event::Swung { id: r.var()? },
+        27 => {
+            let (by, victim, pos, bits) = (r.var()?, r.var()?, r.pos()?, r.u8()?);
+            Event::Struck { by, victim, pos, dir: if bits & 1 != 0 { -1.0 } else { 1.0 }, knife: bits & 2 != 0 }
+        }
+        28 => Event::Clashed { pos: r.pos()? },
         _ => return Err(DecodeError),
     })
 }
@@ -1140,6 +1294,10 @@ impl Writer {
     }
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    /// A time in the round to the full bit, so clients put the train on the same spot.
+    fn moment(&mut self, v: Option<f32>) {
+        self.u32(v.map_or(u32::MAX, f32::to_bits));
     }
     fn i32(&mut self, v: i32) {
         self.0.extend_from_slice(&v.to_le_bytes());
@@ -1166,6 +1324,12 @@ impl Writer {
         self.i32((p.x * POS_SCALE).round() as i32);
         self.i32((p.y * POS_SCALE).round() as i32);
     }
+    fn order(&mut self, order: Option<Order>) {
+        self.u8(order.map_or(0, |o| o.kind as u8 + 1));
+        if let Some(o) = order {
+            self.pos(o.at);
+        }
+    }
     fn vel(&mut self, v: Vec2) {
         self.0.extend_from_slice(&((v.x * VEL_SCALE).round() as i16).to_le_bytes());
         self.0.extend_from_slice(&((v.y * VEL_SCALE).round() as i16).to_le_bytes());
@@ -1175,6 +1339,15 @@ impl Writer {
     }
     fn weapon(&mut self, k: WeaponKind) {
         self.u8(k as u8);
+    }
+    /// The top bit says that a byte of parts follows.
+    fn gun(&mut self, k: WeaponKind, mods: Mods) {
+        if mods == Mods::NONE {
+            self.weapon(k);
+        } else {
+            self.u8(k as u8 | 0x80);
+            self.u8(mods.0);
+        }
     }
 }
 
@@ -1198,6 +1371,9 @@ impl Reader<'_> {
     }
     fn u32(&mut self) -> Res<u32> {
         Ok(u32::from_le_bytes(self.take()?))
+    }
+    fn moment(&mut self) -> Res<Option<f32>> {
+        Ok(Some(self.u32()?).filter(|&v| v != u32::MAX).map(f32::from_bits).filter(|v| v.is_finite()))
     }
     fn i32(&mut self) -> Res<i32> {
         Ok(i32::from_le_bytes(self.take()?))
@@ -1234,6 +1410,12 @@ impl Reader<'_> {
     fn pos(&mut self) -> Res<Vec2> {
         Ok(Vec2::new(self.i32()? as f32 / POS_SCALE, self.i32()? as f32 / POS_SCALE))
     }
+    fn order(&mut self) -> Res<Option<Order>> {
+        Ok(match self.u8()? {
+            0 => None,
+            k => Some(Order { kind: *OrderKind::ALL.get(k as usize - 1).ok_or(DecodeError)?, at: self.pos()? }),
+        })
+    }
     fn vel(&mut self) -> Res<Vec2> {
         let x = i16::from_le_bytes(self.take()?);
         let y = i16::from_le_bytes(self.take()?);
@@ -1258,6 +1440,11 @@ impl Reader<'_> {
     fn weapon(&mut self) -> Res<WeaponKind> {
         WeaponKind::EVERY.get(self.u8()? as usize).copied().ok_or(DecodeError)
     }
+    fn gun(&mut self) -> Res<(WeaponKind, Mods)> {
+        let k = self.u8()?;
+        let kind = WeaponKind::EVERY.get(k as usize & 0x7F).copied().ok_or(DecodeError)?;
+        Ok((kind, if k & 0x80 != 0 { Mods(self.u8()?) } else { Mods::NONE }))
+    }
     fn team(&mut self) -> Res<Team> {
         match self.u8()? {
             0 => Ok(Team::Red),
@@ -1271,6 +1458,10 @@ impl Reader<'_> {
             1 => Ok(Cause::Artillery),
             2 => Ok(Cause::Bleeding),
             3 => Ok(Cause::Drowned),
+            4 => Ok(Cause::Butt),
+            5 => Ok(Cause::Knife),
+            6 => Ok(Cause::Crushed),
+            7 => Ok(Cause::Train),
             _ => Err(DecodeError),
         }
     }
@@ -1317,18 +1508,22 @@ mod tests {
 
     #[test]
     fn client_messages_round_trip() {
-        let input = Input { move_x: -1, jump: true, crouch: true, fire: true, prone: true, sprint: true, aim_down: true, select: 4, use_key: true, throw: true, aim: Vec2::new(1234.625, -80.5), ..Input::default() };
+        let input = Input { move_x: -1, jump: true, crouch: true, fire: true, prone: true, sprint: true, aim_down: true, select: 4, use_key: true, throw: true, melee: true, aim: Vec2::new(1234.625, -80.5), ..Input::default() };
         let msgs = [
             ClientMsg::Join { name: "Kärt".into(), protocol: PROTOCOL },
             ClientMsg::Inputs { first_tick: 9001, inputs: vec![Input::default(), input, Input { move_x: 1, crouch: true, reload: true, ..input }] },
             ClientMsg::Buy { item: 513 },
             ClientMsg::BuyWeapon { weapon: WeaponKind::Sniper },
+            ClientMsg::Fit { weapon: WeaponKind::Ak, mods: Mods::GRIP.toggle(Mods::SUPPRESSOR) },
+            ClientMsg::Fit { weapon: WeaponKind::Vector, mods: Mods::NONE },
             ClientMsg::Ping { t: u32::MAX },
             ClientMsg::Equip { slot: 1, style: 4 },
             ClientMsg::Spectate { name: "eye".into(), protocol: PROTOCOL },
             ClientMsg::Strike { x: 7200.5 },
             ClientMsg::Banner(crate::rules::Banner { style: 5, color: 2 }),
             ClientMsg::Rank { rank: 23 },
+            ClientMsg::Order(None),
+            ClientMsg::Order(Some(Order { kind: OrderKind::Attack, at: Vec2::new(4210.5, 96.25) })),
         ];
         for m in msgs {
             assert_eq!(decode_client(&encode_client(&m)), Ok(m));
@@ -1412,7 +1607,7 @@ mod tests {
         snap.water.clear();
         let size = encode_server(&ServerMsg::Snapshot(snap)).len();
         println!("32 soldiers: {size} bytes, with {bullets} bullets: {with_bullets} bytes, with water: {with_water} bytes");
-        assert!(size < 1024, "{size} bytes");
+        assert!(size < 1100, "{size} bytes");
         assert!(with_water < size + 600, "{with_water} bytes with water");
     }
 
@@ -1437,7 +1632,7 @@ mod tests {
     #[test]
     fn apply_snapshot_matches_server_world() {
         let mut server = busy_world();
-        let gun = crate::WeaponState { ammo: 7, ..crate::WeaponState::new(WeaponKind::Sniper) };
+        let gun = crate::WeaponState { ammo: 7, mods: Mods::BARREL, ..crate::WeaponState::new(WeaponKind::Sniper) };
         crate::drops::drop(&mut server, Vec2::new(300.0, 40.0), Vec2::ZERO, gun);
         let you = server.soldiers[3].id;
         let mut client = World::new(7);
@@ -1462,7 +1657,49 @@ mod tests {
         let ids = |w: &World| w.bullets.iter().map(|b| b.id).collect::<Vec<_>>();
         assert_eq!(ids(&client), ids(&server));
         let drop = &client.drops[0];
-        assert_eq!((drop.weapon.kind, drop.weapon.ammo), (WeaponKind::Sniper, 7));
+        assert_eq!((drop.weapon.kind, drop.weapon.ammo, drop.weapon.mods), (WeaponKind::Sniper, 7, Mods::BARREL));
+    }
+
+    fn follow(client: &mut World, server: &World) {
+        let bytes = encode_server(&ServerMsg::Snapshot(make_snapshot(server, 0, 0, 0)));
+        let Ok(ServerMsg::Snapshot(snap)) = decode_server(&bytes) else { panic!() };
+        apply_snapshot(client, &snap);
+    }
+
+    #[test]
+    fn a_blown_bay_wrecks_the_train_on_the_same_spot_for_the_server_and_the_client() {
+        let (mut server, mut client) = (World::new(6), World::new(6));
+        server.freeze_left = 0.0;
+        let mid = server.map.width * 0.5;
+        server.map.hit(&[crate::map::TerrainHit { pos: Vec2::new(mid, crate::train::RAIL - 10.0), radius: 60.0, power: 5000.0 }]);
+        client.map.hit(&[crate::map::TerrainHit { pos: Vec2::new(mid, crate::train::RAIL - 10.0), radius: 60.0, power: 5000.0 }]);
+        for _ in 0..90 * crate::TICK_HZ {
+            server.step();
+        }
+        let train = server.train.unwrap();
+        assert!(server.map.decks.iter().any(|d| d.down));
+        assert!(train.wreck.is_some() && train.next().is_none(), "it stops in the gap and no other comes");
+        follow(&mut client, &server);
+        assert_eq!(client.train, server.train);
+        for (s, c) in server.map.movers.iter().zip(&client.map.movers) {
+            assert!(s.on == c.on && s.at.distance(c.at) < 0.1, "{} vs {}", s.at, c.at);
+        }
+    }
+
+    #[test]
+    fn the_dam_breaks_late_in_the_round_and_the_client_sees_the_same_water() {
+        let (mut server, mut client) = (World::new(7), World::new(7));
+        (server.freeze_left, server.round_left) = (0.0, 164.0);
+        for _ in 0..30 * crate::TICK_HZ {
+            server.step();
+        }
+        follow(&mut client, &server);
+        assert_eq!(client.dam, server.dam);
+        let mid = server.map.width * 0.5;
+        for x in [mid - 900.0, mid + 300.0, mid + 900.0] {
+            let [s, c] = [&server, &client].map(|w| crate::water::water_at(&w.map, &w.water, x).expect("flooded"));
+            assert!((s - c).abs() < 1.5, "{s} vs {c}");
+        }
     }
 
     /// Server cost of a full 32-bot game. Run in release with `-- --ignored --nocapture`.
