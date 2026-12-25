@@ -59,7 +59,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: |
           cargo build --release --locked -p kickback --target aarch64-apple-darwin
-          cargo build --release --locked -p kickback --target x86_64-apple-darwin
+          # With the default Intel Mac CPU (penryn) rustc never finishes the game's code.
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="-C target-cpu=x86-64" cargo build --release --locked -p kickback --target x86_64-apple-darwin
       # One app for Apple silicon and Intel Macs. Ad-hoc signed, so macOS asks once instead of calling it damaged.
       - run: |
           app=dist/Kickback.app/Contents
